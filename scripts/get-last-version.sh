@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Given a version tag, this script will return the previous version tag.
 #
 # Usage: get-last-version.sh v0.13.1
