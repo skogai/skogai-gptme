@@ -23,6 +23,33 @@ from gptme.llm.models import (
 from gptme.llm.models.data import PARALLEL_TOOL_CALL_EXCEPTIONS, _mark_parallel
 
 
+@pytest.mark.parametrize("provider", ["openai", "openai-subscription"])
+@pytest.mark.parametrize(
+    ("name", "input_price", "cache_price", "output_price"),
+    [
+        ("gpt-6.3-astra", 8, 0.4, 40),
+        ("gpt-6.2-sol", 2, 0.1, 10),
+        ("gpt-6.1-terra", 1, 0.05, 5),
+        ("gpt-6-luna", 0.1, 0.01, 0.5),
+    ],
+)
+def test_openai_archived_standard_prices(
+    provider: str,
+    name: str,
+    input_price: float,
+    cache_price: float,
+    output_price: float,
+) -> None:
+    """Standard API rates from the 2026-12-25 snapshot, not Batch rates.
+
+    Subscription metadata records API-equivalent prices for comparison.
+    """
+    meta = get_model(f"{provider}/{name}")
+    assert meta.price_input == pytest.approx(input_price)
+    assert meta.price_cache_read == pytest.approx(cache_price)
+    assert meta.price_output == pytest.approx(output_price)
+
+
 def test_get_static_model():
     """Test getting a model that exists in static MODELS dict."""
     model = get_model("openai/gpt-4o")

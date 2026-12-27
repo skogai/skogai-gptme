@@ -8,6 +8,10 @@ if TYPE_CHECKING:
 
 # Active models only. Deprecated models are in llm_openai_models_deprecated.py
 # and merged in below. They still work when explicitly requested via --model.
+# Standard API prices for GPT-6.3 Astra, GPT-6.2 Sol, GPT-6.1 Terra, and
+# GPT-6 Luna verified against the API tab's embedded pricing data in:
+# https://web.archive.org/web/20261225063200/https://openai.com/api/pricing/
+# Batch and data-residency prices are not used as the default rates.
 
 _OPENAI_MODELS_ACTIVE: dict[str, "_ModelDictMeta"] = {
     # GPT-6 Astra — flagship released 2026-09-03; 1.05M context.
@@ -127,6 +131,7 @@ _OPENAI_MODELS_ACTIVE: dict[str, "_ModelDictMeta"] = {
         "max_output": 128_000,
         "price_input": 0.1,
         "price_output": 0.5,
+        "price_cache_read": 0.01,
         "supports_vision": True,
         "supports_reasoning": True,
         "supports_responses_api": True,
