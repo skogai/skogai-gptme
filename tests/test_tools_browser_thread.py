@@ -24,6 +24,7 @@ from gptme.tools._browser_thread import (
     _is_connection_error,
     get_context_options,
 )
+from gptme.util.install import get_browser_install_command
 
 # =============================================================================
 # _is_connection_error tests
@@ -274,13 +275,33 @@ class TestBrowserThreadInit:
         finally:
             bt.stop()
 
-    def test_init_error_missing_executable(self, mock_playwright):
+    def test_init_error_missing_executable(self, mock_playwright, caplog):
         mock_pw, _ = mock_playwright
         mock_pw.chromium.launch.side_effect = RuntimeError(
             "Executable doesn't exist at /path/to/chromium"
         )
-        with pytest.raises(RuntimeError, match="Browser executable not found"):
+        with pytest.raises(RuntimeError, match="Browser executable not found") as e:
             BrowserThread()
+        assert str(e.value).endswith(f"Run: {get_browser_install_command()}")
+
+        records = [r for r in caplog.records if "Failed to launch" in r.message]
+        assert len(records) == 1
+        assert "Browser executable not found. Run: " in records[0].message
+        assert not records[0].exc_info
+
+    def test_init_error_missing_system_libraries(self, mock_playwright, caplog):
+        """A server without desktop libraries: Playwright prints 60 lines of logs."""
+        mock_pw, _ = mock_playwright
+        mock_pw.chromium.launch.side_effect = RuntimeError(
+            "BrowserType.launch: Target page, context or browser has been closed\n"
+            "Browser logs:\n<launching> /x/chrome-headless-shell --headless\n"
+            "[pid=1][err] /x/chrome-headless-shell: error while loading shared "
+            "libraries: libnspr4.so: cannot open shared object file: No such file"
+        )
+        with pytest.raises(RuntimeError, match=r"libnspr4\.so") as e:
+            BrowserThread()
+        assert "playwright install-deps chromium-headless-shell" in str(e.value)
+        assert "<launching>" not in str(e.value) + caplog.text
 
     def test_init_error_generic(self, mock_playwright):
         mock_pw, _ = mock_playwright
@@ -474,16 +495,30 @@ class TestBrowserThreadRetry:
 class TestBrowserThreadSessionContext:
     """Test the CDP session context lifecycle."""
 
-    def test_cdp_creates_session_context_with_defaults(self, mock_playwright):
+    def test_cdp_creates_session_context_lazily_with_defaults(
+        self, mock_playwright, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gptme.tools import _browser_playwright as bp
+
         mock_pw, _ = mock_playwright
         mock_cdp_browser = MagicMock()
+        context: MagicMock = mock_cdp_browser.new_context.return_value
         mock_pw.chromium.connect_over_cdp.return_value = mock_cdp_browser
+        monkeypatch.setattr(bp, "_current_page", None)
+        monkeypatch.setattr(bp, "_current_context", None)
+        monkeypatch.setattr(bp, "_session_owner", None)
 
         expected_options = get_context_options()
         bt = BrowserThread(cdp_url="http://127.0.0.1:9222")
+        monkeypatch.setattr(bp, "_browser", bt)
         try:
+            mock_cdp_browser.new_context.assert_not_called()
+            assert bt._session_context is None
+
+            managed = bt.execute(bp._create_page)
             mock_cdp_browser.new_context.assert_called_once_with(**expected_options)
-            assert bt._session_context is mock_cdp_browser.new_context.return_value
+            assert managed.page is context.new_page.return_value
+            assert bt._session_context is context
         finally:
             bt.stop()
 
@@ -496,17 +531,25 @@ class TestBrowserThreadSessionContext:
         finally:
             bt.stop()
 
-    def test_session_context_recreated_after_restart(self, mock_playwright):
-        """A connection-error restart must rebuild the session context on the
-        reconnected browser, never leaving a stale one bound to the dead conn."""
+    def test_session_context_recreated_after_restart(
+        self, mock_playwright, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reconnect drops the stale context; the next page rebuilds it lazily."""
+        from gptme.tools import _browser_playwright as bp
+
         mock_pw, _ = mock_playwright
         browser1, browser2 = MagicMock(name="browser1"), MagicMock(name="browser2")
         ctx1: MagicMock = browser1.new_context.return_value
         ctx2: MagicMock = browser2.new_context.return_value
         mock_pw.chromium.connect_over_cdp.side_effect = [browser1, browser2]
+        monkeypatch.setattr(bp, "_current_page", None)
+        monkeypatch.setattr(bp, "_current_context", None)
+        monkeypatch.setattr(bp, "_session_owner", None)
 
         bt = BrowserThread(cdp_url="http://127.0.0.1:9222")
+        monkeypatch.setattr(bp, "_browser", bt)
         try:
+            bt.execute(bp._create_page)
             assert bt._session_context is ctx1
 
             call_count = 0
@@ -519,9 +562,14 @@ class TestBrowserThreadSessionContext:
                 return "ok"
 
             assert bt.execute(flaky) == "ok"
-            # Stale context closed; fresh one created on the reconnected browser.
             ctx1.close.assert_called_once()
+            assert bt._session_context is None
+            browser2.new_context.assert_not_called()
+
+            managed = bt.execute(bp._create_page)
+            browser2.new_context.assert_called_once_with(**get_context_options())
             assert bt._session_context is ctx2
+            assert managed.page is ctx2.new_page.return_value
         finally:
             bt.stop()
 

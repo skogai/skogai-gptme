@@ -8,6 +8,8 @@ Covers:
 
 import os
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -22,6 +24,7 @@ from gptme.tools.shell_background import (
     BackgroundJob,
     _wait_readable,
     cleanup_finished_jobs,
+    complete_background_job,
     execute_bg_command,
     execute_jobs_command,
     execute_kill_command,
@@ -70,19 +73,41 @@ class TestAppendToBuffer:
         # Buffer at limit — next append should evict the oldest
         job._append_to_buffer(job.stdout_buffer, "overflow")
         total = sum(len(s) for s in job.stdout_buffer)
-        assert total <= _MAX_BUFFER_SIZE + len("overflow")
+        assert total <= _MAX_BUFFER_SIZE
         # The first chunk should have been removed
         assert job.stdout_buffer[0] == chunk  # second chunk kept
         assert job.stdout_buffer[-1] == "overflow"
         assert len(job.stdout_buffer) == 2
 
-    def test_single_entry_never_evicted(self):
-        """A single buffer entry should never be removed even if oversized."""
+    def test_oversized_single_entry_keeps_tail(self):
+        """A single oversized append must not pin more than _MAX_BUFFER_SIZE."""
         job = _make_job()
-        huge = "x" * (_MAX_BUFFER_SIZE + 100)
+        huge = "head" + ("x" * _MAX_BUFFER_SIZE) + "tail"
         job._append_to_buffer(job.stdout_buffer, huge)
-        assert len(job.stdout_buffer) == 1
-        assert job.stdout_buffer[0] == huge
+        total = sum(len(s) for s in job.stdout_buffer)
+        assert total <= _MAX_BUFFER_SIZE
+        joined = "".join(job.stdout_buffer)
+        assert joined.endswith("tail")
+        assert not joined.startswith("head")
+
+    def test_complete_background_job_truncates_promoted_output(self):
+        job = _make_job()
+        huge = "head" + ("x" * (_MAX_BUFFER_SIZE + 50)) + "tail"
+        complete_background_job(job, huge, "")
+        stdout, _ = job.get_output()
+        assert len(stdout) <= _MAX_BUFFER_SIZE
+        assert stdout.endswith("tail")
+        assert not stdout.startswith("head")
+
+    def test_complete_background_job_advances_buffer_start(self):
+        """Tail-truncated completion must not look like it starts at offset 0."""
+        job = _make_job()
+        huge = "head" + ("x" * (_MAX_BUFFER_SIZE + 50)) + "tail"
+        job._stdout_read_offset = _MAX_BUFFER_SIZE
+        complete_background_job(job, huge, "")
+        stdout, _ = job.get_output(incremental=True)
+        assert stdout.endswith("tail")
+        assert len(stdout) == len(huge) - _MAX_BUFFER_SIZE
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +175,7 @@ class TestJobLifecycle:
         killpg.assert_not_called()
         assert not job.is_running()
 
+    @pytest.mark.slow
     @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups only")
     def test_kill_uses_process_group_captured_at_start(self):
         """Termination must not resolve a possibly reused leader PID."""
@@ -217,6 +243,34 @@ class TestOutputCapture:
         stdout, _ = job.get_output()
         assert len(stdout) >= 100_000
 
+    @pytest.mark.slow
+    def test_direct_job_spool_keeps_prefix_beyond_buffer(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Live spool must retain BEGIN/END after the RAM tail evicts the prefix."""
+        from pathlib import Path
+
+        from gptme.tools.shell_background import format_job_output
+
+        monkeypatch.setattr(
+            "gptme.tools.shell_background._current_log_dir", lambda: Path(tmp_path)
+        )
+        job = start_background_job(
+            f'{sys.executable} -c "'
+            "import sys; sys.stdout.write('BEGIN-MARKER\\n' + 'noisy output\\n' * 180000 + 'END-MARKER\\n'); sys.exit(2)\""
+        )
+        assert job.log_path is not None and job.log_path.exists()
+        assert job.process.wait(timeout=10) == 2
+        assert job._reader_thread is not None
+        job._reader_thread.join(timeout=5)
+        log = job.log_path.read_text()
+        assert "BEGIN-MARKER" in log
+        assert "END-MARKER" in log
+        preview = format_job_output(job, *job.get_output(), complete=True)
+        assert "Full output" in preview
+        assert "not retained" not in preview
+
+    @pytest.mark.slow
     @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups only")
     def test_descendant_holding_pipes_does_not_stall_completion(self):
         """A detached descendant must not suppress the direct child's completion."""
@@ -291,6 +345,36 @@ class TestOutputCapture:
                 assert "bg-high-fd-safe" in stdout
             finally:
                 job.kill()
+
+    @pytest.mark.no_retry
+    @pytest.mark.parametrize("stream", ["stdout", "stderr"])
+    def test_invalid_utf8_pipe_output(self, stream: str) -> None:
+        """Malformed and incomplete bytes retain replacement decoding at EOF."""
+        fd = 1 if stream == "stdout" else 2
+        payload = b"before\xffafter\xe2\x82"
+        script = f"import os; os.write({fd}, {payload!r})"
+        job = start_background_job(
+            f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+        )
+        job.process.wait(timeout=5)
+        assert job._reader_thread is not None
+        job._reader_thread.join(timeout=5)
+        assert not job._reader_thread.is_alive()
+        index = 0 if stream == "stdout" else 1
+        assert job.get_output()[index] == payload.decode("utf-8", errors="replace")
+
+    @pytest.mark.no_retry
+    def test_utf8_decoder_state_is_separate_for_each_stream(self) -> None:
+        """Bytes from stderr must not complete a pending stdout character."""
+        script = "import os; os.write(1, b'\\xe2'); os.write(2, b'\\x82\\xac')"
+        job = start_background_job(
+            f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+        )
+        job.process.wait(timeout=5)
+        assert job._reader_thread is not None
+        job._reader_thread.join(timeout=5)
+        assert not job._reader_thread.is_alive()
+        assert job.get_output() == ("\ufffd", "\ufffd\ufffd")
 
 
 # ---------------------------------------------------------------------------
@@ -550,11 +634,32 @@ class TestExecuteBgCommand:
         assert "Started background job" in msgs[0].content
         assert "#" in msgs[0].content
 
+    def test_deleted_session_cwd(self, tmp_path):
+        """A spawn failure yields an error without registering a phantom job."""
+        import contextvars
+
+        from gptme.util.workspace import set_workspace_cwd
+
+        ws = tmp_path / "deleted-workspace"
+        ws.mkdir()
+        ws.rmdir()
+
+        def run():
+            set_workspace_cwd(str(ws))
+            return list(execute_bg_command("printf never-started"))
+
+        msgs = contextvars.copy_context().run(run)
+        assert len(msgs) == 1
+        assert "Failed to start background job" in msgs[0].content
+        assert str(ws) in msgs[0].content
+        assert list_background_jobs() == []
+
     def test_denylisted_command(self):
         """Commands on the deny list should be rejected."""
         msgs = list(execute_bg_command("rm -rf /"))
         assert len(msgs) == 1
         assert "denied" in msgs[0].content.lower()
+        assert "Nothing was executed" in msgs[0].content
 
 
 # ---------------------------------------------------------------------------
@@ -630,6 +735,21 @@ class TestExecuteOutputCommand:
         msgs = list(execute_output_command(str(job.id)))
         assert "Finished" in msgs[0].content
         assert "No output yet" in msgs[0].content
+
+    def test_wait_after_guard_kill_shows_reason(self):
+        """`wait N` on a guard-killed job must say why it died, not only -15 (#5247)."""
+        from gptme.tools.shell_background import (
+            _record_kill_reason,
+            execute_wait_command,
+        )
+
+        job = start_background_job("sleep 60")
+        _record_kill_reason(job, "Killed by the memory guard: RSS over limit.")
+        job.kill()
+        msgs = list(execute_wait_command(str(job.id), "5"))
+        assert "Killed by the memory guard" in msgs[-1].content
+        msgs = list(execute_kill_command(str(job.id)))
+        assert "Killed by the memory guard" in msgs[0].content
 
     def test_long_stdout_truncated(self):
         """Stdout longer than 8000 chars should be truncated."""
@@ -717,6 +837,7 @@ class TestThreadSafety:
             j._reader_thread.join(timeout=2)
             assert not j._reader_thread.is_alive()
 
+    @pytest.mark.slow
     def test_concurrent_get_output(self):
         """Reading output while writer thread is active should not crash."""
         job = start_background_job(
@@ -759,6 +880,134 @@ class TestEdgeCases:
         time.sleep(0.5)
         stdout, _ = job.get_output()
         assert "hello" in stdout  # valid portion preserved
+
+    def test_utf8_split_across_reads_2byte(self):
+        """A 2-byte UTF-8 character split across two reads must not be replaced."""
+        job = _make_job()
+        stdout_fd = 0
+        # é = U+00E9 = \xc3 \xa9
+        job._append_output(stdout_fd, stdout_fd, b"\xc3")
+        stdout, _ = job.get_output()
+        assert "�" not in stdout, (
+            "first byte of 2-byte seq should be buffered, not replaced"
+        )
+        job._append_output(stdout_fd, stdout_fd, b"\xa9")
+        stdout, _ = job.get_output()
+        assert "\xe9" in stdout or "é" in stdout, (
+            "completed 2-byte seq should decode to é"
+        )
+        assert "�" not in stdout
+
+    def test_utf8_split_across_reads_3byte(self):
+        """A 3-byte UTF-8 character split across two reads must not be replaced."""
+        job = _make_job()
+        stdout_fd = 0
+        # € = U+20AC = \xe2 \x82 \xac
+        job._append_output(stdout_fd, stdout_fd, b"\xe2\x82")
+        stdout, _ = job.get_output()
+        assert "�" not in stdout
+        job._append_output(stdout_fd, stdout_fd, b"\xac")
+        stdout, _ = job.get_output()
+        assert "€" in stdout
+        assert "�" not in stdout
+
+    def test_utf8_split_across_reads_4byte(self):
+        """A 4-byte UTF-8 character split byte-by-byte must not be replaced."""
+        job = _make_job()
+        stdout_fd = 0
+        # 𝄞 = U+1D11E = \xf0 \x9d \x84 \x9e
+        for byte in [b"\xf0", b"\x9d", b"\x84"]:
+            job._append_output(stdout_fd, stdout_fd, byte)
+            stdout, _ = job.get_output()
+            assert "�" not in stdout, "incomplete bytes must be buffered"
+        job._append_output(stdout_fd, stdout_fd, b"\x9e")
+        stdout, _ = job.get_output()
+        assert "\U0001d11e" in stdout or "𝄞" in stdout
+        assert "�" not in stdout
+
+    def test_utf8_incomplete_at_eof_emits_replacement(self):
+        """An incomplete sequence at stream EOF must be replaced (not silently dropped)."""
+        job = _make_job()
+        stdout_fd = 0
+        job._append_output(stdout_fd, stdout_fd, b"\xc3")
+        job._append_output(stdout_fd, stdout_fd, b"", final=True)
+        stdout, _ = job.get_output()
+        assert "�" in stdout, "incomplete seq at EOF should emit replacement char"
+
+    def test_utf8_stderr_split_across_reads(self):
+        """Split multibyte characters on stderr are also reassembled."""
+        job = _make_job()
+        stdout_fd = 0
+        stderr_fd = 1
+        # é = \xc3 \xa9
+        job._append_output(stderr_fd, stdout_fd, b"\xc3")
+        _, stderr = job.get_output()
+        assert "�" not in stderr
+        job._append_output(stderr_fd, stdout_fd, b"\xa9")
+        _, stderr = job.get_output()
+        assert "é" in stderr
+        assert "�" not in stderr
+
+    @pytest.mark.parametrize(
+        "exit_path", ["drain_limit", "read_error", "poll_error", "stop", "eof"]
+    )
+    def test_utf8_finalized_before_completion(self, exit_path):
+        """Every reader exit preserves pending bytes on both streams exactly once."""
+        process = Mock()
+        process.stdout.fileno.return_value = 10
+        process.stderr.fileno.return_value = 11
+        process.poll.return_value = 0 if exit_path == "drain_limit" else None
+        job = BackgroundJob(0, "test", process, time.time())
+        reads = {10: 0, 11: 0}
+        polls = 0
+
+        def read(fd, size):
+            reads[fd] += 1
+            if reads[fd] == 1:
+                return b"out\xc3" if fd == 10 else b"err\xe2\x82"
+            if exit_path == "read_error":
+                raise OSError("pipe closed")
+            return b""
+
+        def wait_readable(fds, timeout):
+            nonlocal polls
+            polls += 1
+            if polls > 1:
+                if exit_path == "poll_error":
+                    raise OSError("poll failed")
+                if exit_path == "stop":
+                    job._stop_event.set()
+                    return []
+            return fds
+
+        completion_outputs = []
+        with (
+            patch("gptme.tools.shell_background._is_windows", False),
+            patch("gptme.tools.shell_background.os.read", side_effect=read),
+            patch(
+                "gptme.tools.shell_background._wait_readable",
+                side_effect=wait_readable,
+            ),
+            patch(
+                "gptme.tools.shell_background.time.monotonic", side_effect=[0.0, 2.0]
+            ),
+            patch(
+                "gptme.tools.shell_background._notify_completion",
+                side_effect=lambda completed: completion_outputs.append(
+                    completed.get_output()
+                ),
+            ),
+        ):
+            if exit_path in ("read_error", "eof"):
+                # Exit after both fds have been discarded, without a live child.
+                process.poll.side_effect = [None, None, 0]
+            job._read_output()
+
+        assert job._capture_partial == (exit_path != "eof")
+        assert completion_outputs == [("out�", "err�")]
+        assert job.get_output() == ("out�", "err�")
+        assert job._stdout_decoder.getstate()[0] == b""
+        assert job._stderr_decoder.getstate()[0] == b""
 
     @pytest.mark.slow
     def test_rapid_start_and_kill(self):
@@ -1101,3 +1350,110 @@ def test_session_end_cleans_up_conversation_jobs():
         assert get_background_job(job.id) is None
     finally:
         current_conversation_id.reset(token)
+
+
+# ---------------------------------------------------------------------------
+# GPTME_SANDBOX
+# ---------------------------------------------------------------------------
+
+
+def _finished_output(job, timeout: float = 10) -> str:
+    job.process.wait(timeout=timeout)
+    deadline = time.time() + timeout
+    while job.is_running() and time.time() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.3)
+    return job.get_output()[0]
+
+
+class TestBackgroundJobSandbox:
+    """Background jobs get the same GPTME_SANDBOX treatment as the shell."""
+
+    def test_wrapped_like_foreground_shell(self, monkeypatch):
+        monkeypatch.setenv("GPTME_SANDBOX", "bwrap")
+        monkeypatch.setenv("GPTME_TEST_SECRET", "s3cret")
+        with (
+            patch(
+                "gptme.sandbox.SandboxConfig.check_available",
+                return_value=(True, "ok"),
+            ),
+            patch(
+                "gptme.sandbox.wrap_shell_cmd",
+                side_effect=lambda cfg, cmd: ["env", "GPTME_WRAPPED=1", *cmd],
+            ),
+        ):
+            job = start_background_job('echo "w=$GPTME_WRAPPED s=$GPTME_TEST_SECRET"')
+        assert _finished_output(job).strip() == "w=1 s="
+
+    def test_env_scrubbed_for_non_shell_backend(self, monkeypatch):
+        monkeypatch.setenv("GPTME_SANDBOX", "docker")
+        monkeypatch.setenv("GPTME_TEST_SECRET", "s3cret")
+        with patch(
+            "gptme.sandbox.SandboxConfig.check_available",
+            return_value=(True, "ok"),
+        ):
+            job = start_background_job('echo "s=$GPTME_TEST_SECRET"')
+        assert _finished_output(job).strip() == "s="
+
+    def test_unavailable_backend_refuses_to_start(self, monkeypatch):
+        monkeypatch.setenv("GPTME_SANDBOX", "firejail")
+        with (
+            patch(
+                "gptme.sandbox.SandboxConfig.check_available",
+                return_value=(False, "missing"),
+            ),
+            patch("gptme.tools.shell_background.subprocess.Popen") as popen,
+            pytest.raises(RuntimeError, match="not available"),
+        ):
+            start_background_job("true")
+        popen.assert_not_called()
+
+    def test_bind_root_does_not_follow_cd(self, monkeypatch, tmp_path):
+        """`cd` to a parent must not widen the sandbox bind.
+
+        Binding the live cwd turned ``cd /home`` into ``--bind /home /home``,
+        which mounts the host's real /home read-write inside the sandbox.
+        """
+        from gptme.util.workspace import pin_sandbox_root
+
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        monkeypatch.setenv("GPTME_SANDBOX", "bwrap")
+        pin_sandbox_root(workspace)
+        seen: list = []
+
+        def _record(cfg, cmd):
+            seen.append(cfg.workspace)
+            return cmd
+
+        with (
+            patch(
+                "gptme.sandbox.SandboxConfig.check_available",
+                return_value=(True, "ok"),
+            ),
+            patch("gptme.sandbox.wrap_shell_cmd", side_effect=_record),
+        ):
+            monkeypatch.chdir(tmp_path)  # simulate `cd ..` out of the workspace
+            start_background_job("true").process.wait(timeout=10)
+        assert seen == [workspace.resolve()]
+
+    @pytest.mark.skipif(
+        sys.platform != "linux" or not shutil.which("bwrap"),
+        reason="needs bubblewrap",
+    )
+    def test_real_bwrap_hides_host_files(self, monkeypatch, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("host-only")
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        monkeypatch.setenv("GPTME_SANDBOX", "bwrap")
+        monkeypatch.chdir(workspace)
+        probe = start_background_job("true")
+        probe.process.wait(timeout=10)
+        if probe.process.returncode != 0:
+            pytest.skip("bwrap cannot create namespaces here")
+        job = start_background_job(
+            f"cat {shlex.quote(str(outside / 'secret.txt'))} || echo blocked"
+        )
+        assert "host-only" not in _finished_output(job)

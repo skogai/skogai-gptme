@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { isDefaultPreset } from '../ServerSelector';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { addServer } from '@/stores/servers';
 import type { ServerConfig, ServerRegistry } from '@/types/servers';
 
 // ── Shared mock state ──────────────────────────────────────────────────────
@@ -17,9 +18,11 @@ let mockRegistry: ServerRegistry = {
 // ── Mocks ──────────────────────────────────────────────────────────────────
 
 const mockSwitchServer = jest.fn(() => Promise.resolve());
+const mockConnect = jest.fn(() => Promise.resolve());
 
 jest.mock('@/contexts/ApiContext', () => ({
   useApi: () => ({
+    connect: mockConnect,
     switchServer: mockSwitchServer,
     isConnected$: { get: () => false },
     isConnecting$: { get: () => false },
@@ -269,6 +272,74 @@ describe('ServerSelector in non-embedded mode', () => {
     expect(container.firstChild).not.toBeNull();
   });
 
+  it('retries the connection when the already-primary server is clicked while disconnected', async () => {
+    const user = userEvent.setup();
+    const checkConnection = jest.fn().mockResolvedValue(true);
+    const { getClientForServer } =
+      jest.requireMock<typeof import('@/stores/serverClients')>('@/stores/serverClients');
+    const { connectServer, disconnectServer } =
+      jest.requireMock<typeof import('@/stores/servers')>('@/stores/servers');
+    (connectServer as jest.Mock).mockClear();
+    (disconnectServer as jest.Mock).mockClear();
+    // Registry says the Local server is connected, but its live connection is down.
+    (getClientForServer as jest.Mock).mockImplementation(() => ({
+      isConnected$: { get: () => false },
+      checkConnection,
+    }));
+
+    render(
+      <TooltipProvider>
+        <ServerSelector />
+      </TooltipProvider>
+    );
+
+    await user.click(screen.getByText('Local'));
+    const row = await screen.findByRole('button', { name: /127\.0\.0\.1:5700/ });
+    await user.click(row);
+
+    await waitFor(() => expect(checkConnection).toHaveBeenCalled());
+    // A successful retry must not mutate the registry either.
+    expect(connectServer).not.toHaveBeenCalled();
+    expect(disconnectServer).not.toHaveBeenCalled();
+
+    (getClientForServer as jest.Mock).mockReturnValue(null);
+  });
+
+  it('does not drop the primary server when a retry probe fails', async () => {
+    const user = userEvent.setup();
+    const checkConnection = jest.fn().mockResolvedValue(false);
+    const { getClientForServer } =
+      jest.requireMock<typeof import('@/stores/serverClients')>('@/stores/serverClients');
+    const { connectServer, disconnectServer } =
+      jest.requireMock<typeof import('@/stores/servers')>('@/stores/servers');
+    const { toast } = jest.requireMock<typeof import('sonner')>('sonner');
+    (connectServer as jest.Mock).mockClear();
+    (disconnectServer as jest.Mock).mockClear();
+    (toast.error as jest.Mock).mockClear();
+    (getClientForServer as jest.Mock).mockImplementation(() => ({
+      isConnected$: { get: () => false },
+      checkConnection,
+    }));
+
+    render(
+      <TooltipProvider>
+        <ServerSelector />
+      </TooltipProvider>
+    );
+
+    await user.click(screen.getByText('Local'));
+    const row = await screen.findByRole('button', { name: /127\.0\.0\.1:5700/ });
+    await user.click(row);
+
+    // The regression: a failed probe used to disconnect the server, which
+    // silently promoted another connected server to primary.
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(connectServer).not.toHaveBeenCalled();
+    expect(disconnectServer).not.toHaveBeenCalled();
+
+    (getClientForServer as jest.Mock).mockReturnValue(null);
+  });
+
   it('focuses and marks the server URL invalid when submitted empty', async () => {
     const user = userEvent.setup();
     render(
@@ -285,5 +356,55 @@ describe('ServerSelector in non-embedded mode', () => {
     await waitFor(() => expect(urlInput).toHaveFocus());
     expect(urlInput).toHaveAttribute('aria-invalid', 'true');
     expect(urlInput).toHaveAccessibleDescription('Server URL is required');
+  });
+
+  it('masks the auth token input in the add dialog', async () => {
+    const user = userEvent.setup();
+    render(
+      <TooltipProvider>
+        <ServerSelector />
+      </TooltipProvider>
+    );
+
+    await user.click(screen.getByText('Local'));
+    await user.click(await screen.findByRole('button', { name: 'Add server' }));
+    await user.click(screen.getByLabelText('Add Authorization header'));
+
+    const input = screen.getByLabelText('User Token');
+    expect(input).toHaveAttribute('type', 'password');
+    expect(input).toHaveAttribute('autocomplete', 'new-password');
+  });
+});
+
+describe('ServerSelector adding the hidden Local preset', () => {
+  afterEach(() => {
+    mockIsEmbedded = false;
+    mockSwitchServer.mockClear();
+    mockConnect.mockClear();
+  });
+
+  it('connects when the claimed server is already primary', async () => {
+    mockIsEmbedded = true;
+    // Local stays primary when switching to the listed server failed.
+    mockRegistry = {
+      servers: [LOCAL_PRESET, FLEET_SERVER],
+      activeServerId: 'local',
+      connectedServerIds: ['local'],
+    };
+    mockSwitchServer.mockRejectedValueOnce(new Error('offline'));
+    jest.mocked(addServer).mockReturnValueOnce({ ...LOCAL_PRESET, isPreset: false });
+    const user = userEvent.setup();
+    render(
+      <TooltipProvider>
+        <ServerSelector />
+      </TooltipProvider>
+    );
+
+    await user.click(screen.getByRole('button', { name: /Cloud/ }));
+    await user.click(screen.getByRole('button', { name: 'Add server' }));
+    await user.type(screen.getByRole('textbox', { name: 'Server URL' }), LOCAL_PRESET.baseUrl);
+    fireEvent.click(screen.getByRole('button', { name: 'Add & Connect' }));
+
+    await waitFor(() => expect(mockConnect).toHaveBeenCalledWith(undefined, 'local'));
   });
 });

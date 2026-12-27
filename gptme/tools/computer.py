@@ -110,8 +110,14 @@ from enum import Enum
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Literal, TypedDict
 
+from ..util.install import get_browser_setup_commands
+from ..util.workspace import current_workspace
 from ._computer_gate import action_risk_level, sensitive_action_gate
-from .base import ToolFunction, ToolSpec, ToolUse
+from .base import (
+    ToolFunction,
+    ToolSpec,
+    ToolUse,
+)
 from .computer_transport import ComputerTransport, _resize_image, get_transport
 from .screenshot import screenshot
 from .vision import view_image
@@ -147,11 +153,12 @@ def _stream_action_risk(
     text: str | None = None,
     coordinate: tuple[int, int] | None = None,
 ) -> None:
-    """Emit a live risk-label record to the parent agent's progress queue.
+    """Emit a live risk-label record to the parent agent via its progress channel.
 
     Called by ``computer()`` after sensitive-action gating succeeds.  When the
     current execution context is a ``computer_task()`` subagent, the record is
-    forwarded to the parent agent via ``notify_progress()`` so the parent can
+    forwarded to the parent agent via ``send_progress_to_parent()`` (in-process
+    queue for thread mode, file channel for subprocess mode) so the parent can
     track each action's risk level in real-time rather than having to wait for
     the subagent to finish and then call ``gptme-util computer audit-log``.
 
@@ -173,10 +180,10 @@ def _stream_action_risk(
     try:
         import json as _json
 
-        from .subagent import get_current_agent_id, notify_progress
+        from .progress import send_progress_to_parent
+        from .subagent import get_current_agent_id
 
-        agent_id = get_current_agent_id()
-        if agent_id is None:
+        if get_current_agent_id() is None:
             return
 
         risk = action_risk_level(action)
@@ -186,9 +193,9 @@ def _stream_action_risk(
         if risk == "sensitive" and text is not None:
             record["text_len"] = len(text.encode())
 
-        notify_progress(
-            agent_id, f"action:{_json.dumps(record, separators=(',', ':'))}"
-        )
+        # Routes thread-mode updates to the in-process queue and subprocess
+        # updates to the parent-polled file channel (#4910).
+        send_progress_to_parent(f"action:{_json.dumps(record, separators=(',', ':'))}")
     except Exception:
         pass  # never let streaming failures interrupt the action
 
@@ -294,9 +301,53 @@ def _get_api_resolution() -> tuple[int, int]:
             default_resolution = res
     if default_resolution is None:
         default_resolution = MAX_SCALING_TARGETS["XGA"]
-    width = int(os.getenv("WIDTH", str(default_resolution["width"])))
-    height = int(os.getenv("HEIGHT", str(default_resolution["height"])))
-    return width, height
+    return _get_env_resolution(
+        default_resolution["width"], default_resolution["height"]
+    )
+
+
+# Invalid values already warned about. computer() and the native screenshot
+# transport poll every 50-500 ms, so warning each time would flood the output
+# (cf. the cached GPTME_AGENT_COLOR warning in gptme.constants).
+_WARNED_ENV_VALUES: set[tuple[str, str]] = set()
+
+
+def _get_env_resolution(default_width: int, default_height: int) -> tuple[int, int]:
+    """WIDTH/HEIGHT from the env, or the default pair if either is invalid.
+
+    WIDTH/HEIGHT are generic names other tools export, so a non-numeric or
+    non-positive value must not crash. If either value is invalid, both
+    dimensions fall back together: pairing one user value with one default
+    would scale x and y differently when clicking. An *unset* variable keeps
+    its default, so exporting only WIDTH still selects that API width.
+    """
+    values: dict[str, int] = {}
+    invalid = False
+    for name, default in (("WIDTH", default_width), ("HEIGHT", default_height)):
+        raw = os.getenv(name)
+        if raw is None:
+            values[name] = default
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value <= 0:
+            invalid = True
+            if (name, raw) not in _WARNED_ENV_VALUES:
+                _WARNED_ENV_VALUES.add((name, raw))
+                logger.warning(
+                    "Ignoring invalid %s=%r, using %dx%d",
+                    name,
+                    raw,
+                    default_width,
+                    default_height,
+                )
+        else:
+            values[name] = value
+    if invalid:
+        return default_width, default_height
+    return values["WIDTH"], values["HEIGHT"]
 
 
 def _chunks(s: str, chunk_size: int) -> list[str]:
@@ -304,8 +355,13 @@ def _chunks(s: str, chunk_size: int) -> list[str]:
     return [s[i : i + chunk_size] for i in range(0, len(s), chunk_size)]
 
 
-def _get_display_resolution() -> tuple[int, int]:
-    """Get the physical display resolution."""
+def _get_display_resolution(display: str | None = None) -> tuple[int, int]:
+    """Get the physical display resolution.
+
+    On Linux, ``xrandr`` is asked about ``display`` (default: ``$DISPLAY`` or
+    ``:1``), the same display xdotool and scrot use, even when ``DISPLAY`` is unset.
+    """
+    disp = display or os.environ.get("DISPLAY") or ":1"
     try:
         if IS_MACOS:
             output = subprocess.check_output(
@@ -319,7 +375,12 @@ def _get_display_resolution() -> tuple[int, int]:
                     height = int(parts[1].split()[0].strip())
                     return width, height
         else:
-            output = subprocess.check_output(["xrandr"], text=True, timeout=10)
+            output = subprocess.check_output(
+                ["xrandr"],
+                text=True,
+                timeout=10,
+                env={**os.environ, "DISPLAY": disp},
+            )
             for line in output.splitlines():
                 if "*" in line:  # Current resolution has an asterisk
                     # Parse "2560x1440" from the line
@@ -332,7 +393,14 @@ def _get_display_resolution() -> tuple[int, int]:
         ValueError,
         IndexError,
     ) as e:
-        raise RuntimeError(f"Failed to get display resolution: {e}") from e
+        # Only a failed xrandr call points at the display; a parse error does not.
+        hint = (
+            f" on DISPLAY={disp} (is an X server running there? Set DISPLAY or use xvfb-run)"
+            if not IS_MACOS
+            and isinstance(e, subprocess.CalledProcessError | subprocess.TimeoutExpired)
+            else ""
+        )
+        raise RuntimeError(f"Failed to get display resolution{hint}: {e}") from e
     raise RuntimeError("Failed to get display resolution")
 
 
@@ -485,12 +553,11 @@ def _macos_type(text: str) -> None:
 
     Security:
         - Uses cliclick for reliable input
-        - Text is properly escaped
+        - Passes argv directly (no shell), so text needs no quoting
     """
-    safe_text = shlex.quote(text)
     try:
         subprocess.run(
-            ["cliclick", "t:" + safe_text],
+            ["cliclick", "t:" + text],
             check=True,
             capture_output=True,
             text=True,
@@ -1480,7 +1547,7 @@ def _dispatch_transport(
         if IS_MACOS:
             tree = _macos_accessibility_tree()
         else:
-            display = os.getenv("DISPLAY", ":1")
+            display = os.getenv("DISPLAY") or ":1"
             tree = _linux_accessibility_tree(display)
         print(tree)
         return None
@@ -1500,7 +1567,7 @@ def _dispatch_transport(
                 role_name.strip(), element_name.strip()
             )
         else:
-            display = os.getenv("DISPLAY", ":1")
+            display = os.getenv("DISPLAY") or ":1"
             x, y = _linux_click_accessible_element(
                 role_name.strip(), element_name.strip(), display
             )
@@ -1539,7 +1606,7 @@ def computer(
     if transport:
         return _dispatch_transport(transport, action, text, coordinate)
 
-    display = os.getenv("DISPLAY", ":1")
+    display = os.getenv("DISPLAY") or ":1"
     # Default API space resolution
     # Get actual display resolution and calculate aspect ratio
     display_width, display_height = _get_display_resolution()
@@ -1567,20 +1634,9 @@ def computer(
         default_resolution = MAX_SCALING_TARGETS["XGA"]
         logger.info("Fallback to XGA resolution")
 
-    _width_str = os.getenv("WIDTH", str(default_resolution["width"]))
-    _height_str = os.getenv("HEIGHT", str(default_resolution["height"]))
-    try:
-        width = int(_width_str)
-    except ValueError as e:
-        raise ValueError(
-            f"Invalid WIDTH env var: must be an integer, got {_width_str!r}"
-        ) from e
-    try:
-        height = int(_height_str)
-    except ValueError as e:
-        raise ValueError(
-            f"Invalid HEIGHT env var: must be an integer, got {_height_str!r}"
-        ) from e
+    width, height = _get_env_resolution(
+        default_resolution["width"], default_resolution["height"]
+    )
     logger.info(f"Using API space resolution: {width}x{height}")
 
     if action in ("mouse_move", "left_click_drag"):
@@ -2178,8 +2234,7 @@ def observe_web(url: str, screenshot_too: bool = False) -> list[Message]:
         else:
             _playwright_missing = True
             _failure_reasons.append(
-                "Playwright not installed — snapshot_url unavailable "
-                "(fix: pip install playwright && playwright install chromium)"
+                "Playwright not installed — snapshot_url unavailable"
             )
     except Exception as e:
         _failure_reasons.append(f"snapshot_url raised: {e}")
@@ -2236,8 +2291,7 @@ def observe_web(url: str, screenshot_too: bool = False) -> list[Message]:
                 "system",
                 f"observe_web({url!r}) failed — no observation could be collected.\n"
                 f"Reasons: {detail}\n"
-                "To enable structured web observation: "
-                "pip install playwright && playwright install chromium",
+                f"To enable structured web observation:\n{get_browser_setup_commands()}",
             )
         )
 
@@ -2440,7 +2494,8 @@ def start_recording(
     use it as a context manager.
 
     Args:
-        output: Destination path for the MP4 file.  Defaults to a timestamped
+        output: Destination path for the MP4 file, relative to the session
+            workspace. Absolute paths are supported. Defaults to a timestamped
             file in the system temp directory.
         fps: Frames per second (default 10 — suitable for UI demos; increase
             to 24+ for smooth game recordings).
@@ -2477,11 +2532,11 @@ def start_recording(
         os.close(fd)
         output_path = Path(tmp)
     else:
-        output_path = Path(output)
+        output_path = current_workspace() / Path(output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    disp: str = display if display is not None else os.environ.get("DISPLAY", ":1")
-    width, height = _get_display_resolution()
+    disp: str = display or os.environ.get("DISPLAY") or ":1"
+    width, height = _get_display_resolution(disp)
     cmd = _ffmpeg_record_cmd(output_path, fps, None, disp, width, height)
 
     stderr_log = tempfile.TemporaryFile()
@@ -2522,7 +2577,8 @@ def record_screen(
     Blocks for *duration* seconds.
 
     Args:
-        output: Destination path for the MP4 file.  Defaults to a timestamped
+        output: Destination path for the MP4 file, relative to the session
+            workspace. Absolute paths are supported. Defaults to a timestamped
             file in the system temp directory.
         duration: How many seconds to record (default 10).
         fps: Frames per second (default 10).

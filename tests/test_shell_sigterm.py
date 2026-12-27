@@ -9,16 +9,32 @@ from pathlib import Path
 
 import pytest
 
+from gptme.tools.subagent.execution import _monitor_subprocess
+from gptme.tools.subagent.types import Subagent
+
 pytestmark = pytest.mark.skipif(
     os.name == "nt", reason="POSIX signals and process groups"
 )
 
 
-@pytest.mark.parametrize("mode", ["terminate", "default-return", "ignore", "custom"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "terminate",
+        "python-terminate",
+        "python-exit",
+        "subagent-timeout",
+        "subagent-timeout-shell",
+        "default-return",
+        "ignore",
+        "custom",
+    ],
+)
 def test_cli_sigterm_cleans_background_job(tmp_path: Path, mode: str) -> None:
     ready = tmp_path / "ready"
     script = r"""
 import importlib
+import os
 import signal
 import socket
 import sys
@@ -51,11 +67,32 @@ elif mode == "custom":
     signal.signal(signal.SIGTERM, lambda signum, frame: None)
 previous_handler = signal.getsignal(signal.SIGTERM)
 def fake_chat(*args, **kwargs):
-    job = start_background_job("exec sleep 120")
+    if mode == "subagent-timeout-shell":
+        from gptme.tools.shell import ShellSession
+        shell = ShellSession()
+        code, stdout, stderr = shell.run("sleep 300 & echo $!", output=False)
+        assert code == 0, stderr
+        child_pid = int(stdout.strip())
+    else:
+        job = start_background_job("exec sleep 300")
+        child_pid = job.process.pid
     temporary = ready.with_suffix(".tmp")
-    temporary.write_text(str(job.process.pid))
+    if mode.startswith("python-"):
+        from gptme.tools.python import execute_python
+        code = (
+            "from pathlib import Path\nimport time\n"
+            f"Path({str(temporary)!r}).write_text({f'{child_pid} {os.getpgid(child_pid)}'!r})\n"
+            f"Path({str(temporary)!r}).replace({str(ready)!r})\n"
+            + ("time.sleep(30)" if mode == "python-terminate" else "raise SystemExit(7)")
+        )
+        list(execute_python(code, [], None))
+        # A user-cell exit is an ordinary tool error. An external SIGTERM must
+        # instead escape the cell and run the CLI's finally cleanup.
+        assert mode == "python-exit", "CLI resumed after SIGTERM in IPython"
+        return
+    temporary.write_text(f"{child_pid} {os.getpgid(child_pid)}")
     temporary.replace(ready)
-    if mode == "terminate":
+    if mode == "terminate" or mode.startswith("subagent-timeout"):
         signal.pause()
     elif mode == "default-return":
         assert callable(signal.getsignal(signal.SIGTERM))
@@ -80,8 +117,11 @@ assert signal.getsignal(signal.SIGTERM) == previous_handler
         XDG_CONFIG_HOME=str(tmp_path / "config"),
         XDG_DATA_HOME=str(tmp_path / "data"),
         XDG_STATE_HOME=str(tmp_path / "state"),
+        HOME=str(tmp_path / "home"),
+        GPTME_IPYTHON_BACKEND="inprocess",
     )
     child_pid = None
+    child_pgid = None
     with subprocess.Popen(
         [sys.executable, "-c", script, str(ready), mode],
         cwd=tmp_path,
@@ -99,19 +139,37 @@ assert signal.getsignal(signal.SIGTERM) == previous_handler
             if not ready.exists():
                 stdout, stderr = process.communicate(timeout=5)
                 pytest.fail(f"CLI failed before job start: {stdout}\n{stderr}")
-            child_pid = int(ready.read_text())
-            if mode == "terminate":
+            child_pid, child_pgid = map(int, ready.read_text().split())
+            if mode in {"terminate", "python-terminate"}:
                 os.kill(child_pid, 0)
                 process.send_signal(signal.SIGTERM)
+            elif mode.startswith("subagent-timeout"):
+                os.kill(child_pid, 0)
+                subagent = Subagent(
+                    agent_id=f"cli-timeout-cleanup-{mode}",
+                    prompt="test",
+                    thread=None,
+                    logdir=tmp_path,
+                    model=None,
+                    process=process,
+                    execution_mode="subprocess",
+                    timeout=2,
+                )
+                _monitor_subprocess(subagent)
             stdout, stderr = process.communicate(timeout=10)
             with pytest.raises(ProcessLookupError):
                 os.kill(child_pid, 0)
-            expected_code = 128 + signal.SIGTERM if mode == "terminate" else 0
+            expected_code = (
+                128 + signal.SIGTERM
+                if mode in {"terminate", "python-terminate"}
+                or mode.startswith("subagent-timeout")
+                else 0
+            )
             assert process.returncode == expected_code, (stdout, stderr)
         finally:
-            if child_pid is not None:
+            if child_pgid is not None:
                 try:
-                    os.killpg(child_pid, signal.SIGKILL)
+                    os.killpg(child_pgid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
             if process.poll() is None:

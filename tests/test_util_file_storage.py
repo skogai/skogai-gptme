@@ -4,10 +4,12 @@ Tests the content-addressable file storage system used for
 preserving file versions in conversation history.
 """
 
+import errno
 from pathlib import Path
 
 import pytest
 
+from gptme.util import file_storage
 from gptme.util.file_storage import (
     compute_file_hash,
     get_files_dir,
@@ -128,6 +130,100 @@ class TestGetFilesDir:
 class TestStoreFile:
     """Tests for store_file — content-addressable storage."""
 
+    @pytest.mark.parametrize("cached_copy", [False, True])
+    def test_changed_source_is_stored_under_the_copied_content_hash(
+        self,
+        logdir: Path,
+        sample_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        cached_copy: bool,
+    ) -> None:
+        """An edit between hashing and copying must not poison historical versions."""
+        original = sample_file.read_bytes()
+        changed = b"print('edited while attaching')\n"
+        existing_path = None
+        existing_mtime = None
+        if cached_copy:
+            other = tmp_path / "other.py"
+            other.write_bytes(changed)
+            _, existing_name = store_file(logdir, other)
+            existing_path = logdir / "files" / existing_name
+            existing_mtime = existing_path.stat().st_mtime_ns
+
+        copy = file_storage.shutil.copy2
+
+        def copy_after_edit(source: Path, destination: Path) -> None:
+            source.write_bytes(changed)
+            copy(source, destination)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(file_storage.shutil, "copy2", copy_after_edit)
+            file_hash, stored_name = store_file(logdir, sample_file)
+
+        stored_path = logdir / "files" / stored_name
+        assert stored_path.read_bytes() == changed
+        assert file_hash == compute_file_hash(stored_path)
+        if existing_path is not None:
+            assert stored_path == existing_path
+            assert existing_path.stat().st_mtime_ns == existing_mtime
+
+        sample_file.write_bytes(original)
+        _, restored_name = store_file(logdir, sample_file)
+        assert (logdir / "files" / restored_name).read_bytes() == original
+        assert len(list((logdir / "files").iterdir())) == 2
+
+    def test_failed_copy_can_be_retried(
+        self, logdir: Path, sample_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A partial copy must not become a reusable attachment."""
+
+        def fail_copy(source: Path, destination: Path) -> None:
+            Path(destination).write_bytes(source.read_bytes()[:5])
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(file_storage.shutil, "copy2", fail_copy)
+            with pytest.raises(OSError, match="No space left"):
+                store_file(logdir, sample_file)
+
+        _, stored_name = store_file(logdir, sample_file)
+        assert (logdir / "files" / stored_name).read_bytes() == sample_file.read_bytes()
+        assert list((logdir / "files").iterdir()) == [logdir / "files" / stored_name]
+
+    def test_attachment_is_unavailable_until_copy_completes(
+        self, logdir: Path, sample_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Readers must not see incomplete attachment bytes."""
+        file_hash = compute_file_hash(sample_file)
+        copy = file_storage.shutil.copy2
+
+        def observe_copy(source: Path, destination: Path) -> None:
+            Path(destination).write_bytes(source.read_bytes()[:5])
+            assert get_stored_path(logdir, file_hash, ".py") is None
+            copy(source, destination)
+
+        monkeypatch.setattr(file_storage.shutil, "copy2", observe_copy)
+        _, stored_name = store_file(logdir, sample_file)
+        assert (logdir / "files" / stored_name).read_bytes() == sample_file.read_bytes()
+
+    def test_failed_publication_cleans_up(
+        self, logdir: Path, sample_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Failed publication leaves no cache entry or staging files."""
+
+        def fail_replace(self: Path, target: Path) -> Path:
+            raise PermissionError("publication denied")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "replace", fail_replace)
+            with pytest.raises(PermissionError, match="publication denied"):
+                store_file(logdir, sample_file)
+
+        assert list((logdir / "files").iterdir()) == []
+        _, stored_name = store_file(logdir, sample_file)
+        assert (logdir / "files" / stored_name).read_bytes() == sample_file.read_bytes()
+
     def test_basic_store(self, logdir: Path, sample_file: Path):
         file_hash, stored_name = store_file(logdir, sample_file)
         assert isinstance(file_hash, str)
@@ -144,7 +240,7 @@ class TestStoreFile:
         """Stored file has the same content as the original."""
         file_hash, stored_name = store_file(logdir, sample_file)
         stored_path = logdir / "files" / stored_name
-        assert stored_path.read_text() == sample_file.read_text()
+        assert stored_path.read_bytes() == sample_file.read_bytes()
 
     def test_idempotent_storage(self, logdir: Path, sample_file: Path):
         """Storing the same file twice doesn't duplicate."""
@@ -214,10 +310,11 @@ class TestGetStoredPath:
         assert result is not None
 
     def test_find_with_wrong_suffix(self, logdir: Path, sample_file: Path):
-        """Wrong suffix doesn't find the file."""
-        file_hash, _ = store_file(logdir, sample_file)
+        """Wrong suffix still finds the same content (file-level symlink case)."""
+        file_hash, stored_name = store_file(logdir, sample_file)
         result = get_stored_path(logdir, file_hash, suffix=".txt")
-        assert result is None
+        assert result is not None
+        assert result.name == stored_name
 
     def test_fallback_to_no_extension(self, tmp_path: Path):
         """When suffix doesn't match, falls back to extensionless lookup."""

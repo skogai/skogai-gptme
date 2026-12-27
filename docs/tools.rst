@@ -18,6 +18,8 @@ Each tool has its own reference page, listed here by category.
 - :doc:`tools/patch` - Apply precise changes to existing files
 - :doc:`tools/morph` - Apply fast targeted edits using Morph Fast Apply
 - :doc:`tools/hashline-edit` - Snapshot-anchored line-range edits with stale-file detection
+- :doc:`tools/patch-many` - Apply patches to multiple files atomically
+- :doc:`tools/convert` - Convert files between formats using offline system tools
 
 💻 Code & Development
 ~~~~~~~~~~~~~~~~~~~~~
@@ -48,22 +50,28 @@ Each tool has its own reference page, listed here by category.
 - :doc:`tools/choice` - Present multiple-choice options to the user
 - :doc:`tools/elicit` - Request structured single-field input from the user
 - :doc:`tools/form` - Present a multi-field form for structured user input
+- :doc:`tools/feedback` - Report a gptme problem to the developers, sent only with the user's approval
 
 ⚡ Advanced Workflows
 ~~~~~~~~~~~~~~~~~~~~~
 
 - :doc:`tools/tmux` - Manage long-running processes in terminal sessions
 - :doc:`tools/subagent` - Delegate subtasks to specialized agent instances
+- :doc:`tools/jobs` - Control background jobs started by the shell tool with typed calls
 - :doc:`tools/complete` - Signal that the autonomous session is finished
 - :doc:`tools/restart` - Restart the gptme process after configuration changes
 - :doc:`tools/vent` - Emit in-the-moment friction signals to a durable ledger
-- :doc:`tools/request-tool-change` - Record a structured request for a different tool configuration (opt-in, audit-only)
+- :doc:`tools/request-tool-change` - Let the assistant enable or disable a tool for the current session, within the session allowlist (opt-in)
+- :doc:`tools/watch` - Arm event sources and get woken when they fire instead of polling (opt-in)
+- :doc:`tools/progress` - Let a subagent send intermediate updates to its parent (opt-in)
+- :doc:`tools/clarify` - Let a subagent pause and ask its parent for information (opt-in)
 
 🧠 Knowledge & Planning
 ~~~~~~~~~~~~~~~~~~~~~~~
 
 - :doc:`tools/lessons` - Access contextual lessons and behavioral guidance
 - :doc:`tools/todo` - Manage a conversation-scoped working memory task list
+- :doc:`tools/memory` - Save persistent memories to the shared cross-runtime store
 
 🔌 Extensions
 ~~~~~~~~~~~~~
@@ -79,6 +87,8 @@ Each tool has its own reference page, listed here by category.
    tools/patch
    tools/morph
    tools/hashline-edit
+   tools/patch-many
+   tools/convert
    tools/python
    tools/shell
    GitHub (gh) <tools/gh>
@@ -93,14 +103,20 @@ Each tool has its own reference page, listed here by category.
    tools/choice
    tools/elicit
    tools/form
+   tools/feedback
    tools/tmux
    tools/subagent
+   tools/jobs
    tools/complete
    tools/restart
    tools/vent
    Request Tool Change <tools/request-tool-change>
+   tools/watch
+   tools/progress
+   tools/clarify
    tools/lessons
    tools/todo
+   tools/memory
    tools/mcp
 
 Tool Interface Architecture
@@ -161,19 +177,27 @@ Pass a comma-separated list of tool names to ``--tools`` (CLI) or set the
 .. code-block:: bash
 
     # Exact names — only these tools are loaded
-    gptme --tools save,patch,shell,python "refactor this file"
+    gptme --tools save,patch,shell,ipython "refactor this file"
 
     # Additive: start from defaults and add more
     gptme --tools +rag,browser "research this topic"
 
     # Subtractive: start from defaults and remove specific tools
-    gptme --tools -shell,computer "safer mode"
+    # (every name must carry the "-" prefix; bare names cannot be mixed in)
+    gptme --tools=-shell,-computer "safer mode"
 
     # Disable all tools (pure conversation)
-    gptme --tools "" "just talk to me"
+    gptme --tools none "just talk to me"
 
     # Strict audit mode: only the built-in read tool, no writes or execution
     gptme --tools read-only "summarise this repo"
+
+In ``gptme-server``, ``TOOL_ALLOWLIST`` sets the tools a new conversation starts
+with (from the environment or your user config, not a project's), and a client can
+still pick others. A value that cannot be parsed, or names an unknown tool, stops
+the server at startup with an error, not a fallback to the defaults. If you edit
+the value while the server runs, a new conversation takes the tools it names and
+leaves out one it does not know.
 
 Glob patterns (``*``, ``?``, ``[...]``) are also supported, matched against tool
 names with :func:`fnmatch.fnmatchcase`.
@@ -230,7 +254,7 @@ MCP tool annotations
 ~~~~~~~~~~~~~~~~~~~~~
 
 When gptme connects to an MCP server, each tool's
-`ToolAnnotations <https://modelcontextprotocol.io/docs/concepts/tools#tool-annotations>`_
+`ToolAnnotations <https://modelcontextprotocol.io/specification/latest/schema#toolannotations>`_
 are mapped to gptme hints:
 
 .. list-table::
@@ -291,7 +315,7 @@ These are ad-hoc allowlists; for gptme's built-in agent profiles (``explorer``,
 
 .. code-block:: bash
 
-    gptme --tools "read,save,patch,morph,python" "refactor this module"
+    gptme --tools "read,save,patch,morph,ipython" "refactor this module"
 
 **Safe MCP integration** — built-in defaults plus only read-only MCP tools:
 
@@ -319,22 +343,22 @@ a tool it does not have. Two mechanisms keep this coherent:
 **Conditional blocks** in ``instructions``, ``instructions_format`` and
 ``examples`` are rendered against the loaded toolset when the prompt is built::
 
-    Do **not** use vision for:
     {% if tools: read, browser %}
-    - Images at a URL — fetch with `read` or visit with `browser` instead
+    Do **not** use vision for images at a URL — fetch with `read` or visit with `browser` instead.
     {% elif tools: read %}
-    - Images at a URL — fetch with `read` first, then pass the local path
+    Do **not** use vision for images at a URL — fetch with `read` first, then pass the local path.
     {% endif %}
 
 A branch is taken when *all* the listed tools are loaded; ``{% elif %}`` and
 ``{% else %}`` behave as expected; blocks do not nest. A marker on its own
 line removes the whole line, so lists stay tidy. Generated documentation
 renders every branch as if all tools were loaded.
+Keep a heading or lead-in inside the block that needs it: a heading outside
+the block is left dangling when no branch is taken.
 
 **Companion tools** are declared with ``requires_tools`` on the ``ToolSpec``.
 Enabling ``hashline_edit`` loads ``read`` as well (its edits are anchored to
-``read``'s snapshot tags), even though ``read`` is disabled by default on its
-own. A startup allowlist must include every required companion; otherwise
+``read``'s snapshot tags). A startup allowlist must include every required companion; otherwise
 initialization fails rather than widening the configured capability boundary.
 An explicit ``/tools load`` user action may load the requested tool and its
 companions together::

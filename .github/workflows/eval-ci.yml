@@ -24,6 +24,7 @@ jobs:
   eval-ci:
     name: Eval Quality Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     # Non-blocking in Phase 1 — informational only
     continue-on-error: true
     # Skip draft PRs to save API cost
@@ -48,21 +49,16 @@ jobs:
           echo "available=true" >> "$GITHUB_OUTPUT"
         fi
 
-    - name: Install poetry
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       if: steps.check_key.outputs.available == 'true'
-      run: pipx install poetry
-
-    - name: Set up Python
-      if: steps.check_key.outputs.available == 'true'
-      uses: actions/setup-python@v7
       with:
+        version: latest-known
+        prune-cache: true
         python-version: '3.12'
-        cache: 'poetry'
-        cache-dependency-path: poetry.lock
 
     - name: Install gptme from PR branch
       if: steps.check_key.outputs.available == 'true'
-      run: poetry install
+      run: uv sync --frozen
 
     - name: Write gptme config
       if: steps.check_key.outputs.available == 'true'
@@ -91,7 +87,7 @@ jobs:
       run: |
         mkdir -p eval_results
         # 5 basic tests with Haiku — fast and cheap (~$0.03-0.08/run)
-        poetry run python -m gptme.eval \
+        uv run python -m gptme.eval \
           hello prime100 fix-bug hello-patch init-git \
           -m "$EVAL_MODEL" \
           --timeout 60 \

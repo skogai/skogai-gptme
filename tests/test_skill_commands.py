@@ -59,6 +59,7 @@ def skills_root(tmp_path: Path, monkeypatch) -> Iterator[Path]:
 @pytest.fixture
 def manager(tmp_path: Path) -> MagicMock:
     mgr = MagicMock()
+    mgr.current_branch = "main"
     mgr.logdir = tmp_path / "logs" / "conv"
     mgr.logdir.mkdir(parents=True)
     return mgr
@@ -166,6 +167,17 @@ def test_skill_invocation_via_handle_cmd(skills_root: Path, manager):
     drained = drain_prompt_queue(manager.logdir)
     assert len(drained) == 1
     assert "Do the thing with: world" in drained[0].content
+
+
+def test_multiline_skill_arguments_are_not_truncated(skills_root: Path, manager):
+    """A newline ending the command name must not drop the first argument words."""
+    _write_skill(skills_root, "demo", "A demo skill", "Review: $ARGUMENTS")
+    register_skill_commands()
+
+    list(handle_cmd("/skill:demo\nsrc/main.py and tests/test_main.py", manager))
+    drained = drain_prompt_queue(manager.logdir)
+    assert len(drained) == 1
+    assert "Review: src/main.py and tests/test_main.py" in drained[0].content
 
 
 def test_skill_without_args(skills_root: Path, manager):
@@ -502,3 +514,57 @@ def test_is_skill_command_returns_true_for_registered(skills_root: Path):
     finally:
         unregister_skill_commands()
         clear_cache()
+
+
+def test_skill_invocation_targets_real_named_branch(
+    skills_root: Path, tmp_path: Path
+) -> None:
+    """A skill command must stay on its originating conversation branch."""
+    from gptme.logmanager import LogManager
+    from gptme.message import Message
+
+    _write_skill(skills_root, "demo", "A demo skill", DEMO_BODY)
+    register_skill_commands()
+    with LogManager(
+        [Message("user", "/skill:demo branch-argument")],
+        logdir=tmp_path / "named-branch",
+        branch="experiment",
+        lock=False,
+    ) as manager:
+        assert list(handle_cmd("/skill:demo branch-argument", manager)) == []
+        assert drain_prompt_queue(manager.logdir, branch="main") == []
+        messages = drain_prompt_queue(manager.logdir, branch="experiment")
+        assert len(messages) == 1
+        assert "Do the thing with: branch-argument" in messages[0].content
+        assert messages[0].metadata is not None
+        assert messages[0].metadata["branch"] == "experiment"
+        assert messages[0].metadata["skill_invocation_id"]
+
+
+def test_lesson_refresh_updates_live_index_and_skill_commands(skills_root: Path):
+    """/lesson refresh reaches auto-include in every context and /skill:<name> (#5996)."""
+    import contextvars
+
+    from gptme.commands.base import _command_registry
+    from gptme.lessons.commands import _lesson_refresh
+    from gptme.tools.lessons import _get_lesson_index, _lesson_index_var
+
+    _write_skill(skills_root, "first-skill", "first", "First body.")
+    _lesson_index_var.set(None)
+    register_skill_commands()
+    assert [s.metadata.name for s in _get_lesson_index().lessons] == ["first-skill"]
+    # A context copied before the refresh (e.g. another server session).
+    other = contextvars.copy_context()
+
+    _write_skill(skills_root, "second-skill", "second", "Second body.")
+    assert "2 lessons" in _lesson_refresh()
+
+    def names() -> set[str]:
+        return {s.metadata.name for s in _get_lesson_index().lessons}
+
+    try:
+        assert names() == {"first-skill", "second-skill"}
+        assert other.run(names) == {"first-skill", "second-skill"}
+        assert "skill:second-skill" in _command_registry
+    finally:
+        _lesson_index_var.set(None)

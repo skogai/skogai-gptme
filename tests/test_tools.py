@@ -1,8 +1,10 @@
+import logging
 import sys
 import tempfile
 import types
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -121,17 +123,15 @@ def test_disabled_by_default_tool_error_includes_enable_hint():
     """Error for a disabled-by-default tool should tell the user how to enable it."""
     clear_tools()
     set_tool_format("tool")
-    # Init without 'read' — it's disabled_by_default and not in the allowlist
+    # Init without 'restart' — it's disabled_by_default and not in the allowlist
     init_tools(allowlist=["shell"])
 
-    results = list(
-        execute_msg(Message("assistant", '@read(call-read): {"path": "x.txt"}'))
-    )
+    results = list(execute_msg(Message("assistant", "@restart(call-restart): {}")))
 
     assert len(results) == 1
-    assert results[0].call_id == "call-read"
+    assert results[0].call_id == "call-restart"
     assert "not available for execution" in results[0].content
-    assert "--tools +read" in results[0].content
+    assert "--tools +restart" in results[0].content
 
 
 def test_disabled_tool_hint_uses_cache_not_rediscovery(monkeypatch):
@@ -145,13 +145,11 @@ def test_disabled_tool_hint_uses_cache_not_rediscovery(monkeypatch):
 
     monkeypatch.setattr("gptme.tools._discover_tools", boom)
 
-    results = list(
-        execute_msg(Message("assistant", '@read(call-read): {"path": "x.txt"}'))
-    )
+    results = list(execute_msg(Message("assistant", "@restart(call-restart): {}")))
 
     assert len(results) == 1
-    assert results[0].call_id == "call-read"
-    assert "--tools +read" in results[0].content
+    assert results[0].call_id == "call-restart"
+    assert "--tools +restart" in results[0].content
 
 
 def test_unavailable_tool_error_pairs_when_cache_empty():
@@ -165,6 +163,134 @@ def test_unavailable_tool_error_pairs_when_cache_empty():
     assert results[0].call_id == "call-x"
     assert "not available for execution" in results[0].content
     assert "--tools +" not in results[0].content
+
+
+@pytest.fixture
+def _clear_tools_after(monkeypatch):
+    # ipython registers loaded tools' functions in a module-global that
+    # clear_tools() does not reset; keep subagent's out of later tests.
+    monkeypatch.setattr("gptme.tools.python.registered_functions", {})
+    yield
+    clear_tools()
+
+
+@pytest.mark.usefixtures("_clear_tools_after")
+def test_function_only_tool_without_ipython_is_called_directly(caplog):
+    """`-t shell,subagent` must be able to call subagent without ipython (#4953, #4964).
+
+    ipython is not silently granted (it is arbitrary code execution); instead
+    the function-only tool gets a direct call path for its own functions.
+    """
+    clear_tools()
+    set_tool_format("tool")
+
+    with caplog.at_level(logging.WARNING, logger="gptme.tools"):
+        tools = init_tools(allowlist=["shell", "subagent"])
+
+    # Allowlisting stays authoritative: ipython is not silently granted.
+    assert {tool.name for tool in tools} == {"shell", "subagent"}
+    assert "called as Python functions" not in caplog.text
+
+    # The call reaches the tool: a call without its required `code` argument is
+    # rejected by name instead of being claimed unavailable or run.
+    results = list(
+        execute_msg(Message("assistant", '@subagent(call-sub): {"agent_id": "beta"}'))
+    )
+
+    assert len(results) == 1
+    assert results[0].call_id == "call-sub"
+    assert "not available for execution" not in results[0].content
+    assert "missing required argument(s) code" in results[0].content
+    # It also says what `code` is, with an example call.
+    assert "- `code`: Exactly one call" in results[0].content
+    assert "subagent(" in results[0].content
+    assert "--tools +subagent" not in results[0].content
+
+
+@pytest.mark.usefixtures("_clear_tools_after")
+def test_function_only_tool_with_ipython_hints_ipython():
+    init_tools(allowlist=["shell", "subagent", "ipython"])
+
+    # With ipython loaded the tool stays function-only; calling it directly
+    # points at ipython, without claiming ipython is missing.
+    set_tool_format("tool")
+    results = list(
+        execute_msg(Message("assistant", '@subagent(call-sub): {"agent_id": "b"}'))
+    )
+    assert len(results) == 1
+    assert "through the 'ipython' tool" in results[0].content
+    assert "not loaded" not in results[0].content
+    assert "--tools +subagent" not in results[0].content
+
+
+@pytest.mark.usefixtures("_clear_tools_after")
+@pytest.mark.parametrize("installation", ["unload_ipython", "set_tools", "dynamic"])
+def test_unwrapped_function_only_hint_does_not_grant_ipython(installation: str) -> None:
+    """Loaded-but-unwrapped tools must recommend a reload, not arbitrary code."""
+    from gptme.tools import load_dynamic_tool_specs, set_tools, unload_tool
+
+    clear_tools()
+    if installation == "unload_ipython":
+        init_tools(allowlist=["subagent", "ipython"])
+        unload_tool("ipython")
+    else:
+        init_tools(allowlist=["subagent"])
+        raw = next(t for t in get_available_tools() if t.name == "subagent")
+        assert raw.is_function_only
+        if installation == "set_tools":
+            set_tools([raw])
+        else:
+            unload_tool("subagent")
+            load_dynamic_tool_specs([raw])
+
+    tool = get_tool("subagent")
+    assert tool is not None and tool.is_function_only
+    assert not has_tool("ipython")
+    set_tool_format("tool")
+    results = list(execute_msg(Message("assistant", "@subagent(call-sub): {}")))
+
+    assert len(results) == 1
+    assert results[0].call_id == "call-sub"
+    hint = results[0].content
+    assert "not available for execution" in hint
+    assert "reload" in hint.lower()
+    assert "direct call path" in hint
+    assert "ipython" not in hint
+
+    # Follow the recovery advice without introducing any new capability.
+    unload_tool("subagent")
+    reloaded = load_tool("subagent")
+    assert reloaded.execute is not None
+    assert not reloaded.is_function_only
+    assert {t.name for t in get_tools()} == {"subagent"}
+
+
+@pytest.mark.usefixtures("_clear_tools_after")
+@pytest.mark.parametrize("structured", [False, True])
+def test_function_only_hint_names_registered_callable(structured: bool) -> None:
+    """The recovery example must use the name registered in IPython."""
+    from gptme.tools.base import ToolFunction, ToolSpec
+
+    def ping() -> str:
+        return "pong"
+
+    # Explicit metadata may also differ from the callable's Python name.
+    function = ToolFunction(name="metadata_alias", fn=ping) if structured else ping
+    tool = ToolSpec(name="helpers", desc="Helpers", functions=[function])
+    clear_tools()
+    available = get_available_tools()
+    available.append(tool)
+    init_tools(allowlist=["helpers", "ipython"])
+    set_tool_format("tool")
+
+    results = list(execute_msg(Message("assistant", "@helpers(call-x): {}")))
+
+    assert len(results) == 1
+    assert results[0].call_id == "call-x"
+    hint = results[0].content
+    assert "through the 'ipython' tool, e.g. ping(...)" in hint
+    assert "helpers(...)" not in hint
+    assert "metadata_alias(...)" not in hint
 
 
 def test_read_only_tool_preset_cannot_be_combined_with_other_tools():
@@ -232,6 +358,595 @@ def test_init_tools_allowlist_from_env():
 def test_init_tools_fails():
     with pytest.raises(ValueError, match="not found"):
         init_tools(allowlist=["save", "missing_tool"])
+
+
+def test_plugin_init_failure_is_skipped(tmp_path):
+    """A plugin tool whose init() raises should be skipped, not abort init_tools()."""
+    bad_plugin = tmp_path / "bad_plugin.py"
+    bad_plugin.write_text(
+        "from gptme.tools.base import ToolSpec\n"
+        "\n"
+        "def _init():\n"
+        "    raise RuntimeError('broken plugin')\n"
+        "\n"
+        "tool = ToolSpec(name='bad_tool', desc='broken', init=_init)\n"
+    )
+    good_plugin = tmp_path / "good_plugin.py"
+    good_plugin.write_text(
+        "from gptme.tools.base import ToolSpec\n"
+        "\n"
+        "def _init():\n"
+        "    return ToolSpec(name='good_tool', desc='works')\n"
+        "\n"
+        "tool = ToolSpec(name='good_tool', desc='works', init=_init)\n"
+    )
+
+    clear_tools()
+    tools = init_tools(allowlist=[str(bad_plugin), str(good_plugin)])
+    tool_names = [t.name for t in tools]
+
+    assert "good_tool" in tool_names, "working plugin tool must be loaded"
+    assert "bad_tool" not in tool_names, "broken plugin tool must be skipped"
+
+
+def _entry_point(name: str, load):
+    """Minimal importlib.metadata.EntryPoint stand-in (no dist → skip security scan)."""
+    return SimpleNamespace(name=name, module=name, load=load)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("dependent", [False, True, "module"])
+def test_entrypoint_plugin_bad_init_is_skipped_and_sibling_loaded(explicit, dependent):
+    """Entry-point plugin tools with a bad init() must skip, not abort (#5214 item 6).
+
+    File-path plugins already go through ``_init_single_tool(on_error="skip")``.
+    Direct ``GptmePlugin.tools`` specs take the named-tool path, which used
+    ``on_error="raise"`` and crashed ``gptme.init.init`` on ``init() is None``.
+    """
+    from gptme.plugins.entrypoints import clear_entrypoint_cache
+    from gptme.plugins.plugin import GptmePlugin
+    from gptme.plugins.registry import clear_registry, discover_all_plugins
+    from gptme.tools.base import ToolSpec
+
+    def bad_init():
+        return None
+
+    def good_init():
+        return ToolSpec(name="issue5214_goodtool", desc="works")
+
+    plugin = GptmePlugin(
+        name="issue5214_plugin",
+        tools=[
+            ToolSpec(name="issue5214_badtool", desc="broken", init=bad_init),
+            ToolSpec(name="issue5214_goodtool", desc="works", init=good_init),
+        ],
+    )
+    if dependent:
+        plugin.tools.append(
+            ToolSpec(
+                name="issue5214_dependent",
+                desc="needs broken companion",
+                requires_tools=["issue5214_badtool"],
+            )
+        )
+    mock_ep = _entry_point("issue5214_plugin", MagicMock(return_value=plugin))
+
+    clear_tools()
+    clear_registry()
+    clear_entrypoint_cache()
+    try:
+        with patch("gptme.plugins.entrypoints.entry_points", return_value=[mock_ep]):
+            discover_all_plugins()
+            allowlist = [t.name for t in plugin.tools] if explicit else None
+            if dependent == "module":
+                # A module-exported spec takes the ordinary named-tool path,
+                # not the direct GptmePlugin.tools path.
+                module_tool = plugin.tools.pop()
+                get_available_tools().append(module_tool)
+            tools = init_tools(allowlist)
+        names = {t.name for t in tools}
+        assert "issue5214_goodtool" in names
+        assert "issue5214_badtool" not in names
+        assert "issue5214_dependent" not in names
+    finally:
+        clear_registry()
+        clear_entrypoint_cache()
+        clear_tools()
+
+
+@pytest.mark.parametrize("source", ["entrypoint", "folder"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_module_plugin_bad_init_is_skipped(source, explicit, monkeypatch):
+    from gptme.config import get_config
+    from gptme.plugins.plugin import GptmePlugin
+    from gptme.plugins.registry import clear_registry, discover_all_plugins
+    from gptme.tools.base import ToolSpec
+
+    def bad_init():
+        return None
+
+    module = types.ModuleType("issue5214_module")
+    module.__dict__.update(
+        bad=ToolSpec(name="module_bad", desc="broken", init=bad_init),
+        good=ToolSpec(name="module_good", desc="works"),
+    )
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    plugin = GptmePlugin(name="module_plugin", tool_modules=[module.__name__])
+    monkeypatch.setattr(
+        "gptme.plugins.entrypoints.entry_points",
+        lambda **_: (
+            [_entry_point(plugin.name, lambda: plugin)]
+            if source == "entrypoint"
+            else []
+        ),
+    )
+    if source == "folder":
+        monkeypatch.setattr(
+            get_config(), "get_plugin_config", lambda: ([Path("plugins")], None)
+        )
+        monkeypatch.setattr(
+            "gptme.tools.get_plugin_tool_modules", lambda *a, **kw: [module.__name__]
+        )
+    clear_registry()
+    clear_tools()
+    try:
+        discover_all_plugins()
+        tools = init_tools(["module_bad", "module_good"] if explicit else None)
+        names = {t.name for t in tools}
+        assert "module_good" in names
+        assert "module_bad" not in names
+    finally:
+        clear_registry()
+        clear_tools()
+
+
+def test_plugin_name_collision_does_not_hide_builtin_init_failure(monkeypatch):
+    from gptme.plugins.plugin import GptmePlugin
+    from gptme.plugins.registry import clear_registry, discover_all_plugins
+    from gptme.tools.base import ToolSpec
+
+    def broken_init():
+        raise RuntimeError("builtin init failed")
+
+    builtin = ToolSpec(name="shell", desc="builtin", init=broken_init)
+    plugin = GptmePlugin(
+        name="collision", tools=[ToolSpec(name="shell", desc="plugin")]
+    )
+    monkeypatch.setattr(
+        "gptme.plugins.entrypoints.entry_points",
+        lambda **_: [_entry_point(plugin.name, lambda: plugin)],
+    )
+    clear_registry()
+    clear_tools()
+    try:
+        discover_all_plugins()
+        # Preserve normal discovery order: builtins precede direct plugin specs.
+        monkeypatch.setattr(
+            "gptme.tools._discover_tools",
+            lambda modules: [builtin] if "gptme.tools" in modules else [],
+        )
+        with pytest.raises(RuntimeError, match="builtin init failed"):
+            init_tools(["shell"])
+    finally:
+        clear_registry()
+        clear_tools()
+
+
+@pytest.mark.parametrize(
+    "allowlist", [None, "+issue5214_cached_good", "issue5214_cached_good"]
+)
+def test_cli_setup_get_toolchain_does_not_hide_later_plugin_tools(tmp_path, allowlist):
+    """``setup_config_from_cli`` must not freeze a plugin-less tool cache (#5214).
+
+    CLI setup calls ``get_toolchain(None)`` before ``_init_plugins()``. Caching
+    that snapshot hid entry-point tools from later ``init_tools()`` / ``/tools``.
+    """
+    from gptme.config import setup_config_from_cli
+    from gptme.init import _init_plugins
+    from gptme.plugins.entrypoints import clear_entrypoint_cache
+    from gptme.plugins.plugin import GptmePlugin
+    from gptme.plugins.registry import clear_registry
+    from gptme.tools.base import ToolSpec
+
+    def good_init():
+        return ToolSpec(name="issue5214_cached_good", desc="works")
+
+    plugin = GptmePlugin(
+        name="issue5214_cached",
+        tools=[ToolSpec(name="issue5214_cached_good", desc="works", init=good_init)],
+    )
+    mock_ep = _entry_point("issue5214_cached", MagicMock(return_value=plugin))
+
+    clear_tools()
+    clear_registry()
+    clear_entrypoint_cache()
+    try:
+        # Phase 1: CLI setup's get_toolchain(None) with no plugins discovered yet.
+        mcp_spec = ToolSpec(name="existing_server.tool", desc="existing", is_mcp=True)
+        with (
+            patch("gptme.plugins.entrypoints.entry_points", return_value=[]),
+            patch("gptme.tools.mcp_adapter.create_mcp_tools", return_value=[mcp_spec]),
+        ):
+            names_before = {t.name for t in get_toolchain(None)}
+        assert "issue5214_cached_good" not in names_before
+
+        # Phase 2: real init() order — discover plugins, then init_tools.
+        with (
+            patch("gptme.plugins.entrypoints.entry_points", return_value=[mock_ep]),
+            patch(
+                "gptme.tools.mcp_adapter.create_mcp_tools", return_value=[]
+            ) as create_mcp,
+        ):
+            config = setup_config_from_cli(
+                workspace=tmp_path,
+                logdir=tmp_path / "logs",
+                tool_allowlist=allowlist,
+                discover_plugins=True,
+            )
+            assert config.chat is not None
+            tools = init_tools(config.chat.tools)
+            _init_plugins()
+            init_tools(config.chat.tools)
+        names = {t.name for t in tools}
+        assert "issue5214_cached_good" in names
+        create_mcp.assert_not_called()  # Reuse the initial MCP discovery snapshot.
+        assert next(t for t in get_available_tools() if t.is_mcp) is mcp_spec
+    finally:
+        clear_registry()
+        clear_entrypoint_cache()
+        clear_tools()
+
+
+def test_mixed_plugin_companions_initialize_before_consumers():
+    from gptme.plugins.plugin import GptmePlugin
+    from gptme.plugins.registry import clear_registry, discover_all_plugins
+    from gptme.tools.base import ToolSpec
+
+    provider = ToolSpec(name="a_provider", desc="provider")
+
+    def init_consumer():
+        assert has_tool("a_provider")
+        return ToolSpec(
+            name="z_consumer", desc="consumer", requires_tools=["a_provider"]
+        )
+
+    consumer = ToolSpec(
+        name="z_consumer",
+        desc="consumer",
+        init=init_consumer,
+        requires_tools=["a_provider"],
+    )
+    plugin = GptmePlugin(name="mixed_plugin", tools=[provider])
+    clear_registry()
+    clear_tools()
+    try:
+        with patch(
+            "gptme.plugins.entrypoints.entry_points",
+            return_value=[_entry_point("mixed_plugin", lambda: plugin)],
+        ):
+            discover_all_plugins()
+            get_available_tools().append(consumer)
+            tools = init_tools(["a_provider", "z_consumer"])
+        assert {t.name for t in tools} == {"a_provider", "z_consumer"}
+    finally:
+        clear_registry()
+        clear_tools()
+
+
+def test_cli_plugin_discovery_sees_resumed_chat_env(tmp_path, monkeypatch):
+    from gptme.config import ChatConfig, get_config, setup_config_from_cli
+    from gptme.plugins.plugin import GptmePlugin
+    from gptme.plugins.registry import clear_registry
+    from gptme.tools.base import ToolSpec
+
+    key = "ISSUE5214_CHAT_CREDENTIAL"
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv(f"GPTME_{key}", raising=False)
+    logdir = tmp_path / "logs"
+    logdir.mkdir()
+    ChatConfig(_logdir=logdir, env={key: "saved"}).save()
+
+    def load_plugin():
+        return GptmePlugin(
+            name="chat_env_plugin",
+            tools=[
+                ToolSpec(
+                    name="chat_env_tool",
+                    desc="needs saved credential",
+                    available=bool(get_config().get_env(key)),
+                )
+            ],
+        )
+
+    monkeypatch.setattr(
+        "gptme.plugins.entrypoints.entry_points",
+        lambda **_: [_entry_point("chat_env_plugin", load_plugin)],
+    )
+    clear_registry()
+    clear_tools()
+    try:
+        config = setup_config_from_cli(
+            workspace=tmp_path,
+            logdir=logdir,
+            tool_allowlist="+chat_env_tool",
+            discover_plugins=True,
+        )
+        assert config.chat is not None
+        assert "chat_env_tool" in {t.name for t in init_tools(config.chat.tools)}
+    finally:
+        clear_registry()
+        clear_tools()
+
+
+def test_cli_plugin_discovery_loads_user_dotenv_first(tmp_path, monkeypatch):
+    import os
+
+    from gptme.config import setup_config_from_cli
+    from gptme.plugins.plugin import GptmePlugin
+    from gptme.plugins.registry import clear_registry
+    from gptme.tools.base import ToolSpec
+
+    key = "GPTME_TEST_PLUGIN_CREDENTIAL"
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    dotenv = tmp_path / "user.env"
+    dotenv.write_text(f"{key}=configured\n")
+    monkeypatch.setattr("gptme.util.env_file._candidates", lambda: [dotenv])
+
+    def load_plugin():
+        return GptmePlugin(
+            name="dotenv_plugin",
+            tools=[
+                ToolSpec(
+                    name="dotenv_tool",
+                    desc="credential",
+                    available=bool(os.getenv(key)),
+                )
+            ],
+        )
+
+    clear_registry()
+    clear_tools()
+    try:
+        with patch(
+            "gptme.plugins.entrypoints.entry_points",
+            return_value=[_entry_point("dotenv_plugin", load_plugin)],
+        ):
+            config = setup_config_from_cli(
+                workspace=tmp_path,
+                logdir=tmp_path / "logs",
+                tool_allowlist="+dotenv_tool",
+                discover_plugins=True,
+            )
+            assert config.chat is not None
+            assert "dotenv_tool" in {t.name for t in init_tools(config.chat.tools)}
+    finally:
+        clear_registry()
+        clear_tools()
+        os.environ.pop(key, None)
+
+
+def test_plugin_init_failure_unregisters_partial_hooks(tmp_path):
+    """A skipped plugin must not leave hooks registered from a partial init."""
+    from gptme.hooks import clear_hooks, get_hooks
+
+    leaky_plugin = tmp_path / "leaky_plugin.py"
+    leaky_plugin.write_text(
+        "from gptme.tools.base import ToolSpec\n"
+        "\n"
+        "def _good_hook(**kwargs):\n"
+        "    return None\n"
+        "\n"
+        "tool = ToolSpec(\n"
+        "    name='leaky_tool',\n"
+        "    desc='partial hooks',\n"
+        "    hooks={\n"
+        "        'good': ('session.start', _good_hook, 0),\n"
+        "        'bad': None,\n"
+        "    },\n"
+        ")\n"
+    )
+    good_plugin = tmp_path / "good_hook_plugin.py"
+    good_plugin.write_text(
+        "from gptme.tools.base import ToolSpec\n"
+        "\n"
+        "def _ok_hook(**kwargs):\n"
+        "    return None\n"
+        "\n"
+        "tool = ToolSpec(\n"
+        "    name='ok_tool',\n"
+        "    desc='healthy hooks',\n"
+        "    hooks={'ok': ('session.start', _ok_hook, 0)},\n"
+        ")\n"
+    )
+
+    clear_tools()
+    clear_hooks()
+    tools = init_tools(allowlist=[str(leaky_plugin), str(good_plugin)])
+    tool_names = [t.name for t in tools]
+    hook_names = [h.name for h in get_hooks()]
+
+    assert "leaky_tool" not in tool_names
+    assert "ok_tool" in tool_names
+    assert not any(name.startswith("leaky_tool.") for name in hook_names)
+    assert "ok_tool.ok" in hook_names
+
+
+def test_plugin_skipped_when_required_companion_init_fails(tmp_path):
+    """A plugin whose required companion fails init() must not stay loaded."""
+    plugin = tmp_path / "dependent_plugin.py"
+    plugin.write_text(
+        "from gptme.tools.base import ToolSpec\n"
+        "\n"
+        "def _init():\n"
+        "    raise RuntimeError('companion broken')\n"
+        "\n"
+        "primary = ToolSpec(\n"
+        "    name='dependent_tool',\n"
+        "    desc='needs companion',\n"
+        "    requires_tools=['needed_tool'],\n"
+        ")\n"
+        "companion = ToolSpec(\n"
+        "    name='needed_tool',\n"
+        "    desc='fails',\n"
+        "    init=_init,\n"
+        ")\n"
+    )
+
+    clear_tools()
+    tools = init_tools(allowlist=[str(plugin)])
+    tool_names = [t.name for t in tools]
+
+    assert "needed_tool" not in tool_names
+    assert "dependent_tool" not in tool_names
+
+
+def test_cascade_unload_unregisters_commands(tmp_path):
+    """A cycle member unloaded after its companion fails must drop its commands."""
+    from gptme.commands.base import get_registered_commands
+
+    plugin = tmp_path / "cycle_cmd_plugin.py"
+    plugin.write_text(
+        "from collections.abc import Generator\n"
+        "from gptme.commands.base import CommandContext\n"
+        "from gptme.message import Message\n"
+        "from gptme.tools.base import ToolSpec\n"
+        "\n"
+        "def _cmd(_ctx: CommandContext) -> Generator[Message, None, None]:\n"
+        "    yield from ()\n"
+        "\n"
+        "def _boom():\n"
+        "    raise RuntimeError('companion broken')\n"
+        "\n"
+        "primary = ToolSpec(\n"
+        "    name='cycle_cmd_tool',\n"
+        "    desc='loads then unloads',\n"
+        "    requires_tools=['cycle_fail_tool'],\n"
+        "    commands={'cycle-cmd': _cmd},\n"
+        ")\n"
+        "companion = ToolSpec(\n"
+        "    name='cycle_fail_tool',\n"
+        "    desc='fails',\n"
+        "    requires_tools=['cycle_cmd_tool'],\n"
+        "    init=_boom,\n"
+        ")\n"
+    )
+
+    clear_tools()
+    tools = init_tools(allowlist=[str(plugin)])
+    tool_names = [t.name for t in tools]
+
+    assert "cycle_cmd_tool" not in tool_names
+    assert "cycle_fail_tool" not in tool_names
+    assert "cycle-cmd" not in get_registered_commands()
+
+
+def test_cyclic_companion_plugins_both_load(tmp_path):
+    """Mutually required file-path plugins must still initialize together."""
+    plugin = tmp_path / "cycle_ok.py"
+    plugin.write_text(
+        "from gptme.tools.base import ToolSpec\n"
+        "\n"
+        "a = ToolSpec(name='cycle_a', desc='a', requires_tools=['cycle_b'])\n"
+        "b = ToolSpec(name='cycle_b', desc='b', requires_tools=['cycle_a'])\n"
+    )
+
+    clear_tools()
+    tools = init_tools(allowlist=[str(plugin)])
+    tool_names = [t.name for t in tools]
+
+    assert "cycle_a" in tool_names
+    assert "cycle_b" in tool_names
+
+
+def test_cyclic_companion_init_failure_unloads_pair(tmp_path):
+    """If one side of a companion cycle fails init(), neither stays loaded."""
+    plugin = tmp_path / "cycle_fail.py"
+    plugin.write_text(
+        "from gptme.tools.base import ToolSpec\n"
+        "\n"
+        "def _init_b():\n"
+        "    raise RuntimeError('cycle b broken')\n"
+        "\n"
+        "a = ToolSpec(name='cycle_a', desc='a', requires_tools=['cycle_b'])\n"
+        "b = ToolSpec(\n"
+        "    name='cycle_b',\n"
+        "    desc='b',\n"
+        "    requires_tools=['cycle_a'],\n"
+        "    init=_init_b,\n"
+        ")\n"
+    )
+
+    clear_tools()
+    tools = init_tools(allowlist=[str(plugin)])
+    tool_names = [t.name for t in tools]
+
+    assert "cycle_a" not in tool_names
+    assert "cycle_b" not in tool_names
+
+
+def test_cycle_member_init_retries_after_companion_loads(tmp_path):
+    """A cycle member whose init() needs its companion must still load.
+
+    File order puts the needy member first so picking pending[0] to break the
+    cycle would skip the whole pair.
+    """
+    plugin = tmp_path / "cycle_init_order.py"
+    plugin.write_text(
+        "from gptme.tools import has_tool\n"
+        "from gptme.tools.base import ToolSpec\n"
+        "\n"
+        "def _init_a():\n"
+        "    if not has_tool('cycle_b'):\n"
+        "        raise RuntimeError('cycle_b not loaded yet')\n"
+        "    return ToolSpec(name='cycle_a', desc='a', requires_tools=['cycle_b'])\n"
+        "\n"
+        "a = ToolSpec(\n"
+        "    name='cycle_a',\n"
+        "    desc='a',\n"
+        "    requires_tools=['cycle_b'],\n"
+        "    init=_init_a,\n"
+        ")\n"
+        "b = ToolSpec(name='cycle_b', desc='b', requires_tools=['cycle_a'])\n"
+    )
+
+    clear_tools()
+    tools = init_tools(allowlist=[str(plugin)])
+    tool_names = [t.name for t in tools]
+
+    assert "cycle_a" in tool_names
+    assert "cycle_b" in tool_names
+
+
+def test_cycle_dependent_waits_for_cycle_members(tmp_path):
+    """A tool that depends on a cycle must not be initialized to break it."""
+    plugin = tmp_path / "cycle_plus_dependent.py"
+    plugin.write_text(
+        "from gptme.tools import has_tool\n"
+        "from gptme.tools.base import ToolSpec\n"
+        "\n"
+        "def _init_c():\n"
+        "    if not has_tool('cycle_a'):\n"
+        "        raise RuntimeError('cycle_a not loaded yet')\n"
+        "    return ToolSpec(name='cycle_c', desc='c', requires_tools=['cycle_a'])\n"
+        "\n"
+        "c = ToolSpec(\n"
+        "    name='cycle_c',\n"
+        "    desc='c',\n"
+        "    requires_tools=['cycle_a'],\n"
+        "    init=_init_c,\n"
+        ")\n"
+        "a = ToolSpec(name='cycle_a', desc='a', requires_tools=['cycle_b'])\n"
+        "b = ToolSpec(name='cycle_b', desc='b', requires_tools=['cycle_a'])\n"
+    )
+
+    clear_tools()
+    tools = init_tools(allowlist=[str(plugin)])
+    tool_names = [t.name for t in tools]
+
+    assert "cycle_a" in tool_names
+    assert "cycle_b" in tool_names
+    assert "cycle_c" in tool_names
 
 
 def test_tool_loading_with_package():
@@ -472,7 +1187,9 @@ sample_tool = ToolSpec(
 
 def test_load_from_file():
     """Test loading a ToolSpec from a .py file."""
-    with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        encoding="utf-8", suffix=".py", mode="w", delete=False
+    ) as f:
         f.write(_SAMPLE_TOOL_PY)
         f.flush()
         path = Path(f.name)
@@ -493,7 +1210,9 @@ def test_load_from_file_not_found():
 
 def test_load_from_file_not_py():
     """Test that loading a non-.py file raises ValueError."""
-    with tempfile.NamedTemporaryFile(suffix=".txt", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        encoding="utf-8", suffix=".txt", mode="w", delete=False
+    ) as f:
         f.write("not a tool")
         path = Path(f.name)
 
@@ -506,7 +1225,9 @@ def test_load_from_file_not_py():
 
 def test_init_tools_with_file_path():
     """Test that init_tools supports .py file paths in the allowlist."""
-    with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        encoding="utf-8", suffix=".py", mode="w", delete=False
+    ) as f:
         f.write(_SAMPLE_TOOL_PY)
         f.flush()
         path = Path(f.name)
@@ -523,7 +1244,9 @@ def test_init_tools_with_file_path():
 
 def test_init_tools_mixed_names_and_files():
     """Test init_tools with both tool names and file paths."""
-    with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        encoding="utf-8", suffix=".py", mode="w", delete=False
+    ) as f:
         f.write(_SAMPLE_TOOL_PY)
         f.flush()
         path = Path(f.name)
@@ -696,25 +1419,53 @@ def test_get_toolchain_warns_when_plain_allowlist_excludes_mcp_tools():
     assert "<server>.*" in rendered_warning
 
 
-def test_tool_descriptions_within_openai_limit():
-    """All tool descriptions must fit within OpenAI's 1024-char function description limit.
+def test_normalize_tool_allowlist_does_not_warn_per_item():
+    """Normalizing a multi-tool allowlist must not emit one MCP warning per tool."""
+    import gptme.tools
+    from gptme.config.cli_setup import _normalize_tool_allowlist
+    from gptme.tools.base import ToolSpec
 
-    When using --tool-format tool, descriptions > 1024 chars cause a WARNING and
-    are truncated, which can silently degrade tool quality. See #1697.
+    clear_tools()
+    fake_tools = [
+        ToolSpec(name="time.get_current_time", desc="Time", is_mcp=True),
+        ToolSpec(name="save", desc="Save"),
+        ToolSpec(name="shell", desc="Shell"),
+    ]
+
+    with (
+        patch("gptme.tools.get_available_tools", return_value=fake_tools),
+        patch.object(gptme.tools, "_warned_mcp_allowlists", set()),
+        patch.object(gptme.tools.logger, "warning") as mock_warning,
+    ):
+        normalized = _normalize_tool_allowlist(["save", "shell"])
+
+    assert normalized == ["save", "shell"]
+    mock_warning.assert_not_called()
+
+
+def test_builtin_tool_descriptions_are_not_truncated(monkeypatch):
+    """A built-in tool's description must fit the cap, or its end is dropped.
+
+    Every available tool is loaded, because ipython names the functions of all
+    of them. The names go into registries of their own: the real ones are shared
+    by the whole process, so tests before and after this one would see each other.
     """
-    init_tools()
-    MAX_CHARS = 1024
+    from gptme.tools import python as python_tool
+    from gptme.tools.base import MAX_TOOL_DESCRIPTION_LENGTH
+
+    monkeypatch.setattr(python_tool, "registered_functions", {})
+    monkeypatch.setattr(python_tool, "registered_function_tools", {})
+    available = get_available_tools(include_mcp=False)
+    init_tools([tool.name for tool in available if tool.is_available])
     # Mirror the composite expression used in _spec2tool (llm_openai.py) to catch
     # tools whose spec.desc alone would exceed the limit (e.g. no instructions set).
-    over_limit = [
-        (tool.name, len(tool.get_instructions("tool") or tool.desc or ""))
+    lengths = {
+        tool.name: len(tool.get_instructions("tool") or tool.desc or "")
         for tool in get_tools()
-        if len(tool.get_instructions("tool") or tool.desc or "") > MAX_CHARS
-    ]
-    assert not over_limit, (
-        f"Tools with descriptions exceeding {MAX_CHARS} chars: "
-        + ", ".join(f"{name} ({length})" for name, length in over_limit)
-    )
+    }
+    assert "ipython" in lengths
+    too_long = {n: c for n, c in lengths.items() if c > MAX_TOOL_DESCRIPTION_LENGTH}
+    assert not too_long
 
 
 def test_get_toolchain_nonstrict_skips_unavailable():

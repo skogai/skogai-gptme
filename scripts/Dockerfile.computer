@@ -1,4 +1,17 @@
-FROM ubuntu:22.04
+# Build the web UI that the chat half of /computer shows.
+FROM node:20-slim AS webui-builder
+
+WORKDIR /app/webui
+COPY webui/package.json webui/package-lock.json ./
+RUN npm ci
+COPY webui/ ./
+# audio.ts bundles the canonical chime from the repo's media/ dir (../media from webui/).
+COPY media/chime.wav /app/media/chime.wav
+# Node sizes its heap from the machine's memory, a quarter of it. With less than
+# 4 GB that can be too little for this build ("heap out of memory"), so raise it.
+RUN NODE_OPTIONS="$(awk '/^MemTotal/ && $2 < 4194304 {print "--max-old-space-size=1024"}' /proc/meminfo)" npm run build
+
+FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV DEBIAN_PRIORITY=high
@@ -8,9 +21,9 @@ RUN apt-get update && \
     apt-get -y upgrade && \
     apt-get -y install \
     build-essential \
-    python3.10 \
-    python3.10-dev \
-    python3-pip \
+    python3 \
+    python3-dev \
+    python3-venv \
     # UI Requirements
     xvfb \
     xterm \
@@ -61,25 +74,27 @@ RUN useradd -m -s /bin/bash -d $HOME $USERNAME && \
 
 # Set up environment
 ENV PYTHONPATH=/app
-ENV PATH="/usr/local/bin:$PATH"
+ENV PATH="/opt/venv/bin:/usr/local/bin:$PATH"
 ENV DISPLAY_NUM=1
 ENV WIDTH=1024
 ENV HEIGHT=768
 ENV DISPLAY=:${DISPLAY_NUM}
 
-# Install Poetry and dependencies from the committed lockfile.
+# Install uv and dependencies from the committed lockfile.
 WORKDIR /app
-RUN python3.10 -m pip install --no-cache-dir --upgrade pip && \
-    python3.10 -m pip install --no-cache-dir poetry
-COPY pyproject.toml poetry.lock README.md /app/
-RUN poetry config virtualenvs.create false && \
-    poetry install --no-interaction --no-ansi -E server -E browser --no-root --without=dev
+# Ubuntu's system Python is externally managed; keep application installs isolated.
+RUN python3 -m venv /opt/venv && \
+    python -m pip install --no-cache-dir --upgrade pip && \
+    python -m pip install --no-cache-dir uv
+COPY pyproject.toml uv.lock README.md /app/
+RUN uv export --frozen --no-hashes --no-dev --no-emit-project --extra server --extra browser -o requirements.txt && \
+    python -m pip install --no-cache-dir -r requirements.txt
 COPY --chown=$USERNAME:$USERNAME . /app
-RUN python3.10 -m pip install --no-cache-dir build && \
-    poetry install --no-interaction --no-ansi -E server -E browser --without=dev
+COPY --from=webui-builder /app/webui/dist /app/gptme/server/webui-dist/
+RUN python -m pip install --no-cache-dir --no-deps .
 
 # Install Playwright system-level deps (needs root)
-RUN python3.10 -m playwright install-deps chromium
+RUN python -m playwright install-deps chromium
 
 # Warm the fontconfig cache so the first xterm launch inside the container
 # does not trigger a 1-3 second font directory scan (issue #216 terminal delay).
@@ -98,7 +113,7 @@ USER $USERNAME
 WORKDIR $HOME
 
 # Install Playwright chromium browser binaries as the runtime user
-RUN python3.10 -m playwright install chromium
+RUN python -m playwright install chromium
 
 # Configure git
 RUN git config --global user.name "gptme" && \

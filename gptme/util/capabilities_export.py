@@ -308,6 +308,7 @@ def _collect_live_impl(
     from ..tools import (  # fmt: skip
         clear_tools,
         get_available_tools,
+        get_toolchain,
         get_tools,
         init_tools,
     )
@@ -340,7 +341,7 @@ def _collect_live_impl(
                 "tool_names": [t.name for t in plugin.tools],
                 "has_hooks": plugin.register_hooks is not None,
                 "has_commands": plugin.register_commands is not None,
-                "enabled": enabled_plugins is None or plugin.name in enabled_plugins,
+                "enabled": True,  # Registry discovery already applied the allowlist.
             }
         )
 
@@ -352,7 +353,12 @@ def _collect_live_impl(
     env_allowlist = cfg.get_env("TOOL_ALLOWLIST")
     raw_allowlist: list[str] | None
     if env_allowlist:
-        raw_allowlist = env_allowlist.split(",")
+        from ..config.cli_setup import tools_from_setting  # fmt: skip
+
+        raw_allowlist = tools_from_setting(
+            env_allowlist,
+            lambda: get_toolchain(None, strict=False, include_mcp=connect_mcp),
+        )
     elif chat_cfg is not None and chat_cfg.tools:
         raw_allowlist = list(chat_cfg.tools)
     else:
@@ -511,7 +517,11 @@ def _collect_live_impl(
         generated_at=stamp,
         config={
             "mcp_enabled": mcp_enabled,
-            "plugin_enabled": list(enabled_plugins or [p.name for p in plugins]),
+            "plugin_enabled": (
+                [p.name for p in plugins]
+                if enabled_plugins is None
+                else list(enabled_plugins)
+            ),
             "tool_allowlist": getattr(chat, "tools", None),
             "profile": getattr(chat, "agent", None) if chat else None,
         },

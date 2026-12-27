@@ -1,6 +1,7 @@
-# gptme-tauri
+# gptme (Tauri)
 
 A desktop application for [gptme](https://github.com/gptme/gptme) built with [Tauri](https://tauri.app/).
+The user-facing product name is `gptme`; the Cargo/npm package remains `gptme-tauri`.
 
 This app packages the gptme web UI (bundled in the [gptme](https://github.com/gptme/gptme) repo) with a bundled `gptme-server` binary, providing a standalone desktop experience for gptme.
 
@@ -50,6 +51,15 @@ make tauri-build
 ```
 
 The built application will be in `tauri/src-tauri/target/release/bundle/`.
+
+## Cloud sign-in on Linux
+
+Launching the AppImage registers `gptme://` callbacks for your user account.
+Registration requires `xdg-mime` (provided by `xdg-utils` on Debian/Ubuntu).
+`update-desktop-database` (from `desktop-file-utils`) refreshes the MIME cache
+when available; its absence no longer prevents registration. If you move the
+AppImage, launch it from its new location before signing in again so the handler
+is updated.
 
 ## Project Structure
 

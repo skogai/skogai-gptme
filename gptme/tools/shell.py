@@ -9,11 +9,39 @@ Configuration:
         - Invalid values default to 1200 seconds (20 minutes)
         - If not set, defaults to 1200 seconds (20 minutes)
 
+    GPTME_SHELL_FOREGROUND_TIMEOUT: Soft timeout before a foreground command is
+        promoted to a conversation-owned background job. Defaults to 120 seconds.
+        Set to 0 to disable promotion. GPTME_SHELL_TIMEOUT remains the hard limit.
+        A command that starts with ``timeout DURATION`` is not promoted before
+        that duration (plus a short grace) has passed. Promoted jobs are managed
+        with the ``jobs`` tool (``job_output``, ``job_wait``, ``job_stop``, ``jobs_list``).
+        POSIX only — Windows has no process-group promotion path, so this setting
+        is ignored there and long commands wait for GPTME_SHELL_TIMEOUT.
+
     GPTME_SHELL_MEMORY_LIMIT: Optional per-shell address-space ceiling (POSIX only,
         off by default). Accepts a plain byte count or a binary suffix (e.g.
         "512M", "1G"). Applies to the persistent shell and any command it runs
         via `ulimit -v`, so a runaway build fails with an allocation error
-        instead of stalling the session.
+        instead of stalling the session. Not enforced on macOS, which ignores
+        `ulimit -v` (gptme then warns and runs without the ceiling).
+
+    GPTME_SHELL_MEMORY_GUARD: When system memory runs low (under 10% available,
+        or memory pressure reported by macOS), kill the command the agent
+        started that uses the most memory (the running shell command or a
+        background job) if it holds at least 5% of RAM, and tell the model
+        why. A killed shell command takes the persistent shell with it; a
+        fresh one starts with the working directory and exported variables
+        restored. Catches several heavy commands that only together exhaust
+        memory, which per-process limits can't. On by default (POSIX); set
+        to 0 to disable.
+
+    GPTME_SHELLCHECK: If shellcheck is installed, commands are checked before
+        they run. Broken or wrong commands (error-severity findings: an
+        unclosed quote, a heredoc without its end marker, unquoted $@, …) are
+        refused, with SC1011 and SC2006 and any codes in
+        GPTME_SHELLCHECK_ERROR_CODES. Other findings are not shown unless
+        GPTME_SHELLCHECK_WARNINGS=1. GPTME_SHELLCHECK_EXCLUDE takes codes to
+        skip; GPTME_SHELLCHECK=off disables the check.
 
     GPTME_SHELL_TRUNC_PRE_TOKENS / GPTME_SHELL_TRUNC_POST_TOKENS: Override the
     head/tail token budget for stdout truncation. Defaults: 2000 / 8000.
@@ -35,7 +63,9 @@ Configuration:
 
 import atexit
 import codecs
+import functools
 import logging
+import math
 import os
 import re
 import select
@@ -47,26 +77,60 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Generator
-from contextvars import ContextVar
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
+from ..hooks._policy_block import policy_block_message
 from ..message import Message
 from ..sandbox import (
     SandboxConfig,
     _parse_size,
     apply_memory_limit,
-    build_env,
+    sandbox_shell_cmd,
     verify_memory_limit,
-    wrap_shell_cmd,
 )
 from ..util import get_installed_programs
 from ..util.ask_execute import execute_with_confirmation
+from ..util.bash_cmd import bash_cmd
 from ..util.context import md_codeblock
 from ..util.context_savings import record_context_savings
 from ..util.output_storage import save_large_output
+from ..util.redact import redact_secret_values_from_output
+from ..util.terminal import LiveEchoFilter, collapse_progress, strip_escape_sequences
 from ..util.tokens import get_tokenizer, len_tokens
+from ..util.win_pipe import (
+    kill_process_tree,
+    pipe_bytes_available,
+    process_tree_kwargs,
+    set_nonblocking,
+    track_process_tree,
+)
+from ..util.workspace import (
+    _promoted_next_cwd as _promoted_next_cwd,
+)
+from ..util.workspace import (
+    _promoted_next_state as _promoted_next_state,
+)
+from ..util.workspace import (
+    _shell_var as _shell_var,
+)
+from ..util.workspace import (
+    _workspace_cwd as _workspace_cwd,
+)
+from ..util.workspace import get_sandbox_root
+from ..util.workspace import (
+    get_workspace_cwd as get_workspace_cwd,
+)
+from ..util.workspace import (
+    pin_sandbox_root as pin_sandbox_root,
+)
+from ..util.workspace import (
+    set_workspace_cwd as set_workspace_cwd,
+)
 from .base import (
     Parameter,
     ToolSpec,
@@ -74,13 +138,19 @@ from .base import (
 )
 from .pruner import plan_tool_output_prune
 from .shell_background import (
+    BackgroundJob,
+    _current_conversation_id,
+    _legacy_pointer_shown,
+    adopt_foreground_capture,
     background_job_completion_hook,
     background_job_wait_hook,
-    execute_jobs_command,
-    execute_kill_command,
-    execute_output_command,
-    execute_wait_command,
+    complete_adopted_job,
+    complete_background_job,
+    control_commands_help,
+    format_job_output,
     get_background_job,
+    jobs_controls_reachable,
+    register_background_job,
 )
 from .shell_background import (
     list_background_jobs as list_background_jobs,
@@ -91,9 +161,32 @@ from .shell_background import (
 from .shell_background import (
     start_background_job as start_background_job,
 )
+from .shell_echo import TerminalEcho
+from .shell_memory import Target as MemoryTarget
+from .shell_memory import kill_group
+from .shell_memory import watch as watch_memory
+from .shell_process import (  # noqa: F401 (re-exported for callers and tests)
+    _child_pids,
+    _command_parent_pid,
+    _descendant_pids,
+    _kill_descendants,
+    _proc_comm,
+    _proc_start_ticks,
+    _process_start_marker,
+    _snapshot_descendants,
+)
+from .shell_selfkill import find_self_kill
+from .shell_syntax import (  # noqa: F401 (re-exported for callers and tests)
+    _bash_syntax_error,
+    _heredoc_swallows_trailer,
+    _parse_bash,
+    _require_valid_bash,
+    split_commands,
+)
 from .shell_validation import (
-    _find_first_unquoted_pipe,
     check_with_shellcheck,
+    format_denial,
+    format_denylist_denial,
     is_allowlisted,
     is_denylisted,
     shell_allowlist_hook,
@@ -106,95 +199,43 @@ if TYPE_CHECKING:
     from ..logmanager import LogManager
 
 _is_windows = os.name == "nt"
-
-# ANSI escape sequence pattern for stripping terminal formatting
-ANSI_ESCAPE_PATTERN = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_is_linux = sys.platform.startswith("linux")
 
 
-def _parse_bash(source: bytes) -> "Node":
-    """Parse lazily so shell grammar loading does not affect CLI startup."""
-    import tree_sitter_bash
-    from tree_sitter import Language, Parser
+def _restart_on_timeout(command: str) -> bool:
+    """Keep Bash only for simple commands and ordinary pipelines."""
+    root = _parse_bash(command.encode("utf-8"))
+    statements = [n for n in root.named_children if n.type != "comment"]
+    if root.has_error or len(statements) != 1:
+        return True
 
-    return Parser(Language(tree_sitter_bash.language())).parse(source).root_node
+    def simple(node: "Node") -> bool:
+        if node.type == "redirected_statement":
+            body = node.child_by_field_name("body")
+            return body is not None and simple(body)
+        if node.type == "pipeline":
+            return all(
+                simple(child)
+                for child in node.named_children
+                if child.type != "comment"
+            )
+        return node.type == "command" and not _has_descendant(
+            node, ("command_substitution", "process_substitution")
+        )
 
-
-def _redirect_background_stdin(command: str) -> str:
-    """Redirect stdin before unquoted ``&`` operators in a shell command.
-
-    Appending ``< /dev/null`` to a command ending in ``&`` creates a separate
-    null command after the background operator. The background process keeps
-    the persistent shell's stdin and can consume subsequent tool commands. If
-    the asynchronous list has a trailing foreground command, redirect that
-    command as well.
-    """
-    source = command.encode("utf-8")
-    root = _parse_bash(source)
-    if root.has_error:
-        return _redirect_background_stdin_bashlex(command)
-
-    positions: list[int] = []
-    pending = [root]
-    while pending:
-        node = pending.pop()
-        if (
-            node.type == "&"
-            and not node.is_named
-            and node.parent is not None
-            and node.parent.type != "binary_expression"
-        ):
-            positions.append(node.start_byte)
-        pending.extend(node.children)
-
-    for position in sorted(positions, reverse=True):
-        source = source[:position].rstrip() + b" < /dev/null " + source[position:]
-    if positions and not source.rstrip().endswith(b"&"):
-        source += b" < /dev/null"
-    return source.decode("utf-8")
-
-
-def _redirect_background_stdin_bashlex(command: str) -> str:
-    """Legacy fallback for background operators in tree-sitter grammar gaps."""
-    import bashlex
-
-    try:
-        nodes = bashlex.parse(_mask_time_keyword(command))
-    except Exception:
-        # split_commands handles unsupported and invalid syntax separately.
-        # Avoid rewriting syntax we cannot classify confidently here.
-        return command
-
-    positions: list[int] = []
-
-    def _collect_operators(value: object) -> None:
-        if isinstance(value, list):
-            for item in value:
-                _collect_operators(item)
-            return
-        if not hasattr(value, "kind"):
-            return
-        position = getattr(value, "pos", None)
-        if (
-            getattr(value, "kind", None) == "operator"
-            and getattr(value, "op", None) == "&"
-            and isinstance(position, tuple)
-        ):
-            positions.append(position[0])
-        for child in vars(value).values():
-            _collect_operators(child)
-
-    _collect_operators(nodes)
-
-    for position in reversed(positions):
-        command = command[:position].rstrip() + " < /dev/null " + command[position:]
-    if positions and not command.rstrip().endswith("&"):
-        command += " < /dev/null"
-    return command
+    return not simple(statements[0])
 
 
 def strip_ansi_codes(text: str) -> str:
-    """Strip ANSI escape sequences from text."""
-    return ANSI_ESCAPE_PATTERN.sub("", text)
+    """Strip escape sequences and stray control characters from text.
+
+    The pattern is the shared one, so a private-mode sequence like the
+    ``\x1b[?25l`` that hides the cursor is removed too; the local pattern only
+    matched digits and semicolons before the final letter and left it in the
+    output. Carriage returns are kept: they are how a progress line is meant to
+    read, and the caller counts lines after this.
+    """
+    return strip_escape_sequences(text)
 
 
 def trim_blank_lines(text: str) -> str:
@@ -251,32 +292,56 @@ shell_programs_str = "\n".join(
 )
 is_macos = sys.platform == "darwin"
 
+# Without this, cheap models look for pip in many small steps, leave a venv
+# among the user's files, or write a broken .xlsx by hand.
+_python_package_hint = (
+    "\n"
+    if os.name == "nt"
+    else """
+Missing Python package (one-off task)?
+`python3 -m venv ~/.cache/gptme/venv && ~/.cache/gptme/venv/bin/pip install NAME`, then use its `bin/python`
+
+"""
+)
+
 
 instructions = f"""
-The given command will be executed in a stateful bash shell.
-The shell tool will respond with the output of the execution.
-
-These programs are available, among others:
+Stateful Bash: foreground `cd`, exports and variables persist.
+Inspect files/git; run tests/commands. Prefer repo evidence.
+Available programs:
 {shell_programs_str}
-
-### When to use the shell
-
-Use the shell to inspect the workspace, search files, check git state, or run
-existing commands and tests. Prefer the repo over answering from memory.
-
-### Background Jobs
-
-Set `background: true` on a structured shell call to run its whole script as a
-conversation-owned process. The call returns a job ID immediately and completion
-is reported automatically. Exact `jobs`, `output <id> [--new]`, `wait <id>
-[timeout]`, and `kill <id>` calls manage matching harness jobs; otherwise Bash
-owns those commands. Use this for dev servers and long builds.
-Keep working while a job runs: completion is delivered before the next model
-step, and non-interactive sessions wait when idle (up to
-`GPTME_WATCH_IDLE_MAX` seconds, default 1800). `wait` is the blocking fallback.
+{_python_package_hint}Use `background: true` for long work: a separate shell inherits
+Python parent's cwd and environment, not foreground exports/variables.
+Do not rely on prior foreground `cd` for a separate background shell:
+each job must `cd` to an absolute path with `&&`, set variables and verify
+its checkout.
+Soft-timeout automatic promotion preserves the running command/state.
+Bash `&` inherits shell state. Managed jobs report exit/output automatically.
+`timeout DURATION` keeps work foreground that long.
+{{% if tools: jobs %}}
+Control background jobs with the `jobs` tool, not shell text: `kill N`, `jobs`
+and `wait N` here are plain Bash, and `N` is a PID.
+{{% else %}}
+No job controls are loaded: Bash `kill N`, `jobs` and `wait N` cannot reach managed jobs.
+{{% endif %}}
 """.strip()
 
-instructions_format: dict[str, str] = {}
+instructions_format: dict[str, str] = {
+    "markdown": (
+        "A ```shell block runs as soon as the message ends. When the user asks "
+        "for commands as examples, text, or documentation, or says not to run "
+        "anything, do not use a `shell` block: show them in a "
+        "```bash or ```text block instead (these are never executed), once, "
+        "and do not run them afterwards."
+    ),
+    "xml": (
+        "A shell tool call runs as soon as the message ends. When the user asks "
+        "for commands as examples, text, or documentation, or says not to run "
+        "anything, do not make a tool call: show the commands in "
+        "a plain bash or text code block instead (never executed), once, and do "
+        "not run them afterwards."
+    ),
+}
 
 
 def examples(tool_format):
@@ -334,39 +399,50 @@ def examples(tool_format):
         ).to_output(tool_format)
     }
 
-#### Background jobs for long-running commands
+{{% if tools: jobs, ipython %}}
+#### Long-running commands become background jobs
 
-> User: start a dev server
-> Assistant: I'll start the dev server as a background job so it doesn't block:
-{ToolUse("shell", [], "bg npm run dev").to_output(tool_format)}
-> System: Started background job **#1**: `npm run dev`
+> User: run the training script
+> Assistant: Let me start the training run:
+{ToolUse("shell", [], "python train.py").to_output(tool_format)}
+> System: Promoted to background shell job #1 after 120s: `python train.py`
 >
-> Use these commands to manage it:
-> - `jobs` - List all background jobs
-> - `output 1` - Show output from job #1
-> - `wait 1 60s` - Wait up to 60 seconds for job #1
-> - `kill 1` - Terminate job #1
+> The command is still running. Its exit code and output will be reported automatically when it finishes.
+>
+> Control it with the `jobs` tool (typed calls, not shell commands):
+> - `job_output(1)` - show recent output (`job_output(1, new=True)` for output since the last check)
+> - `job_wait(1, timeout="10m")` - block until it finishes, then show its output
+> - `job_stop(1)` - terminate it
+> - `jobs_list()` - list background jobs
 
-> User: check the server output
+> User: how is it going?
 > Assistant: Let me check the output from the background job:
-{ToolUse("shell", [], "output 1").to_output(tool_format)}
-> System: **Job #1** - Running (45.2s)
-> Command: `npm run dev`
+{ToolUse("ipython", [], "job_output(1)").to_output(tool_format)}
+> System: **Job #1** - Running (185.2s)
+> Command: `python train.py`
 >
 > ```stdout
-> > project@1.0.0 dev
-> > vite
->
-> VITE v5.0.0  ready in 300 ms
->
-> ➜  Local:   http://localhost:5173/
+> epoch 3/10 loss=0.412
 > ```
 
-> User: stop the server
-> Assistant: I'll terminate the background job:
-{ToolUse("shell", [], "kill 1").to_output(tool_format)}
-> System: Terminated job #1: `npm run dev`
+> User: wait for it to finish
+> Assistant: I'll block on the job for up to 20 minutes:
+{ToolUse("ipython", [], 'job_wait(1, timeout="20m")').to_output(tool_format)}
+> System: **Job #1** - Finished (exit code: 0) (912.4s)
+> Command: `python train.py`
+>
+> ```stdout
+> epoch 10/10 loss=0.107
+> saved model.pt
+> ```
+{{% endif %}}
 """.strip()
+
+
+_NO_BASH_MESSAGE = (
+    "The shell tool needs bash, which is not on PATH. "
+    "Install it (on Alpine: apk add bash)."
+)
 
 
 def _get_memory_limit() -> int | None:
@@ -397,6 +473,11 @@ def _get_memory_limit() -> int | None:
         return None
     try:
         verify_memory_limit(limit)
+    except FileNotFoundError as e:
+        # The probe runs bash before the shell starts, so say it here too.
+        if e.filename != "bash":
+            raise
+        raise RuntimeError(_NO_BASH_MESSAGE) from e
     except ValueError as exc:
         # Treat an unenforceable limit as unset rather than crashing the shell.
         # A misconfigured ceiling (e.g. 4G on a system with a 2G hard ulimit)
@@ -414,16 +495,35 @@ def _get_memory_limit() -> int | None:
 def _get_max_output_bytes() -> int:
     """Read the output byte cap in bytes (default 32 MiB).
 
-    Knob is ``GPTME_SHELL_MAX_OUTPUT_BYTES`` (env) or
-    ``[env] SHELL_MAX_OUTPUT_BYTES`` (config.toml). Accepts a plain byte count
-    or a binary-suffixed size (e.g. ``"32M"``). Unparseable or non-positive
-    values fall back to the 32 MiB default so a misconfiguration never disables
-    the cap entirely.
+    Precedence (highest first):
+    1. ``GPTME_SHELL_MAX_OUTPUT_BYTES`` env var or ``[env] SHELL_MAX_OUTPUT_BYTES`` in config.toml
+    2. ``[shell] spool_quota_mb`` in the project's gptme.toml
+    3. Built-in default (32 MiB)
+
+    ``GPTME_SHELL_MAX_OUTPUT_BYTES`` accepts a plain byte count or a binary-suffixed
+    size (e.g. ``"32M"``); ``spool_quota_mb`` is always in MiB (integer).
+    Unparseable or non-positive environment values fall back to the 32 MiB default;
+    an invalid project quota (non-integer or non-positive) also falls back to it.
     """
     from ..config import get_config  # deferred: avoid import cycle
 
-    raw = get_config().get_env("SHELL_MAX_OUTPUT_BYTES")
+    cfg = get_config()
+    raw = cfg.get_env("SHELL_MAX_OUTPUT_BYTES")
     if not raw:
+        # Read [shell] spool_quota_mb from project config (default 32 when unset)
+        quota_mb = cfg.project.shell.spool_quota_mb if cfg.project is not None else None
+        if (
+            isinstance(quota_mb, int)
+            and not isinstance(quota_mb, bool)
+            and quota_mb > 0
+        ):
+            return quota_mb * 1024 * 1024
+        if quota_mb is not None:
+            logger.warning(
+                "Ignoring invalid [shell] spool_quota_mb=%r (expected a positive integer); "
+                "using default 32 MiB",
+                quota_mb,
+            )
         return _DEFAULT_MAX_OUTPUT_BYTES
     try:
         limit = _parse_size(str(raw))
@@ -463,6 +563,122 @@ def _strip_shell_return_marker(raw: bytes, delimiter: str) -> bytes:
     return raw
 
 
+def _running_processes() -> set[tuple[int, int]]:
+    """Every process as (pid, inode of its /proc entry).
+
+    A reused pid gets a new inode. Unlike the start time, it comes with the
+    listing, without a read per process.
+    """
+    if not _is_linux:
+        return set()
+    with os.scandir("/proc") as entries:
+        return {(int(e.name), e.inode()) for e in entries if e.name.isdigit()}
+
+
+@functools.lru_cache(maxsize=1)
+def _proc_hides_other_users() -> bool:
+    """Whether ``/proc`` is mounted with ``hidepid``, hiding other users' processes."""
+    if not _is_linux:
+        return True
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    for line in mountinfo.splitlines():
+        before, sep, after = line.partition(" - ")
+        if not sep:
+            continue
+        fields = before.split()
+        if len(fields) < 6 or fields[4] != "/proc":
+            continue
+        after_fields = after.split()
+        if not after_fields or after_fields[0] != "proc":
+            continue
+        options = fields[5].split(",") + (
+            after_fields[2].split(",") if len(after_fields) >= 3 else []
+        )
+        for opt in options:
+            if opt.startswith("hidepid=") and opt.removeprefix("hidepid=") not in (
+                "0",
+                "off",
+            ):
+                return True
+        return False
+    return True
+
+
+def _pipe_has_other_holder(
+    fd: int,
+    shell_pid: int,
+    cleared: set[tuple[int, int]],
+    shell_chain: Iterable[int] = (),
+) -> bool:
+    """Whether a process besides gptme and the shell has the pipe at ``fd`` open.
+
+    Only such a process (a background job, a daemon, a ``2> >(filter)``) can still
+    write to it once the shell has reported completion. True when in doubt, and
+    always on platforms without a Linux ``/proc``.
+
+    ``cleared`` holds the processes known not to have it. A pipe is inherited at
+    birth, so they stay cleared until they exit, and each call looks only at
+    processes that are new since the last one. ``shell_chain`` is a sandbox's
+    wrappers and the Bash under them, which have it as the shell does.
+    """
+    if not _is_linux or _proc_hides_other_users():
+        return True
+    own = {os.getpid(), shell_pid, *shell_chain}
+    try:
+        cleared &= _running_processes()
+        pipe = os.readlink(f"/proc/self/fd/{fd}")
+        session = os.getsid(shell_pid)
+        cgroup = Path(f"/proc/{shell_pid}/cgroup").read_bytes()
+        unsure = False
+        # A process that exits during the scan may have handed the pipe to a
+        # child the listing missed, so look again for new ones.
+        for _ in range(3):
+            exited = False
+            for process in _running_processes() - cleared:
+                pid = process[0]
+                if pid in own:
+                    continue
+                try:
+                    fds = os.listdir(f"/proc/{pid}/fd")
+                except PermissionError:
+                    # Another user's process, started since the last call. One that
+                    # left the shell's session may be a daemon that still has the
+                    # pipe: count it once, so its startup errors are waited for
+                    # without slowing every later command. It is still in the
+                    # shell's cgroup, unlike cron or a system service.
+                    try:
+                        if os.getsid(pid) == session:
+                            return True
+                        if Path(f"/proc/{pid}/cgroup").read_bytes() == cgroup:
+                            unsure = True
+                        cleared.add(process)
+                    except (FileNotFoundError, ProcessLookupError):
+                        exited = True
+                    continue
+                except (FileNotFoundError, ProcessLookupError):
+                    exited = True
+                    continue
+                readable = True
+                for other in fds:
+                    try:
+                        if os.readlink(f"/proc/{pid}/fd/{other}") == pipe:
+                            return True
+                    except OSError:
+                        readable = False
+                if readable:
+                    cleared.add(process)
+                else:
+                    exited = True
+            if not exited:
+                return unsure
+    except OSError:
+        pass
+    return True
+
+
 def _wait_readable(fds: list[int], timeout: float | None) -> list[int]:
     """Return the subset of `fds` that are readable, waiting up to `timeout` seconds.
 
@@ -486,59 +702,6 @@ def _wait_readable(fds: list[int], timeout: float | None) -> list[int]:
     return [fd for fd, _event in poller.poll(timeout_ms)]
 
 
-def _child_pids(pid: int) -> list[int]:
-    """Return the direct children of ``pid`` (Linux ``/proc``, else ``pgrep``)."""
-    task_dir = f"/proc/{pid}/task"
-    try:
-        children: list[int] = []
-        for tid in os.listdir(task_dir):
-            with open(f"{task_dir}/{tid}/children") as f:
-                children.extend(int(p) for p in f.read().split())
-        return children
-    except (OSError, ValueError):
-        pass
-    try:
-        out = subprocess.run(
-            ["pgrep", "-P", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        ).stdout
-        return [int(p) for p in out.split()]
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return []
-
-
-def _descendant_pids(pid: int) -> list[int]:
-    """Return every live descendant of ``pid`` (breadth-first), excluding ``pid``."""
-    seen: set[int] = set()
-    queue = [pid]
-    while queue:
-        for child in _child_pids(queue.pop()):
-            if child not in seen:
-                seen.add(child)
-                queue.append(child)
-    return sorted(seen)
-
-
-def _kill_descendants(pid: int) -> None:
-    """SIGTERM then SIGKILL every descendant of ``pid`` without touching ``pid``.
-
-    Used on command timeout so the persistent bash survives: killing the whole
-    process group (bash is its leader) would take the shell down with the
-    command, losing cwd/env and triggering a restart on the next command.
-    """
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        for child in _descendant_pids(pid):
-            try:
-                os.kill(child, sig)
-            except (ProcessLookupError, PermissionError):
-                pass
-        if sig == signal.SIGTERM:
-            time.sleep(0.1)
-
-
 def _describe_exit_status(status: int | None) -> str:
     if status is None:
         return "closed its stdout/stderr while still running"
@@ -551,10 +714,64 @@ def _describe_exit_status(status: int | None) -> str:
     return f"code {status}"
 
 
+@dataclass
+class PromotedJobProcess:
+    """Process-like state for a command still running in a detached shell."""
+
+    returncode: int | None = None
+    _done: threading.Event = field(default_factory=threading.Event, repr=False)
+    _finish_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        if not self._done.wait(timeout):
+            raise subprocess.TimeoutExpired(
+                "promoted shell command", timeout if timeout is not None else 0
+            )
+        assert self.returncode is not None
+        return self.returncode
+
+    def finish(self, returncode: int) -> None:
+        # kill_promoted() and publish() can race; first writer wins.
+        with self._finish_lock:
+            if self._done.is_set():
+                return
+            self.returncode = returncode
+            self._done.set()
+
+
+def _record_shell_pgid(pid: int) -> None:
+    """Append this shell's process group to ``$GPTME_SHELL_PGID_FILE``.
+
+    A subprocess subagent's parent sets the variable so that, when it has to
+    SIGKILL a CLI that ignored SIGTERM, it can also kill the persistent shells
+    and whatever they detached. Each shell runs in its own session
+    (``start_new_session``), so its pid is its pgid, and killing the CLI's own
+    group would miss it. A start marker is recorded alongside so the parent
+    can tell the shell apart from an unrelated process that later reused its
+    pid — via procfs on Linux, or ``ps`` start time without procfs (macOS).
+    The bare pid is written only if no marker can be obtained.
+    """
+    path = os.environ.get("GPTME_SHELL_PGID_FILE")
+    if not path or _is_windows:
+        return
+    start = _process_start_marker(pid)
+    entry = f"{pid} {start}\n" if start is not None else f"{pid}\n"
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(entry)
+    except OSError:
+        logger.debug("could not record shell pgid in %s", path, exc_info=True)
+
+
 class ShellSession:
     process: subprocess.Popen
     stdout_fd: int
     stderr_fd: int
+    # Processes that cannot write to our stderr pipe.
+    _cleared_processes: set[tuple[int, int]]
     delimiter: str
     start_marker: str  # Fix for Issue #408: Add start marker to prevent output mixing
     _cwd: str | None  # Workspace directory for this session (thread-safe)
@@ -562,16 +779,69 @@ class ShellSession:
     _state_path: str | None  # cwd + exported-env snapshot, restored on restart
     _restart_notice: str | None  # pending note for the model about a restart
     _restarting: bool
+    _starting: bool
     _closed: bool
+    _list_interrupted: bool = False  # killed by interrupt_list, not replaced yet
+    _interrupted_process: subprocess.Popen | None = None  # what it killed
+    # The shell of the current call, and the `&` jobs it already had before it.
+    _jobs_before: tuple[subprocess.Popen, dict[int, int | None]] | None = None
+    # Whether the current or last statement of this run() went to the persistent
+    # Bash; False while it runs on the TTY path's own ``bash -c``.
+    _statement_in_shell: bool = False
+    _active_output: tuple[list[str], list[str]] | None
+    # Every command's (stdout, stderr) chunk lists for the ``run()`` in flight,
+    # in order.  A promoted job adopts this capture instead of re-reading it.
+    _capture_segments: list[tuple[list[str], list[str]]] | None
+    _output_lock: threading.Lock
+    _skip_os_chdir: bool
 
     def __init__(self, cwd: str | None = None) -> None:
         self._cwd = cwd
+        # Pin the sandbox bind root to this session's initial workspace. Set
+        # once per context, so a restart/promotion at the live cwd cannot widen
+        # the sandbox to wherever the agent cd'd.
+        pin_sandbox_root(cwd or get_sandbox_root())
         self._memory_limit = _get_memory_limit()
         self._restart_notice = None
         self._restarting = False
+        self._starting = False
+        # Set when a replacement shell could not be started during a call.
+        self._restart_failed = False
         self._closed = False
+        self._prior_jobs: dict[int, int] = {}
+        self._prior_pgids: set[int] = set()
+        # Serialize process replacement with external close, not command execution.
+        self._lifecycle_lock = threading.RLock()
+        # Held for a whole restart after an interrupt, setup commands included.
+        self._interrupt_restart_lock = threading.RLock()
+        self._active_output = None
+        self._capture_segments = None
+        self._terminal_echo = TerminalEcho()
+        self._echo_muted = False
+        self._foreground_capture: BackgroundJob | None = None
+        self._capture_chars = 0
+        self._echo_filters = (LiveEchoFilter(), LiveEchoFilter())
+        self._output_lock = threading.Lock()
+        # Snapshot at construction: promotion runs ``shell.run()`` on a worker
+        # thread, and ``threading.Thread`` does not copy ContextVars, so a
+        # later ``get_workspace_cwd()`` lookup in ``_set_cwd`` would miss the
+        # server-session flag and ``os.chdir`` the whole process.
+        self._skip_os_chdir = get_workspace_cwd() is not None
         self._state_path = self._create_state_file()
-        self._init()
+        try:
+            self._init()
+        except BaseException:
+            if hasattr(self, "process"):
+                self.close()
+            elif self._state_path:
+                # Setup failed before a process existed (bash missing, sandbox
+                # unavailable): close() would not run, so drop the snapshot.
+                for path in (self._state_path, self._state_path + ".tmp"):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+            raise
 
         # close on exit
         atexit.register(self.close)
@@ -579,6 +849,21 @@ class ShellSession:
     def get_cwd(self) -> Path:
         """Return the persistent shell's effective working directory."""
         return Path(self._cwd or os.getcwd())
+
+    def live_cwd(self) -> Path:
+        """Return the process cwd if readable, else the last tracked cwd.
+
+        Tracked cwd is only updated when a command finishes and emits its PWD
+        marker. During a long ``cd dir; sleep ...`` the process has already
+        changed directory, so promotion must seed the replacement shell from
+        the live process cwd rather than the stale tracked value.
+        """
+        pid = getattr(self.process, "pid", None)
+        if pid:
+            live = _live_process_cwd(pid)
+            if live and os.path.isdir(live):
+                return Path(live)
+        return self.get_cwd()
 
     def _set_cwd(self, cwd: str) -> None:
         """Synchronize the tracked cwd with the persistent shell."""
@@ -589,7 +874,7 @@ class ShellSession:
         self._cwd = cwd
         # Preserve historical CLI behavior without process-wide chdir calls
         # after every command; server conversations use context-local cwd.
-        if changed and get_workspace_cwd() is None:
+        if changed and get_workspace_cwd() is None and not self._skip_os_chdir:
             os.chdir(cwd)
 
     def _invalidate_cwd(self) -> None:
@@ -598,9 +883,9 @@ class ShellSession:
 
     def _init(self):
         # Choose shell and process group settings based on platform
-        if _is_windows:
-            shell_cmd = ["bash"]  # Expect MSYS2/Git Bash on Windows
-            popen_kwargs: dict = {}  # No start_new_session on Windows
+        if _is_windows:  # pragma: no cover - Windows only
+            shell_cmd = [bash_cmd()]  # Git Bash or MSYS2, not the WSL launcher
+            popen_kwargs: dict = process_tree_kwargs()  # No start_new_session
         else:
             shell_cmd = ["bash"]
             popen_kwargs = {
@@ -609,34 +894,57 @@ class ShellSession:
             if self._memory_limit is not None:
                 shell_cmd = apply_memory_limit(shell_cmd, self._memory_limit)
 
-        # Apply sandbox wrapper if GPTME_SANDBOX is set
-        sandbox = SandboxConfig.from_env(
-            workspace=Path(self._cwd) if self._cwd else None
-        )
-        if sandbox.enabled:
-            available, msg = sandbox.check_available()
-            if not available:
-                raise RuntimeError(
-                    f"GPTME_SANDBOX={sandbox.backend!r} was requested but the"
-                    f" backend is not available: {msg}. Either install the"
-                    f" sandbox tool or unset GPTME_SANDBOX."
-                )
-            shell_cmd = wrap_shell_cmd(sandbox, shell_cmd)
-            logger.info("Sandboxed shell: %s", " ".join(shell_cmd))
-        sandbox_env = build_env(
-            sandbox
-        )  # None if sandbox disabled → inherit os.environ
+        # Apply sandbox wrapper if GPTME_SANDBOX is set (env None → inherit).
+        # The bind root is the pinned session workspace, never the live cwd.
+        shell_cmd, sandbox_env = sandbox_shell_cmd(shell_cmd)
+        self._shell_wrapped = shell_cmd[0] in ("bwrap", "firejail")
+        self._command_parent: tuple[subprocess.Popen, int] | None = None
 
-        self.process = subprocess.Popen(
-            shell_cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,  # Unbuffered
-            universal_newlines=True,
-            cwd=self._cwd,  # Use explicit workspace dir (thread-safe)
-            env=sandbox_env,  # None → inherit; dict → sanitized env
-            **popen_kwargs,
+        with self._lifecycle_lock:
+            if self._closed:
+                raise RuntimeError("Shell session is closed")
+            # Whatever runs before the shell does cannot have inherited its pipes.
+            self._cleared_processes = set()
+            with suppress(OSError):  # no /proc: every command keeps the timed wait
+                self._cleared_processes = _running_processes()
+            try:
+                self.process = subprocess.Popen(
+                    shell_cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,  # Unbuffered
+                    universal_newlines=True,
+                    # bash reads UTF-8; the locale default is cp1252 on Windows
+                    encoding="utf-8",
+                    cwd=self._cwd,  # Use explicit workspace dir (thread-safe)
+                    env=sandbox_env,  # None → inherit; dict → sanitized env
+                    **popen_kwargs,
+                )
+            except FileNotFoundError as e:
+                # Popen also raises this for a deleted cwd or a missing
+                # sandbox wrapper; only a missing bash gets the bash hint.
+                if e.filename != "bash" or shutil.which("bash") is not None:
+                    raise
+                raise RuntimeError(_NO_BASH_MESSAGE) from e
+            if _is_windows:  # pragma: no cover - Windows only
+                track_process_tree(self.process)
+            self._draining_pipes = False
+        _record_shell_pgid(self.process.pid)
+        # The running command shares the shell's process group. On low memory
+        # the guard kills the whole group, shell included: killing only the
+        # command's processes misses loops run by bash itself and commands
+        # that `exec` over it. run() sees the shell die and starts a fresh one
+        # (cwd and exports restored); the guard's reason goes in the output.
+        process = self.process
+        watch_memory(
+            MemoryTarget(
+                pgid=process.pid,
+                label="the running shell command",
+                kill=lambda: kill_group(process.pid),
+                alive=lambda: process.poll() is None,
+                on_killed=self._queue_restart_notice,
+            )
         )
         assert self.process.stdout is not None
         assert self.process.stderr is not None
@@ -645,26 +953,27 @@ class ShellSession:
         self.delimiter = "END_OF_COMMAND_OUTPUT"
         self.start_marker = "START_OF_COMMAND_OUTPUT"
 
-        # After a restart, restore cwd and exported variables from the snapshot
-        # taken after the last command the previous shell completed. Must run
-        # first: every run() below rewrites the snapshot with the new shell's state.
-        if self._restarting and self._has_state_snapshot():
-            assert self._state_path is not None
-            self.run(
-                f"source {shlex.quote(self._state_path)} >/dev/null 2>&1 || true",
-                output=False,
-            )
+        # A shell that dies here cannot be fixed by restarting it.
+        self._starting = True
+        try:
+            # After a restart, restore cwd and exported variables from the snapshot
+            # taken after the last command the previous shell completed. Must run
+            # first: the setup command below rewrites the snapshot with the new state.
+            if self._restarting and self._has_state_snapshot():
+                assert self._state_path is not None
+                self._run(
+                    f"source {shlex.quote(self._state_path)} >/dev/null 2>&1 || true",
+                    output=False,
+                )
 
-        # set GIT_PAGER=cat
-        self.run("export PAGER=")
-        self.run("export GH_PAGER=")
-        self.run("export GIT_PAGER=cat")
-        # prevent editors from opening (they can break terminal state)
-        self.run("export EDITOR=true")
-        self.run("export GIT_EDITOR=true")
-        self.run("export VISUAL=true")
-        # make Python output unbuffered by default for better UX
-        self.run("export PYTHONUNBUFFERED=1")
+            # suppress pagers, prevent editors from opening, unbuffer Python output
+            self._run(
+                "export PAGER= GH_PAGER= GIT_PAGER=cat"
+                " EDITOR=true GIT_EDITOR=true VISUAL=true"
+                " PYTHONUNBUFFERED=1"
+            )
+        finally:
+            self._starting = False
 
     @staticmethod
     def _create_state_file() -> str | None:
@@ -687,6 +996,69 @@ class ShellSession:
         except OSError:
             return False
 
+    def _encode_command_payload(
+        self, full_command: str, encoding: str, errors: str
+    ) -> bytes:
+        """Parse the whole block before executing it with stdin disconnected.
+
+        Bash must consume the entire quoted argument before running ``eval``.
+        All commands then inherit EOF rather than the queued completion protocol
+        (gptme/gptme#5045). Unlike sourcing a host temporary file, this works in
+        a sandbox's private /tmp and keeps top-level ``return`` invalid.
+        """
+        return f"builtin eval -- {shlex.quote(full_command)} </dev/null\n".encode(
+            encoding, errors
+        )
+
+    def active_output(self) -> tuple[str, str]:
+        """Return the output captured so far by the active pipe command."""
+        with self._output_lock:
+            if self._active_output is None:
+                return "", ""
+            stdout, stderr = self._active_output
+            return (
+                trim_blank_lines("".join(stdout)),
+                trim_blank_lines("".join(stderr)),
+            )
+
+    def capture_segments(self) -> list[tuple[list[str], list[str]]] | None:
+        """Return the append-only chunk lists of the ``run()`` in flight.
+
+        One ``(stdout, stderr)`` pair per command, in execution order; a pair
+        stops growing once the next one is appended.  ``None`` outside ``run()``.
+        """
+        return getattr(self, "_capture_segments", None)
+
+    def _echo(self, text: str, stream: IO[str]) -> None:
+        """Show command output on the terminal as it arrives."""
+        echo_filter = self._echo_filters[stream is sys.stderr]
+        self._terminal_echo.write(echo_filter.feed(text), stream)
+
+    def _capture_output(
+        self, target: list[str], text: str, *, stream: IO[str], output: bool
+    ) -> None:
+        """Capture one output chunk and optionally stream it to the terminal."""
+        with self._output_lock:
+            target.append(text)
+        capture = self._foreground_capture
+        if capture is not None and not self._restarting:
+            self._capture_chars += len(text)
+            # Cheap capture trigger, independent of tokenizer/presentation settings.
+            # Small results stay RAM-only; the existing feeder replays the prefix
+            # exactly once and sanitizes before the bounded writer sees it.
+            if self._capture_chars > 64 * 1024 and not capture._spool_from_reader:
+                if not adopt_foreground_capture(
+                    capture, self.capture_segments(), origin="foreground_budget"
+                ):
+                    self._foreground_capture = None  # do not retry every chunk
+        if output:
+            self._echo(text, stream)
+
+    def mute_terminal_echo(self) -> None:
+        """Stop echoing to the terminal; the output is still captured."""
+        self._echo_muted = True
+        self._terminal_echo.muted = True
+
     def consume_restart_notice(self) -> str | None:
         """Return (and clear) the pending note about a shell restart, if any."""
         notice, self._restart_notice = getattr(self, "_restart_notice", None), None
@@ -704,13 +1076,27 @@ class ShellSession:
         """
         if getattr(self, "_closed", False):
             return
+        if getattr(self, "_starting", False):
+            raise RuntimeError(
+                f"bash exited while starting ({_describe_exit_status(status)})"
+                f" and cannot run commands: {self.process.args!r}"
+            )
         logger.warning(
             "Warning: shell process died (%s, %s), restarting",
             _describe_exit_status(status),
             when,
         )
         restored = self._has_state_snapshot()
-        self.restart()
+        # After a stop, earlier jobs live on and may still write to the old pipes.
+        self.restart(preserve_jobs=self._list_interrupted)
+        jobs = (
+            "Earlier background jobs are still running, but the new shell cannot "
+            "list or wait for them. Shell functions, aliases and unexported "
+            "variables of the old shell are gone."
+            if self._list_interrupted and self._live_prior_jobs()
+            else "Shell functions, aliases, "
+            "unexported variables and background jobs of the old shell are gone."
+        )
         cwd = str(getattr(self, "_cwd", None) or os.getcwd())
         if restored:
             state = (
@@ -725,19 +1111,122 @@ class ShellSession:
             )
         self._queue_restart_notice(
             f"Note: the shell exited ({_describe_exit_status(status)}) {when}, "
-            f"so gptme started a fresh shell. {state} Shell functions, aliases, "
-            "unexported variables and background jobs of the old shell are gone."
+            f"so gptme started a fresh shell. {state} {jobs}"
         )
+        # Cleared only once the note is queued: a second Ctrl+C inside
+        # restart() leaves it set, so the next call's restart_after_interrupt
+        # replaces the shell again and the note stays with the interrupt.
+        self._list_interrupted = False
 
     def run(
-        self, code: str, output=True, timeout: float | None = None
+        self,
+        code: str,
+        output=True,
+        timeout: float | None = None,
+        *,
+        capture: BackgroundJob | None = None,
+        _commands: list[str] | None = None,
     ) -> tuple[int | None, str, str]:
         """Runs a command in the shell and returns the output."""
-        commands = split_commands(code)
+        # Establish ownership before parsing, which can outlast promotion.
+        # The adopter holds this list independently after run() releases it.
+        self._capture_segments = []
+        self._foreground_capture = capture
+        self._capture_chars = 0
+        self._terminal_echo = TerminalEcho()
+        self._terminal_echo.muted = self._echo_muted
+        self._echo_filters = (LiveEchoFilter(), LiveEchoFilter())
+        self._statement_in_shell = False
+        # Jobs of earlier calls, taken before parsing: a stop that lands while
+        # this call is still parsing must spare them, and the snapshot kept from
+        # the previous call lacks the jobs that call started.
+        process = self.process
+        protected_pids = (
+            None if _is_windows else _snapshot_descendants(self._command_parent_pid())
+        )
+        self._jobs_before = (process, protected_pids or {})
+        result: tuple[int | None, str, str] | None = None
+        error_text: str | None = None
+        try:
+            commands = split_commands(code) if _commands is None else _commands
+            result = self._run_commands(commands, output=output, timeout=timeout)
+            return result
+        except BaseException as exc:
+            # Finalization seals the capture before a promoted worker publishes.
+            error_text = str(exc)
+            raise
+        finally:
+            self._foreground_capture = None
+            if capture is not None:
+                with capture._capture_lock:
+                    if capture._spool_from_reader:
+                        capture.process.finish(
+                            result[0]
+                            if result is not None and result[0] is not None
+                            else -1
+                        )
+                        complete_adopted_job(
+                            capture,
+                            error_text=error_text,
+                            partial_reason=(
+                                "foreground_error"
+                                if result is None
+                                else "foreground_byte_cap"
+                                if result[0] == -125
+                                else "foreground_timeout"
+                                if result[0] == -124
+                                else None
+                            ),
+                            notify=False,
+                        )
+            self._capture_segments = None
+            self._terminal_echo.finish()
+
+    def _command_parent_pid(self) -> int:
+        """Pid of the Bash that parents commands; differs from Popen under a sandbox."""
+        process = self.process
+        if not getattr(self, "_shell_wrapped", False):
+            return process.pid
+        cached = self._command_parent
+        if cached is not None and cached[0] is process:
+            return cached[1]
+        pid = _command_parent_pid(process.pid)
+        if pid != process.pid:
+            self._command_parent = (process, pid)
+        return pid
+
+    def _shell_chain(self) -> list[int]:
+        """The Popen pid, any sandbox wrappers under it, and the Bash below them."""
+        parent, current = self._command_parent_pid(), self.process.pid
+        chain = [current]
+        while current != parent and len(chain) < 5:
+            children = _child_pids(current)
+            if len(children) != 1:
+                break
+            current = children[0]
+            chain.append(current)
+        return chain
+
+    def _run_commands(
+        self, commands: list[str], output: bool, timeout: float | None
+    ) -> tuple[int | None, str, str]:
+        # Protect only jobs that predate this call, regardless of how the
+        # script splits into commands. Windows does not use this recovery path.
+        # run() took the snapshot before parsing.
+        assert self._jobs_before is not None
+        process, snapshot = self._jobs_before
+        protected_pids: dict[int, int | None] | None = None if _is_windows else snapshot
         res_code: int | None = None
         res_stdout, res_stderr = "", ""
-        for cmd in commands:
-            res_cur = self._run(cmd, output=output, timeout=timeout)
+        self._restart_failed = False
+        for i, cmd in enumerate(commands):
+            res_cur = self._run(
+                cmd,
+                output=output,
+                timeout=timeout,
+                # A replacement shell cannot have any of the original jobs.
+                protected_pids=protected_pids if self.process is process else None,
+            )
             res_code = res_cur[0]
             res_stdout += res_cur[1]
             res_stderr += res_cur[2]
@@ -746,23 +1235,33 @@ class ShellSession:
                 # (-124) now keeps bash alive (or restores from the snapshot
                 # on the stuck-bash fallback), so do not wipe a verified cwd.
                 self._invalidate_cwd()
+            if self._restart_failed and not self._closed and i + 1 < len(commands):
+                # Running on would raise, and lose the output collected so far.
+                # A closed session still raises: that is a cancellation.
+                res_stderr += "\n[gptme] The remaining commands were not run.\n"
+                res_code = res_code or -1
             if res_code != 0:
-                return res_code, res_stdout, res_stderr
-        return res_code, res_stdout, res_stderr
+                break
+        # Trim presentation-only blank lines after concatenation: each command's
+        # trailing/leading newlines may be meaningful inside the combined stream.
+        return res_code, trim_blank_lines(res_stdout), trim_blank_lines(res_stderr)
 
-    def _needs_tty(self, command: str) -> bool:
+    def _can_use_tty(self) -> bool:
+        # TTY commands run outside the persistent shell's sandbox.
+        return (
+            not _is_windows
+            and sys.stdin.isatty()
+            and not SandboxConfig.from_env().enabled
+        )
+
+    def _needs_tty(self, command: str, *, _commands: list[str] | None = None) -> bool:
         """Check if a command needs a TTY (e.g. sudo password prompt) and we're interactive."""
-        return any(self._command_needs_tty(cmd) for cmd in split_commands(command))
+        commands = split_commands(command) if _commands is None else _commands
+        return any(self._command_needs_tty(cmd) for cmd in commands)
 
     def _command_needs_tty(self, command: str) -> bool:
         """Check whether one command is routed through the interactive TTY path."""
-        if _is_windows:
-            return False  # No /dev/tty on Windows
-        if not sys.stdin.isatty():
-            return False
-        if SandboxConfig.from_env().enabled:
-            # _run_with_tty launches a separate host process, outside the persistent
-            # sandbox. Keep sandboxed commands on the isolated shell instead.
+        if not self._can_use_tty():
             return False
         # Check for sudo without -S (stdin password) or -n (non-interactive)
         try:
@@ -791,7 +1290,12 @@ class ShellSession:
         return False
 
     def _run_with_tty(
-        self, command: str, output: bool = True, timeout: float | None = None
+        self,
+        command: str,
+        output: bool = True,
+        timeout: float | None = None,
+        *,
+        trim_output: bool = True,
     ) -> tuple[int | None, str, str]:
         """Run a command with /dev/tty as stdin for interactive password prompts (e.g. sudo).
 
@@ -899,11 +1403,11 @@ class ShellSession:
                 if tag == "out":
                     stdout_chunks.append(text)
                     if output:
-                        print(text, end="", file=sys.stdout)
+                        self._echo(text, sys.stdout)
                 else:
                     stderr_chunks.append(text)
                     if output:
-                        print(text, end="", file=sys.stderr)
+                        self._echo(text, sys.stderr)
 
             def consume(item: tuple[str, bytes] | None) -> None:
                 nonlocal sentinels
@@ -960,8 +1464,12 @@ class ShellSession:
                                 finish_readers(stop=True)
                                 return (
                                     -124,
-                                    trim_blank_lines("".join(stdout_chunks)),
-                                    trim_blank_lines("".join(stderr_chunks)),
+                                    trim_blank_lines("".join(stdout_chunks))
+                                    if trim_output
+                                    else "".join(stdout_chunks),
+                                    trim_blank_lines("".join(stderr_chunks))
+                                    if trim_output
+                                    else "".join(stderr_chunks),
                                 )
                             # Child exited just before the deadline; honour
                             # the real exit code rather than returning -124.
@@ -1008,20 +1516,60 @@ class ShellSession:
 
         return (
             exit_code,
-            trim_blank_lines("".join(stdout_chunks)),
-            trim_blank_lines("".join(stderr_chunks)),
+            trim_blank_lines("".join(stdout_chunks))
+            if trim_output
+            else "".join(stdout_chunks),
+            trim_blank_lines("".join(stderr_chunks))
+            if trim_output
+            else "".join(stderr_chunks),
         )
 
+    def detach(self) -> None:
+        """Retire this shell from foreground use without stopping its process."""
+        # Detachment is not closure: the in-flight run may still be parsing,
+        # moving between commands, or recovering its shell process.
+        # The in-flight worker still calls _set_cwd when the command finishes.
+        # Freeze process-wide chdir so a later `cd` cannot jump the CLI cwd
+        # after a replacement shell has already taken over.
+        self._skip_os_chdir = True
+        atexit.unregister(self.close)
+
     def _run(
-        self, command: str, output=True, tries=0, timeout: float | None = None
+        self,
+        command: str,
+        output=True,
+        tries=0,
+        timeout: float | None = None,
+        *,
+        protected_pids: dict[int, int | None] | None = None,
     ) -> tuple[int | None, str, str]:
         # Use TTY-based execution for interactive sudo commands
-        if self._needs_tty(command):
-            return self._run_with_tty(command, output=output, timeout=timeout)
-        return self._run_pipe(command, output=output, tries=tries, timeout=timeout)
+        tty = self._command_needs_tty(command)
+        outer, self._statement_in_shell = self._statement_in_shell, not tty
+        if tty:
+            return self._run_with_tty(
+                command, output=output, timeout=timeout, trim_output=False
+            )
+        result = self._run_pipe(
+            command,
+            output=output,
+            tries=tries,
+            timeout=timeout,
+            protected_pids=protected_pids,
+        )
+        # Idle again: a Ctrl+C before the next statement must not kill Bash, unless
+        # this was the setup of a restart inside `outer`. An interrupt skips this.
+        self._statement_in_shell = outer
+        return result
 
     def _run_pipe(
-        self, command: str, output=True, tries=0, timeout: float | None = None
+        self,
+        command: str,
+        output=True,
+        tries=0,
+        timeout: float | None = None,
+        *,
+        protected_pids: dict[int, int | None] | None = None,
     ) -> tuple[int | None, str, str]:
         assert self.process.stdin
 
@@ -1034,53 +1582,32 @@ class ShellSession:
         # SESSION_END would leak an unregistered process.
         if getattr(self, "_closed", False):
             raise RuntimeError("Shell session is closed")
-        if self.process.poll() is not None or self.process.stdin.closed:
+        # Look for a dead shell first: interrupt_list sets the flag before it
+        # kills, so a shell it killed is never mistaken for one that just died.
+        dead = self.process.poll() is not None or self.process.stdin.closed
+        if self._list_interrupted and not getattr(self, "_restarting", False):
+            # Stopped between two commands of this call: start no more of them.
+            # _init's own setup commands still run while it replaces the shell.
+            return -signal.SIGKILL, "", ""
+        if dead:
             self._restart_after_death(self.process.returncode, "before this command")
+            protected_pids = None
             assert self.process.stdin
 
-        # Redirect stdin to /dev/null to prevent commands from inheriting bash's pipe stdin
-        # Use shlex to properly parse commands and respect quotes
-        # Only add for commands that don't already redirect stdin
-        try:
-            command_parts = list(
-                shlex.shlex(command, posix=True, punctuation_chars=True)
-            )
-
-            # Check if there's already stdin redirection
-            has_stdin_redirect = (
-                "<" in command_parts or "<<" in command_parts or "<<<" in command_parts
-            )
-
-            # For pipelines, redirect stdin for the first command only
-            if "|" in command_parts and not has_stdin_redirect:
-                # Find first unquoted pipe in original command
-                # We can't use shlex.join() because it quotes shell operators like 2>&1
-                try:
-                    pipe_pos = _find_first_unquoted_pipe(command)
-                    if pipe_pos is not None and pipe_pos > 0:
-                        first_cmd = command[:pipe_pos].rstrip()
-                        rest = command[pipe_pos + 1 :].lstrip()
-                        command = f"{first_cmd} < /dev/null | {rest}"
-                except Exception as e:
-                    # Fallback to raw command if parsing fails
-                    logger.warning(f"Failed to parse pipe in command '{command}': {e}")
-            elif not has_stdin_redirect and "|" not in command_parts:
-                # Redirect background commands before ``&`` so they cannot
-                # consume future input sent to the persistent shell.
-                redirected = _redirect_background_stdin(command)
-                command = (
-                    redirected if redirected != command else command + " < /dev/null"
-                )
-        except ValueError as e:
-            logger.warning(f"Failed shlex parsing command, using raw command: {e}")
+        # No per-command stdin rewrite: _encode_command_payload runs the whole
+        # block as `eval ... </dev/null`, so every command (background jobs
+        # included) already reads EOF. Rewriting `|` by string scan broke
+        # `case a|b)`, `[[ =~ (a|b) ]]` and `|&` pipelines.
 
         # Issue #408: Drain any leftover stderr from previous commands BEFORE sending new command
         # This ensures we don't mix stderr from previous commands with the current one
-        if _is_windows:
+        if _is_windows:  # pragma: no cover - Windows only
             # Windows: use non-blocking read to drain stderr
+            nonblocking = set_nonblocking(self.stderr_fd)
             try:
-                os.set_blocking(self.stderr_fd, False)
                 while True:
+                    if not nonblocking and pipe_bytes_available(self.stderr_fd) == 0:
+                        break  # nothing ready: a read would block
                     try:
                         pre_drain_data = os.read(self.stderr_fd, 2**16).decode(
                             "utf-8", errors="replace"
@@ -1093,13 +1620,14 @@ class ShellSession:
                             )
                     except BlockingIOError:
                         break
-                os.set_blocking(self.stderr_fd, True)
+                if nonblocking:
+                    os.set_blocking(self.stderr_fd, True)
             except OSError:
                 pass
         else:
             assert select is not None
             while True:
-                pre_drain_rlist = _wait_readable([self.stderr_fd], 0.05)
+                pre_drain_rlist = _wait_readable([self.stderr_fd], 0)
                 if not pre_drain_rlist:
                     break
                 pre_drain_data = os.read(self.stderr_fd, 2**16).decode(
@@ -1125,23 +1653,42 @@ class ShellSession:
         # process dies and is restarted, so we only need to clear it on the
         # success path.
         full_command = f"echo {start_marker_pattern}\n"  # Start marker first
-        full_command += f"{command}\n"
         # Capture the status before querying the physical cwd. Hex gives
         # arbitrary valid path bytes a portable, single-line encoding.
         # Snapshot cwd + exported env before reporting completion. This
         # closes the race where run() returned and the shell died before
         # the state from the successful command reached the snapshot.
         snapshot = ""
+        snapshot_trap = ""
+        restore_trap = ""
         if self._state_path:
-            snapshot = (
-                "{ printf 'cd -- %q\\n' \"$(pwd -P)\"; export -p; } > "
-                f"{shlex.quote(self._state_path)} 2>/dev/null || true; "
+            snapshot = _shell_state_snapshot_cmd(self._state_path) + "; "
+            snapshot_trap = _inflight_state_trap(self._state_path)
+            restore_trap = (
+                'eval "${__gptme_old_debug:-trap - DEBUG}"; unset __gptme_old_debug; '
             )
+        # Git Bash's own form (/c/Users/me) is not a path Python can open.
+        # Cygwin's bash has no ``pwd -W``, but it has cygpath.
+        pwd = "builtin pwd -P"
+        if _is_windows:  # pragma: no cover - Windows only
+            pwd = "{ builtin pwd -W || cygpath -am . || builtin pwd -P; } 2>/dev/null"
+        full_command += snapshot_trap
+        # Tracing the user turned on (`set -x`, `set -v`) is paused while the
+        # wrapper itself runs. Otherwise bash echoes the wrapper, completion
+        # marker included, to stderr around every command. `test`, not `[`: only
+        # _FAST_BASH_BUILTINS pass the DEBUG trap without a new snapshot, and one
+        # here would overwrite the state that a restart is about to restore.
         full_command += (
-            "__gptme_rc=$?; "
+            'test -z "${__gptme_trace:-}" || builtin set "-$__gptme_trace"\n'
+        )
+        full_command += f"{command}\n"
+        full_command += (
+            "{ __gptme_rc=$?; __gptme_trace=${-//[!vx]/}; builtin set +vx; } "
+            "2>/dev/null; "
+            f"{restore_trap}"
             f"{snapshot}"
-            "__gptme_pwd=$(pwd -P | od -An -v -tx1 | "
-            "tr -d ' \n'); __gptme_pwd=${__gptme_pwd%0a}; printf "
+            f"__gptme_pwd=$({pwd} | od -An -v -tx1 | "
+            "tr -d ' \n'); __gptme_pwd=${__gptme_pwd%0a}; builtin printf "
             f'"ReturnCode:%s PWDHEX:%s {delimiter_pattern}\\n" '
             '"$__gptme_rc" "$__gptme_pwd"\n'
         )
@@ -1151,7 +1698,7 @@ class ShellSession:
         # which would look like "never received" after a partial delivery.
         encoding = getattr(self.process.stdin, "encoding", None) or "utf-8"
         errors = getattr(self.process.stdin, "errors", None) or "strict"
-        payload = full_command.encode(encoding, errors)
+        payload = self._encode_command_payload(full_command, encoding, errors)
         sent = 0
         fd = self.process.stdin.fileno()
         try:
@@ -1165,6 +1712,8 @@ class ShellSession:
             # already have delivered a complete statement (newline inside the
             # first PIPE_BUF), so re-sending would double-execute.
             status = self.process.poll()
+            if self._list_interrupted and not getattr(self, "_restarting", False):
+                return -signal.SIGKILL, "", ""
             if tries == 0 and sent == 0:
                 self._restart_after_death(status, "before this command was received")
                 return self._run_pipe(
@@ -1182,25 +1731,32 @@ class ShellSession:
 
         stdout: list[str] = []
         stderr: list[str] = []
+        self._active_output = (stdout, stderr)
+        segments = getattr(self, "_capture_segments", None)
+        # Recovery setup must not replace or extend the outer user's capture.
+        if segments is not None and not self._restarting:
+            segments.append((stdout, stderr))
         return_code: int | None = None
         start_time = time.time() if timeout else None
         max_output_bytes = _get_max_output_bytes()
 
-        if _is_windows:
-            return self._read_output_windows(
-                command,
-                output,
-                stdout,
-                stderr,
-                return_code,
-                seen_start_marker,
-                start_marker_pattern,
-                delimiter_pattern,
-                start_time,
-                timeout,
-                max_output_bytes,
-            )
-        return self._read_output_unix(
+        # Each pipe keeps incomplete UTF-8 sequences across reads. Reset for
+        # every command so an unfinished sequence cannot leak into the next one.
+        # Hold direct references: if the shell dies mid-command and is restarted,
+        # `_init()` runs commands that rebuild `self._output_decoders` for the
+        # *new* pipe descriptors. Flushing by the old fd afterwards would raise
+        # KeyError (fd numbers not reused) or drop the old shell's incomplete
+        # sequence (fd numbers reused), so the tail flush must use the decoders
+        # this command actually read with.
+        stdout_fd, stderr_fd = self.stdout_fd, self.stderr_fd
+        stdout_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        stderr_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._output_decoders = {
+            stdout_fd: stdout_decoder,
+            stderr_fd: stderr_decoder,
+        }
+        reader = self._read_output_windows if _is_windows else self._read_output_unix
+        result = reader(
             command,
             output,
             stdout,
@@ -1212,7 +1768,28 @@ class ShellSession:
             start_time,
             timeout,
             max_output_bytes,
+            protected_pids=protected_pids,
         )
+        # The Windows reader has joined its producer threads before returning.
+        # Flush a genuinely incomplete final sequence using the same replacement
+        # policy as invalid bytes, even when a dead shell changed its pipe fds.
+        out_tail = stdout_decoder.decode(b"", final=True)
+        err_tail = stderr_decoder.decode(b"", final=True)
+        self._capture_output(stdout, out_tail, stream=sys.stdout, output=output)
+        self._capture_output(stderr, err_tail, stream=sys.stderr, output=output)
+        # Readers format their return values, but these capture buffers retain
+        # exact command boundaries (including decoder tails). run() trims once.
+        return result[0], "".join(stdout), "".join(stderr)
+
+    def _decode_output(self, fd: int, raw: bytes) -> str:
+        # Direct reader tests and recovery helpers can bypass _run_pipe.
+        if not hasattr(self, "_output_decoders"):
+            self._output_decoders = {}
+        if fd not in self._output_decoders:
+            self._output_decoders[fd] = codecs.getincrementaldecoder("utf-8")(
+                errors="replace"
+            )
+        return self._output_decoders[fd].decode(raw)
 
     def _read_output_windows(
         self,
@@ -1227,6 +1804,8 @@ class ShellSession:
         start_time: float | None,
         timeout: float | None,
         max_output_bytes: int = _DEFAULT_MAX_OUTPUT_BYTES,
+        *,
+        protected_pids: dict[int, int | None] | None = None,
     ) -> tuple[int | None, str, str]:
         """Read command output on Windows using threads with non-blocking I/O."""
         from queue import Empty, Queue
@@ -1249,16 +1828,30 @@ class ShellSession:
         _producer_seen_start = [False]
 
         def read_stream(fd: int, queue: Queue[str]) -> None:
-            try:
-                os.set_blocking(fd, False)
-            except OSError:
-                pass
-            while not stop_event.is_set() and not cap_state["over"]:
+            nonblocking = set_nonblocking(fd)
+            # A background process can keep a pipe continuously readable, so
+            # `os.read` never raises BlockingIOError and a stop_event check only
+            # in that branch would let this reader outlive the command. It would
+            # then compete with the next command's reader for a reused
+            # descriptor and divert that command's output into this abandoned
+            # queue (Greptile P1). Check stop_event after each successful
+            # read+enqueue so the final buffered bytes are still delivered.
+            while not cap_state["over"]:
                 try:
+                    # Only Windows Python < 3.12 leaves the pipe blocking.
+                    nothing_ready = not nonblocking and pipe_bytes_available(fd) == 0
+                    if nothing_ready:  # pragma: no cover - Windows < 3.12 only
+                        # Python < 3.12: pipes cannot be non-blocking, so only
+                        # read what is ready. A blocked os.read could not be
+                        # stopped and would take the next command's output.
+                        if stop_event.is_set():
+                            break
+                        time.sleep(0.01)
+                        continue
                     raw = os.read(fd, 2**16)
                     if not raw:
                         break
-                    data = raw.decode("utf-8", errors="replace")
+                    data = self._decode_output(fd, raw)
 
                     # Exclude shell protocol markers from byte accounting on
                     # stdout (mirrors the Unix path).  Pre-marker bytes (e.g.
@@ -1302,7 +1895,13 @@ class ShellSession:
                         # Stop producing more data; the consumer detects the
                         # cap and performs the kill + marker.
                         break
+                    if stop_event.is_set():
+                        # The chunk above is already enqueued, so the consumer's
+                        # post-join drain can recover it; stop reading now.
+                        break
                 except BlockingIOError:
+                    if stop_event.is_set():
+                        break
                     time.sleep(0.01)
                 except OSError:
                     break
@@ -1347,12 +1946,12 @@ class ShellSession:
                         )
                         stdout.append(trunc_msg)
                         if output:
-                            print(trunc_msg, end="", file=sys.stdout)
+                            self._echo(trunc_msg, sys.stdout)
                         logger.warning(
                             "Shell output cap (%d MiB) exceeded; killing process",
                             int(cap_mib),
                         )
-                        self._terminate_process()
+                        self._terminate_process(after_exit=True)
                         stop_event.set()
                         return (
                             -125,
@@ -1374,7 +1973,14 @@ class ShellSession:
                                     )
                             continue
 
-                        if "ReturnCode:" in line and delimiter_pattern in line:
+                        # With `set -x` / `set -v` bash echoes the injected printf (format
+                        # string, literal `%s`) to stderr. Only the printed marker, with a
+                        # numeric return code, ends a command.
+                        if (
+                            "ReturnCode:" in line
+                            and delimiter_pattern in line
+                            and re_returncode.match(line, line.rfind("ReturnCode:"))
+                        ):
                             # Extract any command output that precedes the
                             # delimiter on the same line.  This happens when
                             # command output lacks a trailing newline (e.g.
@@ -1387,7 +1993,7 @@ class ShellSession:
                                 prefix = line[:rc_pos]
                                 stdout.append(prefix)
                                 if output:
-                                    print(prefix, end="", file=sys.stdout)
+                                    self._echo(prefix, sys.stdout)
 
                             logger.debug(
                                 f"Shell: Delimiter detected in line: {line.strip()[:200]}"
@@ -1408,15 +2014,17 @@ class ShellSession:
                                     )
                                 )
 
-                            # Drain remaining stderr
+                            # Finish reading bytes already in the pipe before
+                            # draining the queue; the final UTF-8 bytes can arrive
+                            # before the delimiter but after the previous read.
                             stop_event.set()
-                            time.sleep(0.05)
+                            t_stderr.join(timeout=0.5)
                             while not stderr_queue.empty():
                                 try:
                                     err_data = stderr_queue.get_nowait()
                                     stderr.append(err_data)
                                     if output:
-                                        print(err_data, end="", file=sys.stderr)
+                                        self._echo(err_data, sys.stderr)
                                 except Empty:
                                     break
                             # If the cap was tripped (producer set the flag) we
@@ -1430,13 +2038,13 @@ class ShellSession:
                                 )
                                 stdout.append(trunc_msg)
                                 if output:
-                                    print(trunc_msg, end="", file=sys.stdout)
+                                    self._echo(trunc_msg, sys.stdout)
                                 logger.warning(
                                     "Shell output cap (%d MiB) exceeded;"
                                     " killing process",
                                     int(cap_mib),
                                 )
-                                self._terminate_process()
+                                self._terminate_process(after_exit=True)
                                 stop_event.set()
                                 return (
                                     -125,
@@ -1451,7 +2059,7 @@ class ShellSession:
 
                         stdout.append(line)
                         if output:
-                            print(line, end="", file=sys.stdout)
+                            self._echo(line, sys.stdout)
                         if cap_state["over"]:
                             cap_mib = max_output_bytes / (1024 * 1024)
                             trunc_msg = (
@@ -1460,12 +2068,12 @@ class ShellSession:
                             )
                             stdout.append(trunc_msg)
                             if output:
-                                print(trunc_msg, end="", file=sys.stdout)
+                                self._echo(trunc_msg, sys.stdout)
                             logger.warning(
                                 "Shell output cap (%d MiB) exceeded; killing process",
                                 int(cap_mib),
                             )
-                            self._terminate_process()
+                            self._terminate_process(after_exit=True)
                             stop_event.set()
                             return (
                                 -125,
@@ -1488,12 +2096,12 @@ class ShellSession:
                         )
                         stdout.append(trunc_msg)
                         if output:
-                            print(trunc_msg, end="", file=sys.stdout)
+                            self._echo(trunc_msg, sys.stdout)
                         logger.warning(
                             "Shell output cap (%d MiB) exceeded; killing process",
                             int(cap_mib),
                         )
-                        self._terminate_process()
+                        self._terminate_process(after_exit=True)
                         stop_event.set()
                         return (
                             -125,
@@ -1504,7 +2112,7 @@ class ShellSession:
                     for line in lines:
                         stderr.append(line)
                         if output:
-                            print(line, end="", file=sys.stderr)
+                            self._echo(line, sys.stderr)
                         # Marker is always appended to stdout (consistent with the
                         # Unix path and documented behavior), even when the cap
                         # was tripped by a stderr line.
@@ -1516,12 +2124,12 @@ class ShellSession:
                             )
                             stdout.append(trunc_msg)
                             if output:
-                                print(trunc_msg, end="", file=sys.stdout)
+                                self._echo(trunc_msg, sys.stdout)
                             logger.warning(
                                 "Shell output cap (%d MiB) exceeded; killing process",
                                 int(cap_mib),
                             )
-                            self._terminate_process()
+                            self._terminate_process(after_exit=True)
                             stop_event.set()
                             return (
                                 -125,
@@ -1545,7 +2153,7 @@ class ShellSession:
                                 break
                             stdout.append(leftover)
                             if output:
-                                print(leftover, end="", file=sys.stdout)
+                                self._echo(leftover, sys.stdout)
                         while True:
                             try:
                                 leftover = stderr_queue.get_nowait()
@@ -1553,7 +2161,7 @@ class ShellSession:
                                 break
                             stderr.append(leftover)
                             if output:
-                                print(leftover, end="", file=sys.stderr)
+                                self._echo(leftover, sys.stderr)
 
                     _drain_win_queues()
                     if cap_state["over"]:
@@ -1564,12 +2172,12 @@ class ShellSession:
                         )
                         stdout.append(trunc_msg)
                         if output:
-                            print(trunc_msg, end="", file=sys.stdout)
+                            self._echo(trunc_msg, sys.stdout)
                         logger.warning(
                             "Shell output cap (%d MiB) exceeded; killing process",
                             int(cap_mib),
                         )
-                        self._terminate_process()
+                        self._terminate_process(after_exit=True)
                         stop_event.set()
                         return (
                             -125,
@@ -1631,6 +2239,115 @@ class ShellSession:
             trim_blank_lines("".join(stderr)),
         )
 
+    def earlier_jobs(self) -> dict[int, int | None]:
+        """Background jobs from earlier calls, which stopping this one must spare."""
+        # A replacement shell cannot have any of the original jobs.
+        if self._jobs_before is None or self._jobs_before[0] is not self.process:
+            return {}
+        return self._jobs_before[1]
+
+    def interrupt_list(self) -> None:
+        """Kill a running command list without letting Bash reach its next statement.
+
+        Background jobs started by earlier calls keep running.
+
+        A run() still in progress on another thread starts none of its remaining
+        commands. Call ``restart_after_interrupt`` once it has returned.
+        """
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._list_interrupted = True
+            self._interrupted_process = self.process
+            root = self._command_parent_pid()
+            keep = self.earlier_jobs()
+            # Before the kill: a reader that sees Bash gone replaces it at once.
+            for pid, ticks in keep.items():
+                if ticks is not None:
+                    self._prior_jobs[pid] = ticks
+            try:
+                os.kill(root, signal.SIGSTOP)
+                try:
+                    _kill_descendants(root, keep=keep)
+                finally:
+                    os.kill(root, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def restart_after_interrupt(self) -> None:
+        """Replace a shell that ``interrupt_list`` killed, within the same call.
+
+        Does nothing if the interrupted run() saw EOF and already replaced it.
+        Without this the next command restarts it, and the note about the lost
+        state lands on that unrelated command, which then reports as failed.
+        """
+        if self._closed or not self._list_interrupted:
+            return
+        # After a second Ctrl+C, the worker of the interrupted call may still be
+        # replacing the shell. Let it finish; the flag is then clear. Short waits,
+        # so an interrupt raised from another thread can land between them.
+        while not self._interrupt_restart_lock.acquire(timeout=0.2):
+            pass
+        try:
+            if self._closed or not self._list_interrupted:
+                return
+            # The killed process, not a replacement that a second Ctrl+C cut
+            # short: that one is alive and would only time out the wait.
+            process = getattr(self, "_interrupted_process", None) or self.process
+            try:
+                process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                logger.warning("Shell did not exit after an interrupt")
+            self._restart_after_death(
+                process.returncode, "when the command was interrupted"
+            )
+        finally:
+            self._interrupt_restart_lock.release()
+
+    def _abort_timed_out_list(
+        self,
+        protected: dict[int, int | None] | None,
+        stderr: list[str] | None = None,
+    ) -> None:
+        """Discard pending Bash control flow, keeping earlier jobs alive.
+
+        If the replacement shell cannot start and ``stderr`` is given, that is
+        noted there so the timed-out command's output is still returned.
+        """
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            root = self._command_parent_pid()
+            try:
+                os.kill(root, signal.SIGSTOP)
+                try:
+                    _kill_descendants(root, keep=protected)
+                finally:
+                    os.kill(root, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            # Let restart close the old pipes without signalling the group.
+            # Existing background writers still need their pipes drained.
+            # Only keep PIDs whose identity we can verify at teardown.
+            for pid, ticks in (protected or {}).items():
+                if ticks is not None:
+                    self._prior_jobs[pid] = ticks
+            # Reap and record the old group before SESSION_END can see the
+            # dead leader. Setup commands must still run outside this lock.
+            self._retire_process(preserve_jobs=True)
+        if stderr is None:
+            self._start_replacement()  # no output to keep: let failures raise
+        elif not self._try_restart(self._start_replacement, stderr):
+            return
+        if self._closed:
+            return
+        self._queue_restart_notice(
+            "The command list timed out. Bash restarted without running "
+            "the remaining statements. Functions, aliases and unexported "
+            "variables, shell options, traps and umask settings were lost. Earlier jobs may still be running but "
+            "the new shell cannot list or wait for them."
+        )
+
     def _read_output_unix(
         self,
         command: str,
@@ -1644,30 +2361,62 @@ class ShellSession:
         start_time: float | None,
         timeout: float | None,
         max_output_bytes: int = _DEFAULT_MAX_OUTPUT_BYTES,
+        *,
+        protected_pids: dict[int, int | None] | None = None,
     ) -> tuple[int | None, str, str]:
         """Read command output on Unix using select()."""
         assert select is not None
         captured_bytes = 0
-        timed_out = False  # children killed; waiting for bash to emit delimiter
+        timed_out = False  # waiting for Bash to emit the delimiter after cleanup
+        retried_cleanup = False
         grace_deadline = 0.0
         try:
             while True:
+                if self._list_interrupted and not getattr(self, "_restarting", False):
+                    # No EOF may come: an earlier job can hold the pipes open.
+                    return self._handle_shell_exit(
+                        stdout, stderr, output, max_output_bytes, captured_bytes
+                    )
                 # Calculate remaining timeout
-                select_timeout = None
+                select_timeout = 0.5  # Look for an interrupt this often
                 if timeout and start_time:
                     elapsed = time.time() - start_time
                     if elapsed >= timeout and not timed_out:
-                        # Timeout exceeded: kill the command's processes but
-                        # keep bash alive (it is the process-group leader, so
-                        # killpg would take it down and lose cwd/env). Bash
-                        # then reports the kill via the delimiter line.
+                        # Stop the timed-out command's descendants, leaving
+                        # Bash and jobs from earlier commands alone. Bash
+                        # then reports completion via the delimiter line.
                         logger.info(f"Command timed out after {timeout} seconds")
-                        _kill_descendants(self.process.pid)
+                        if _restart_on_timeout(command):
+                            # Stop Bash *before* terminating the child it is
+                            # waiting on. Otherwise the next statement can run
+                            # while descendant cleanup is still in progress.
+                            self._abort_timed_out_list(protected_pids, stderr)
+                            return (
+                                -124,
+                                trim_blank_lines("".join(stdout)),
+                                trim_blank_lines("".join(stderr)),
+                            )
+                        _kill_descendants(
+                            self._command_parent_pid(), keep=protected_pids
+                        )
                         timed_out = True
-                        grace_deadline = time.time() + 2.0
-                    elif timed_out and time.time() >= grace_deadline:
-                        # Bash itself is stuck (or the command was a builtin):
-                        # fall back to killing the whole group and restarting.
+                        grace_deadline = time.monotonic() + 2.0
+                    elif timed_out and time.monotonic() >= grace_deadline:
+                        root = self._command_parent_pid()
+                        # Retry only if there is a child to stop. A pure-Bash
+                        # stall has none, so restart without a second grace.
+                        if not retried_cleanup and _descendant_pids(root):
+                            # Retry new children first. If only earlier jobs
+                            # are visible, Bash may be waiting on one of them.
+                            _kill_descendants(
+                                root,
+                                keep=protected_pids,
+                                stop_kept_if_idle=True,
+                            )
+                            retried_cleanup = True
+                            grace_deadline = time.monotonic() + 2.0
+                            continue
+                        # Bash is still stuck: kill the group and restart.
                         try:
                             pgid = os.getpgid(self.process.pid)
                             os.killpg(pgid, signal.SIGTERM)
@@ -1677,8 +2426,8 @@ class ShellSession:
                             self.process.wait(timeout=1.0)
                         except Exception as e:
                             logger.warning(f"Error terminating timed-out process: {e}")
-                        self._restart_after_death(
-                            self.process.poll(), "after the command timed out"
+                        self._restart_keeping_output(
+                            self.process.poll(), "after the command timed out", stderr
                         )
                         partial_stdout = trim_blank_lines("".join(stdout))
                         partial_stderr = trim_blank_lines("".join(stderr))
@@ -1688,9 +2437,7 @@ class ShellSession:
                             partial_stderr,
                         )  # Use timeout exit code (124)
 
-                    select_timeout = (
-                        0.1 if timed_out else min(1.0, timeout - elapsed)
-                    )  # Check at least every second
+                    select_timeout = 0.1 if timed_out else min(0.5, timeout - elapsed)
 
                 rlist = _wait_readable([self.stdout_fd, self.stderr_fd], select_timeout)
 
@@ -1770,7 +2517,18 @@ class ShellSession:
                                     trim_blank_lines("".join(stderr)),
                                 )
                             restored = self._has_state_snapshot()
-                            self.restart()
+                            if not self._try_restart(
+                                self.restart,
+                                stderr,
+                                cause="The command closed a persistent shell "
+                                "output pipe, so the old shell was terminated.",
+                            ):
+                                # Keep the output the command already produced.
+                                return (
+                                    -1,
+                                    trim_blank_lines("".join(stdout)),
+                                    trim_blank_lines("".join(stderr)),
+                                )
                             if restored:
                                 note = (
                                     "cwd and exported variables were restored "
@@ -1803,7 +2561,7 @@ class ShellSession:
                             max_output_bytes,
                             captured_bytes,
                         )
-                    data = raw.decode("utf-8", errors="replace")
+                    data = self._decode_output(fd, raw)
                     lines = data.splitlines(keepends=True)
                     re_returncode = re.compile(r"ReturnCode:(\d+)")
 
@@ -1847,7 +2605,14 @@ class ShellSession:
                                     )
                             continue
 
-                        if "ReturnCode:" in line and delimiter_pattern in line:
+                        # With `set -x` / `set -v` bash echoes the injected printf (format
+                        # string, literal `%s`) to stderr. Only the printed marker, with a
+                        # numeric return code, ends a command.
+                        if (
+                            "ReturnCode:" in line
+                            and delimiter_pattern in line
+                            and re_returncode.match(line, line.rfind("ReturnCode:"))
+                        ):
                             # Extract any command output that precedes the
                             # delimiter on the same line.  This happens when
                             # command output lacks a trailing newline (e.g.
@@ -1858,9 +2623,9 @@ class ShellSession:
                             rc_pos = line.rfind("ReturnCode:")
                             if rc_pos > 0:
                                 prefix = line[:rc_pos]
-                                stdout.append(prefix)
-                                if output:
-                                    print(prefix, end="", file=sys.stdout)
+                                self._capture_output(
+                                    stdout, prefix, stream=sys.stdout, output=output
+                                )
 
                             # Diagnostic logging for Issue #408
                             logger.debug(
@@ -1904,17 +2669,27 @@ class ShellSession:
                                 )
 
                             # Issue #408: Drain any remaining stderr before
-                            # returning. Use multiple attempts to ensure stderr
-                            # has time to arrive from bash. Bound the drain by
+                            # returning. Bash itself is done writing, so only
+                            # give stderr time to arrive if another process can
+                            # still write to it. Bound the drain by
                             # the byte cap as well — a command that floods
                             # stderr after signalling completion must not
                             # bypass the cap (bob-ai-review P1).
+                            late = _pipe_has_other_holder(
+                                self.stderr_fd,
+                                self.process.pid,
+                                self._cleared_processes,
+                                self._shell_chain(),
+                            )
+                            drain_wait, drain_tries = (0.1, 2) if late else (0, 1)
                             drain_empty_count = 0
                             while (
-                                drain_empty_count < 2
+                                drain_empty_count < drain_tries
                                 and captured_bytes <= max_output_bytes
                             ):
-                                drain_rlist = _wait_readable([self.stderr_fd], 0.1)
+                                drain_rlist = _wait_readable(
+                                    [self.stderr_fd], drain_wait
+                                )
                                 if not drain_rlist:
                                     drain_empty_count += 1
                                     continue
@@ -1924,10 +2699,12 @@ class ShellSession:
                                     continue
                                 drain_empty_count = 0
                                 captured_bytes += len(drain_raw)
-                                drain_data = drain_raw.decode("utf-8", errors="replace")
-                                stderr.append(drain_data)
-                                if output:
-                                    print(drain_data, end="", file=sys.stderr)
+                                drain_data = self._decode_output(
+                                    self.stderr_fd, drain_raw
+                                )
+                                self._capture_output(
+                                    stderr, drain_data, stream=sys.stderr, output=output
+                                )
                             if captured_bytes > max_output_bytes:
                                 return self._kill_for_byte_cap(
                                     stdout, stderr, output, max_output_bytes
@@ -1938,13 +2715,13 @@ class ShellSession:
                                 trim_blank_lines("".join(stderr)),
                             )
                         if fd == self.stdout_fd:
-                            stdout.append(line)
-                            if output:
-                                print(line, end="", file=sys.stdout)
+                            self._capture_output(
+                                stdout, line, stream=sys.stdout, output=output
+                            )
                         elif fd == self.stderr_fd:
-                            stderr.append(line)
-                            if output:
-                                print(line, end="", file=sys.stderr)
+                            self._capture_output(
+                                stderr, line, stream=sys.stderr, output=output
+                            )
 
                         if captured_bytes > max_output_bytes:
                             return self._kill_for_byte_cap(
@@ -1983,9 +2760,13 @@ class ShellSession:
             and captured_bytes <= max_output_bytes
             and time.monotonic() < deadline
         ):
-            readable = (
-                list(open_fds) if _is_windows else _wait_readable(list(open_fds), 0.1)
-            )
+            # Windows pipes may still be blocking (Python < 3.12), so read only
+            # a pipe that has bytes ready or is closed (None); an idle one
+            # would block os.read past the deadline.
+            if _is_windows:  # pragma: no cover - Windows only
+                readable = [fd for fd in open_fds if pipe_bytes_available(fd) != 0]
+            else:
+                readable = _wait_readable(list(open_fds), 0.1)
             read_any = False
             for fd in readable:
                 try:
@@ -2000,15 +2781,42 @@ class ShellSession:
                     continue
                 read_any = True
                 captured_bytes += len(raw)
-                data = raw.decode("utf-8", errors="replace")
+                data = self._decode_output(fd, raw)
                 target = stdout if fd == self.stdout_fd else stderr
                 stream = sys.stdout if fd == self.stdout_fd else sys.stderr
-                target.append(data)
-                if output:
-                    print(data, end="", file=stream)
-            if _is_windows and not read_any:
+                self._capture_output(target, data, stream=stream, output=output)
+            if _is_windows and not read_any:  # pragma: no cover - Windows only
                 time.sleep(0.1)
         return captured_bytes
+
+    def _restart_keeping_output(
+        self, status: int | None, when: str, stderr: list[str], cause: str = ""
+    ) -> bool:
+        """Restart the shell. If that fails, note it in ``stderr``, so the output
+        and exit code of the command that already ran are still returned."""
+        return self._try_restart(
+            lambda: self._restart_after_death(status, when), stderr, cause
+        )
+
+    def _try_restart(
+        self, restart: Callable[[], None], stderr: list[str], cause: str = ""
+    ) -> bool:
+        """Run ``restart``; on failure note it in ``stderr`` and return False.
+
+        ``cause`` says why the old shell had to be replaced. It is kept next to
+        the failure so the model does not see a startup error with no reason.
+        """
+        try:
+            restart()
+        except (OSError, RuntimeError) as e:
+            if getattr(self, "_starting", False):
+                raise  # this shell never started: there is no command to keep
+            if cause:
+                stderr.append(f"\n[gptme] {cause}")
+            stderr.append(f"\n[gptme] A fresh shell could not be started: {e}\n")
+            self._restart_failed = True
+            return False
+        return True
 
     def _handle_shell_exit(
         self,
@@ -2028,12 +2836,31 @@ class ShellSession:
         )
         if captured_bytes > max_output_bytes:
             return self._kill_for_byte_cap(stdout, stderr, output, max_output_bytes)
-        self._restart_after_death(rc, "during this command")
-        stderr.append(
-            f"\n[gptme] The shell exited ({_describe_exit_status(rc)}), so a "
-            "fresh shell was started (see note below). Don't run `exit` in the "
-            "tool shell — it never needs to be exited.\n"
+        interrupted = self._list_interrupted
+        # A signal came from somewhere else (memory guard, `kill`), so don't
+        # blame what the command itself can do. A sandbox wrapper reports it as
+        # 128 + the signal number.
+        signalled = rc is not None and (
+            rc < 0 or (getattr(self, "_shell_wrapped", False) and rc > 128)
         )
+        hint = (
+            ""
+            if signalled
+            else " `exit`, `exec` and a failure under `set -e` or `set -u` end "
+            "the tool shell: run those in a subshell, `( ... )`."
+        )
+        with self._interrupt_restart_lock:
+            restarted = self._restart_keeping_output(
+                rc,
+                "during this command",
+                stderr,
+                cause=f"The shell exited ({_describe_exit_status(rc)}).",
+            )
+        if restarted and not interrupted:
+            stderr.append(
+                f"\n[gptme] The shell exited ({_describe_exit_status(rc)}), so a "
+                f"fresh shell was started (see note below).{hint}\n"
+            )
         return (
             rc if rc is not None else -1,
             trim_blank_lines("".join(stdout)),
@@ -2055,23 +2882,25 @@ class ShellSession:
         """
         cap_mib = max_output_bytes / (1024 * 1024)
         trunc_msg = f"\n[output truncated at {cap_mib:.0f} MiB, process killed]\n"
-        stdout.append(trunc_msg)
-        if output:
-            print(trunc_msg, end="", file=sys.stdout)
+        self._capture_output(stdout, trunc_msg, stream=sys.stdout, output=output)
         logger.warning(
             "Shell output cap (%d MiB) exceeded; killing process",
             int(cap_mib),
         )
         try:
-            pgid = os.getpgid(self.process.pid)
-            os.killpg(pgid, signal.SIGTERM)
-            time.sleep(0.1)
-            # SIGKILL the whole process group unconditionally. If the shell
-            # leader exits after SIGTERM while a descendant retains an
-            # inherited output pipe, a descendant could keep emitting and the
-            # unbounded drain below would recreate the memory exhaustion this
-            # cap is meant to prevent (Greptile P1 Security).
-            os.killpg(pgid, signal.SIGKILL)
+            if _is_windows:  # pragma: no cover - Windows only
+                # The shell may have exited, leaving the flooding program behind.
+                kill_process_tree(self.process, after_exit=True)
+            else:
+                pgid = os.getpgid(self.process.pid)
+                os.killpg(pgid, signal.SIGTERM)
+                time.sleep(0.1)
+                # SIGKILL the whole process group unconditionally. If the shell
+                # leader exits after SIGTERM while a descendant retains an
+                # inherited output pipe, a descendant could keep emitting and the
+                # unbounded drain below would recreate the memory exhaustion this
+                # cap is meant to prevent (Greptile P1 Security).
+                os.killpg(pgid, signal.SIGKILL)
         except Exception as e:
             logger.warning("Error killing process after byte cap exceeded: %s", e)
         # Drain any remaining data from both pipes so it does not bleed into the
@@ -2088,35 +2917,55 @@ class ShellSession:
                 and drain_budget > 0
                 and time.monotonic() < drain_deadline
             ):
-                drain_rlist = _wait_readable([drain_fd], 0.1)
-                if not drain_rlist:
+                if _is_windows:
+                    # No select.poll on Windows, and pipes may still be
+                    # blocking (Python < 3.12): read only a pipe that has
+                    # bytes ready or is closed (None, so the read sees EOF).
+                    ready = pipe_bytes_available(drain_fd) != 0
+                    if not ready:
+                        time.sleep(0.1)
+                else:
+                    ready = bool(_wait_readable([drain_fd], 0.1))
+                if not ready:
                     drain_empty_count += 1
                     continue
-                drain_raw = os.read(drain_fd, min(2**16, drain_budget))
+                try:
+                    drain_raw = os.read(drain_fd, min(2**16, drain_budget))
+                except BlockingIOError:
+                    drain_empty_count += 1
+                    continue
+                except OSError:
+                    break  # broken pipe: nothing more to drain from it
                 if not drain_raw:
                     drain_empty_count += 1
                     continue
                 drain_empty_count = 0
                 drain_budget -= len(drain_raw)
-                drain_data = drain_raw.decode("utf-8", errors="replace")
-                if drain_fd == self.stdout_fd:
-                    stdout.append(drain_data)
-                    if output:
-                        print(drain_data, end="", file=sys.stdout)
-                else:
-                    stderr.append(drain_data)
-                    if output:
-                        print(drain_data, end="", file=sys.stderr)
+                drain_data = self._decode_output(drain_fd, drain_raw)
+                self._capture_output(
+                    stdout if drain_fd == self.stdout_fd else stderr,
+                    drain_data,
+                    stream=sys.stdout if drain_fd == self.stdout_fd else sys.stderr,
+                    output=output,
+                )
         return (
             -125,
             trim_blank_lines("".join(stdout)),
             trim_blank_lines("".join(stderr)),
         )
 
-    def _terminate_process(self) -> None:
-        """Terminate the shell process, platform-aware."""
+    def _terminate_process(
+        self, *, process_group: bool = True, after_exit: bool = False
+    ) -> None:
+        """Terminate the shell process, platform-aware.
+
+        ``after_exit``: on Windows, also kill what an exited shell left running.
+        """
         try:
-            if _is_windows:
+            if _is_windows and process_group:  # pragma: no cover - Windows only
+                kill_process_tree(self.process, after_exit=after_exit)
+                self.process.wait(timeout=1.0)
+            elif not process_group:
                 self.process.terminate()
                 try:
                     self.process.wait(timeout=0.2)
@@ -2134,64 +2983,253 @@ class ShellSession:
         except Exception as e:
             logger.warning(f"Error terminating process: {e}")
 
-    def close(self):
-        if not getattr(self, "_restarting", False):
-            self._closed = True
+    def _live_prior_jobs(self) -> list[int]:
+        """Check identity and ignore zombies reparented to a slow reaper."""
+        with self._lifecycle_lock:
+            live = []
+            for pid, ticks in self._prior_jobs.items():
+                try:
+                    stat = Path(f"/proc/{pid}/stat").read_text(
+                        encoding="utf-8", errors="replace"
+                    )
+                except OSError:
+                    continue
+                if (
+                    not stat.rsplit(")", 1)[-1].strip().startswith("Z")
+                    and _proc_start_ticks(pid) == ticks
+                ):
+                    live.append(pid)
+            return live
 
+    def close(self, *, process_group: bool = True) -> None:
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            atexit.unregister(self.close)
+            if process_group and getattr(self, "_prior_jobs", None):
+                for pid in self._live_prior_jobs():
+                    _kill_descendants(pid)
+                    if _proc_start_ticks(pid) == self._prior_jobs[pid]:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except (PermissionError, ProcessLookupError):
+                            pass
+            self._close_process(process_group=process_group)
+
+        state_path = getattr(self, "_state_path", None)
+        if state_path:
+            for path in (state_path, state_path + ".tmp"):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+    def _close_process(self, *, process_group: bool = True) -> None:
+        """Clean up the current process without authorizing or cancelling recovery."""
+        draining = getattr(self, "_draining_pipes", False)
+        if process_group and (draining or self._closed):
+            # A replacement shell has a different group. Remember orphaned
+            # writers across successful spawns as well as failed setup.
+            for pgid in self._prior_pgids:
+                # The leader was reaped. A live PID here means reuse, and
+                # an uncheckable PID must also be left alone.
+                try:
+                    os.kill(pgid, 0)
+                except ProcessLookupError:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                except PermissionError:
+                    continue
+            self._prior_pgids.clear()
+        # The drain threads exclusively own these streams until EOF.
+        if draining:
+            return
         # Close stdin to signal no more input
         if self.process.stdin:
             self.process.stdin.close()
 
         # Terminate the process
-        self._terminate_process()
+        self._terminate_process(process_group=process_group)
 
-        # Close stdout/stderr AFTER process is terminated to prevent broken pipes
-        if self.process.stdout:
-            self.process.stdout.close()
-        if self.process.stderr:
-            self.process.stderr.close()
+        # Disowned descendants may still write to these pipes after Bash exits.
+        # Drain without retaining output until EOF, rather than delivering
+        # SIGPIPE/BrokenPipeError to a job normal worker cleanup must preserve.
+        if not process_group and not _is_windows:
+            self._draining_pipes = True
 
-        state_path = getattr(self, "_state_path", None)
-        if state_path and not getattr(self, "_restarting", False):
-            try:
-                os.unlink(state_path)
-            except OSError:
-                pass
+            def drain(stream: IO[bytes]) -> None:
+                try:
+                    while os.read(stream.fileno(), 65536):
+                        pass
+                finally:
+                    stream.close()
 
-    def restart(self):
-        if getattr(self, "_closed", False):
+            for stream in (self.process.stdout, self.process.stderr):
+                if stream is not None:
+                    threading.Thread(target=drain, args=(stream,), daemon=True).start()
+        else:
+            # Close after termination so active descendants cannot race cleanup.
+            if self.process.stdout:
+                self.process.stdout.close()
+            if self.process.stderr:
+                self.process.stderr.close()
+
+    def _retire_process(self, *, preserve_jobs: bool) -> None:
+        """Hand off pipes and group ownership under the lifecycle lock."""
+        self._close_process(process_group=not preserve_jobs)
+        if preserve_jobs and not _is_windows and self.process.poll() is not None:
+            self._prior_pgids.add(self.process.pid)
+
+    def _start_replacement(self) -> None:
+        if self._closed:
             return
         self._restarting = True
         try:
-            self.close()
             self._init()
         finally:
             self._restarting = False
 
+    def restart(self, *, preserve_jobs: bool = False) -> None:
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._retire_process(preserve_jobs=preserve_jobs)
+        self._start_replacement()
 
-_shell_var: ContextVar[ShellSession | None] = ContextVar("shell", default=None)
-_workspace_cwd: ContextVar[str | None] = ContextVar("workspace_cwd", default=None)
 
 # Conversation-level shell registry for server-side cleanup.
 # Maps conversation_id -> ShellSession so SESSION_END hooks can find and close
 # shells that would otherwise leak when their thread's ContextVar goes out of scope.
 _conversation_shells: dict[str, ShellSession] = {}
+# Worker-owned shells are private to their tool request and never reused by
+# later requests, but SESSION_END must still be able to stop one that is stuck
+# in a command after the request's worker has stopped making progress.
+_worker_shells: dict[str, set[ShellSession]] = {}
 _conv_shell_lock: threading.Lock = threading.Lock()
+_worker_owned_shell: ContextVar[threading.Thread | None] = ContextVar(
+    "worker_owned_shell", default=None
+)
 
 
-def set_workspace_cwd(cwd: str) -> None:
-    """Set the workspace directory for the current context (thread-safe).
+@contextmanager
+def independent_shell_context() -> Generator[None, None, None]:
+    """Keep a server tool worker's shell private and close it on worker exit.
 
-    Call this before any shell creation to ensure the shell subprocess
-    starts in the correct directory, even with concurrent sessions.
-    This is the thread-safe replacement for os.chdir() in server contexts.
+    Promoted shells detach into background-job ownership and clear _shell_var;
+    ordinary Bash jobs transfer to managed ownership at worker exit. Neither
+    lifetime is bounded by the tool request that launched it.
     """
-    _workspace_cwd.set(cwd)
+    token = _worker_owned_shell.set(threading.current_thread())
+    try:
+        yield
+    finally:
+        shell = _shell_var.get()
+        if shell is not None:
+            _finish_worker_shell(shell)
+            _shell_var.set(None)
+        _worker_owned_shell.reset(token)
 
 
-def get_workspace_cwd() -> str | None:
-    """Get the workspace directory for the current context, if set."""
-    return _workspace_cwd.get()
+def _finish_worker_shell(shell: ShellSession) -> None:
+    """Transfer ordinary Bash jobs to managed ownership before worker cleanup."""
+    if getattr(shell, "_closed", False) is True:
+        # SESSION_END already stopped this worker's shell.
+        _unregister_worker_shell(shell)
+        return
+    running: str | None = ""
+    prefix_stdout = prefix_stderr = ""
+    try:
+        if not _is_windows:
+            # Command substitution captures only the builtin, not descendant
+            # output. Frame its whitespace-normalized result with a fresh token
+            # so shared-pipe logs (even numeric ones) cannot become job PIDs.
+            from uuid import uuid4
+
+            marker = "GPTME_JOBS_" + uuid4().hex
+            status, prefix_stdout, prefix_stderr = shell.run(
+                "__gptme_jobs=$(builtin jobs -pr); "
+                f"builtin printf '\\n{marker}:%s:{marker}\\n' "
+                "\"${__gptme_jobs//$'\\n'/ }\"",
+                output=False,
+            )
+            match = re.search(rf"{marker}:([0-9 ]*):{marker}", prefix_stdout)
+            if status != 0 or match is None:
+                raise RuntimeError("Could not enumerate Bash background jobs")
+            running = match.group(1).strip()
+            prefix_stdout = (
+                prefix_stdout[: match.start()] + prefix_stdout[match.end() :]
+            )
+    except Exception as exc:
+        # Retain Bash ownership and wait for all children if enumeration failed.
+        # Bare wait cannot report their statuses, so report unknown as failure,
+        # not success; never silently terminate accepted background work.
+        running = None
+        prefix_stderr += f"Background job enumeration failed: {exc}\n"
+        logger.warning("%s", prefix_stderr)
+    prior_jobs = bool(shell._live_prior_jobs())
+    if running == "" and not prior_jobs:
+        # `disown` removes jobs from Bash's table, not its process group.
+        # Normal worker completion must leave these explicitly detached
+        # descendants alive; interruption and job cancellation still kill groups.
+        _unregister_worker_shell(shell)
+        shell.close(process_group=False)
+        return
+
+    process = PromotedJobProcess()
+    job = register_background_job(
+        "Bash background jobs",
+        process,
+        kill_callback=shell.close,
+        close_callback=shell.close,
+        output_callback=lambda: (
+            prefix_stdout + shell.active_output()[0],
+            prefix_stderr + shell.active_output()[1],
+        ),
+    )
+    shell.detach()
+    _unregister_worker_shell(shell)
+
+    def finish() -> None:
+        try:
+            # Explicit PIDs retain failure statuses; bare `wait` always returns 0.
+            pids = [str(int(pid)) for pid in running.split()] if running else []
+            wait_command = (
+                (
+                    "__gptme_job_status=0; "
+                    + " ".join(
+                        f"builtin wait {pid} || __gptme_job_status=$?;" for pid in pids
+                    )
+                    + ' (exit "$__gptme_job_status")'
+                )
+                if running is not None
+                else "builtin wait; (exit 1)"
+            )
+            returncode: int | None
+            if running == "":
+                returncode, stdout, stderr = -1, "", ""
+            else:
+                returncode, stdout, stderr = shell.run(wait_command, output=False)
+            if prior_jobs:
+                # Only the old Bash could wait for their exit status.
+                while not shell._closed and shell._live_prior_jobs():
+                    time.sleep(0.2)
+                stderr += "Background job status unavailable after Bash restart.\n"
+            if running is None or prior_jobs:
+                returncode = -1
+            process.finish(returncode if returncode is not None else -1)
+            complete_background_job(job, prefix_stdout + stdout, prefix_stderr + stderr)
+        except Exception as exc:
+            process.finish(-1)
+            complete_background_job(job, prefix_stdout, prefix_stderr + str(exc))
+        finally:
+            shell.close(process_group=False)
+            job._close_callback = None
+
+    ctx = copy_context()
+    threading.Thread(target=ctx.run, args=(finish,), daemon=True).start()
 
 
 def get_shell() -> ShellSession:
@@ -2205,9 +3243,10 @@ def get_shell() -> ShellSession:
     """
     shell = _shell_var.get()
     if shell is None:
-        # Use workspace from ContextVar for thread-safe cwd
-        workspace = _workspace_cwd.get()
+        # Prefer the promotion seed over the server skip-chdir flag.
+        workspace = _promoted_next_cwd.get() or _workspace_cwd.get()
         shell = ShellSession(cwd=workspace)
+        _apply_promoted_state(shell)
         _shell_var.set(shell)
         # Register for conversation-level cleanup if in a server context
         _register_conversation_shell(shell)
@@ -2219,26 +3258,185 @@ def set_shell(shell: ShellSession) -> None:
     _shell_var.set(shell)
 
 
+# Fast bash builtins skipped by the in-flight DEBUG snapshot. External
+# commands (sleep, make, pytest, ...) are the ones that outlive the soft
+# timeout; snapshot immediately before those so prefix `export`/`cd` in
+# `export X=1; sleep 180` is on disk when promotion reads the state file.
+# `wait`/`read` are intentionally not in this list — they can block.
+_FAST_BASH_BUILTINS = (
+    "echo",
+    "printf",
+    "cd",
+    "pwd",
+    "export",
+    "unset",
+    "declare",
+    "typeset",
+    "local",
+    "readonly",
+    "alias",
+    "unalias",
+    "true",
+    "false",
+    "test",
+    ":",
+    "set",
+    "shift",
+    "let",
+    "return",
+    "break",
+    "continue",
+    "hash",
+    "type",
+    "builtin",
+    "eval",
+    "source",
+    ".",
+    "trap",
+    "bind",
+    "enable",
+    "help",
+    "history",
+    "jobs",
+    "ulimit",
+    "umask",
+    "getopts",
+)
+
+
+def _shell_state_snapshot_cmd(state_path: str) -> str:
+    """Write cwd + exported env to ``state_path`` (best-effort, never fatal)."""
+    quoted = shlex.quote(state_path)
+    quoted_tmp = shlex.quote(state_path + ".tmp")
+    return (
+        f"{{ builtin printf 'cd -- %q\\n' \"$(builtin pwd -P)\"; builtin export -p; }} > {quoted_tmp} "
+        f"2>/dev/null && mv -f {quoted_tmp} {quoted} || true"
+    )
+
+
+def _inflight_state_trap(state_path: str) -> str:
+    """Install a DEBUG trap that snapshots before a command that may block.
+
+    DEBUG runs *before* each simple command. Snapshotting then captures prefix
+    side effects of a still-running compound list (``export X=1; sleep 180``)
+    without waiting for the post-command snapshot that only runs at completion.
+    """
+    skip = "|".join(_FAST_BASH_BUILTINS)
+    body = (
+        # Under `set -x` the trap body would be traced before every command.
+        f"{{ case ${{BASH_COMMAND%% *}} in {skip}) ;; "
+        f"*) {_shell_state_snapshot_cmd(state_path)} ;; "
+        "esac; } 2>/dev/null"
+    )
+    return (
+        "__gptme_old_debug=$(trap -p DEBUG 2>/dev/null || true)\n"
+        f"trap {shlex.quote(body)} DEBUG\n"
+    )
+
+
+def _snapshot_promoted_state(shell: ShellSession) -> str | None:
+    """Copy the live env snapshot before the promoted shell's file is unlinked.
+
+    Prefers the in-flight DEBUG snapshot (prefix exports of the command being
+    promoted) and falls back to the last completed-command snapshot.
+    """
+    if not shell._has_state_snapshot() or not shell._state_path:
+        return None
+    try:
+        return Path(shell._state_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _apply_promoted_state(shell: ShellSession) -> None:
+    """Restore exported env from a promoted shell, then return to its live cwd."""
+    snapshot = _promoted_next_state.get()
+    live_cwd = _promoted_next_cwd.get()
+    _promoted_next_state.set(None)
+    _promoted_next_cwd.set(None)
+    if not snapshot:
+        return
+    fd, path = tempfile.mkstemp(prefix="gptme-shell-promote-", suffix=".sh")
+    try:
+        os.write(fd, snapshot.encode())
+        os.close(fd)
+        fd = -1
+        shell.run(
+            f"source {shlex.quote(path)} >/dev/null 2>&1 || true",
+            output=False,
+        )
+        if live_cwd:
+            shell.run(f"cd -- {shlex.quote(live_cwd)}", output=False)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _replace_promoted_shell(shell: ShellSession) -> None:
+    """Release a busy shell and seed the next shell with its cwd and exports.
+
+    Do not write the live cwd into ``_workspace_cwd``. That ContextVar is the
+    server skip-chdir flag; mutating it would make later CLI shells skip
+    process-wide chdir, and the worker already has a copied context so it
+    would not see the write. Creating the replacement here would also block
+    the promotion return on ``_init``.
+    """
+    shell.detach()
+    _unregister_worker_shell(shell)
+    _promoted_next_cwd.set(str(shell.live_cwd()))
+    _promoted_next_state.set(_snapshot_promoted_state(shell))
+    _shell_var.set(None)
+    from ..hooks import current_conversation_id
+
+    if conversation_id := current_conversation_id.get():
+        with _conv_shell_lock:
+            if _conversation_shells.get(conversation_id) is shell:
+                _conversation_shells.pop(conversation_id, None)
+
+
 def _register_conversation_shell(shell: ShellSession) -> None:
     """Register a shell in the conversation-level registry if a conversation context exists."""
     try:
         from ..hooks import current_conversation_id
 
         conv_id = current_conversation_id.get()
-        if conv_id is not None:
+        if conv_id is None:
+            return
+        if _worker_owned_shell.get() is threading.current_thread():
             with _conv_shell_lock:
-                # Close any existing shell for this conversation before replacing
-                old_shell = _conversation_shells.get(conv_id)
-                if old_shell is not None and old_shell is not shell:
-                    try:
-                        old_shell.close()
-                    except Exception as e:
-                        logger.warning(
-                            f"Error closing old shell for conversation {conv_id}: {e}"
-                        )
-                _conversation_shells[conv_id] = shell
+                _worker_shells.setdefault(conv_id, set()).add(shell)
+                shell._worker_conversation_id = conv_id  # type: ignore[attr-defined]
+            return
+        with _conv_shell_lock:
+            # Close any existing shell for this conversation before replacing
+            old_shell = _conversation_shells.get(conv_id)
+            if old_shell is not None and old_shell is not shell:
+                try:
+                    old_shell.close()
+                except Exception as e:
+                    logger.warning(
+                        f"Error closing old shell for conversation {conv_id}: {e}"
+                    )
+            _conversation_shells[conv_id] = shell
     except ImportError:
         pass  # hooks module not available (e.g., during testing)
+
+
+def _unregister_worker_shell(shell: ShellSession) -> None:
+    """Remove a worker shell from the SESSION_END cleanup registry."""
+    conv_id = getattr(shell, "_worker_conversation_id", None)
+    if conv_id is None:
+        return
+    with _conv_shell_lock:
+        shells = _worker_shells.get(conv_id)
+        if shells is not None:
+            shells.discard(shell)
+            if not shells:
+                _worker_shells.pop(conv_id, None)
 
 
 def close_conversation_shell(conversation_id: str) -> None:
@@ -2249,9 +3447,10 @@ def close_conversation_shell(conversation_id: str) -> None:
     """
     with _conv_shell_lock:
         shell = _conversation_shells.pop(conversation_id, None)
-    if shell is not None:
+        workers = _worker_shells.pop(conversation_id, set())
+    for candidate in ([shell] if shell is not None else []) + list(workers):
         try:
-            shell.close()
+            candidate.close()
             logger.debug(f"Closed shell session for conversation {conversation_id}")
         except Exception as e:
             logger.warning(
@@ -2285,6 +3484,8 @@ def get_shell_command(
         cmd = cmd.removeprefix("$ ")
     elif kwargs is not None:
         cmd = kwargs.get("command", "")
+        if not cmd or not cmd.strip():
+            raise ValueError("the shell call's `command` is empty, so nothing was run")
     else:
         raise ValueError("No command provided")
     return cmd
@@ -2382,13 +3583,15 @@ def _matches_gh_list(cmd: str) -> bool:
     return True
 
 
-def _format_git_log_preview(cmd: str, stdout: str, logdir: Path | None) -> str | None:
+def _format_git_log_preview(
+    cmd: str, stdout: str, logdir: Path | None, *, retained_path: Path | None = None
+) -> str | None:
     lines = [line for line in strip_ansi_codes(stdout).splitlines() if line.strip()]
     if len(lines) <= _GIT_LOG_PREVIEW_LINES:
         return None
 
-    saved_path: Path | None = None
-    if logdir:
+    saved_path = retained_path
+    if logdir and saved_path is None:
         _, saved_path = save_large_output(
             content=stdout,
             logdir=logdir,
@@ -2432,14 +3635,16 @@ def _format_git_log_preview(cmd: str, stdout: str, logdir: Path | None) -> str |
     return body
 
 
-def _format_gh_list_preview(cmd: str, stdout: str, logdir: Path | None) -> str | None:
+def _format_gh_list_preview(
+    cmd: str, stdout: str, logdir: Path | None, *, retained_path: Path | None = None
+) -> str | None:
     """Format a compact preview for ``gh issue list`` / ``gh pr list`` output."""
     lines = [line for line in strip_ansi_codes(stdout).splitlines() if line.strip()]
     if len(lines) <= _GH_LIST_PREVIEW_LINES:
         return None
 
-    saved_path: Path | None = None
-    if logdir:
+    saved_path = retained_path
+    if logdir and saved_path is None:
         _, saved_path = save_large_output(
             content=stdout,
             logdir=logdir,
@@ -2487,6 +3692,8 @@ def _format_query_pruned_output(
     cmd: str,
     stdout: str,
     logdir: Path | None,
+    *,
+    retained_path: Path | None = None,
 ) -> str | None:
     plan = plan_tool_output_prune("shell", stdout, context_label=cmd)
     if not plan:
@@ -2496,8 +3703,8 @@ def _format_query_pruned_output(
     pruned_stdout = plan.apply(lines)
     effective_logdir = logdir or get_path_fn()
 
-    saved_path: Path | None = None
-    if effective_logdir:
+    saved_path = retained_path
+    if effective_logdir and saved_path is None:
         _, saved_path = save_large_output(
             content=stdout,
             logdir=effective_logdir,
@@ -2542,15 +3749,48 @@ def _format_shell_output(
     logdir: Path | None = None,
     byte_cap_exceeded: bool = False,
     cap_bytes: int | None = None,
+    capture: BackgroundJob | None = None,
 ) -> str:
     """Format shell command output into a message."""
     # Strip ANSI escape sequences from output
     stdout = strip_ansi_codes(stdout)
     stderr = strip_ansi_codes(stderr)
 
+    # Keep credentials printed by accident (`env`, `cat .env`) out of the
+    # conversation and the provider request.
+    from ..config import get_config  # deferred: avoid import cycle
+
+    redacted_lines = 0
+    if get_config().get_env_bool("GPTME_SHELL_REDACT_SECRETS", True):
+        stdout, n_out = redact_secret_values_from_output(stdout)
+        stderr, n_err = redact_secret_values_from_output(stderr)
+        redacted_lines = n_out + n_err
+    stdout, stderr = collapse_progress(stdout), collapse_progress(stderr)
+
+    # Keep configured foreground previews, naming the one sanitized capture
+    # instead of writing a second post-hoc representation.
+    captured_output = (
+        format_job_output(capture, "", "", omit_evicted_prefix=False, complete=True)
+        if capture is not None and capture._spool_from_reader
+        else "Output capture unavailable: conversation retained-stream quota exhausted."
+        if capture is not None and capture._spool_quota_refused
+        else None
+    )
+    # Selected previews may reuse a complete spool, but must not claim full
+    # retention or bypass the quota when capture is partial/unavailable.
+    retained_path = (
+        capture.log_path
+        if capture is not None
+        and capture._spool_from_reader
+        and capture._capture_finished.is_set()
+        and not capture._capture_partial
+        else None
+    )
+    can_select_preview = captured_output is None or retained_path is not None
     compact_stdout = None
     if (
-        returncode == 0
+        can_select_preview
+        and returncode == 0
         and stdout
         and not stderr
         and not interrupted
@@ -2559,7 +3799,9 @@ def _format_shell_output(
         and _matches_git_log_oneline(cmd)
     ):
         try:
-            compact_stdout = _format_git_log_preview(cmd, stdout, logdir)
+            compact_stdout = _format_git_log_preview(
+                cmd, stdout, logdir, retained_path=retained_path
+            )
         except OSError as e:
             logger.warning("Failed to format compact shell output: %s", e)
 
@@ -2570,10 +3812,13 @@ def _format_shell_output(
         and not interrupted
         and not timed_out
         and not byte_cap_exceeded
+        and can_select_preview
         and _matches_gh_list(cmd)
     ):
         try:
-            compact_stdout = _format_gh_list_preview(cmd, stdout, logdir)
+            compact_stdout = _format_gh_list_preview(
+                cmd, stdout, logdir, retained_path=retained_path
+            )
         except OSError as e:
             logger.warning("Failed to format compact shell output: %s", e)
 
@@ -2586,7 +3831,10 @@ def _format_shell_output(
         and not byte_cap_exceeded
     ):
         try:
-            compact_stdout = _format_query_pruned_output(cmd, stdout, logdir)
+            if can_select_preview:
+                compact_stdout = _format_query_pruned_output(
+                    cmd, stdout, logdir, retained_path=retained_path
+                )
         except OSError as e:
             logger.warning("Failed to format query-pruned shell output: %s", e)
 
@@ -2610,6 +3858,10 @@ def _format_shell_output(
             post_tokens=post_tokens,
             logdir=logdir,
             cmd=cmd,
+            retained_capture=capture if captured_output is not None else None,
+            retained_path=capture.log_path
+            if captured_output is not None and capture
+            else None,
         )
         stderr = _shorten_stdout(
             stderr,
@@ -2617,6 +3869,10 @@ def _format_shell_output(
             post_tokens=stderr_post_tokens,
             logdir=logdir,
             cmd=f"{cmd} (stderr)",
+            retained_capture=capture if captured_output is not None else None,
+            retained_path=capture.stderr_log_path
+            if captured_output is not None and capture
+            else None,
         )
 
     # Format header
@@ -2655,7 +3911,9 @@ def _format_shell_output(
         msg += _format_block_smart("", stdout, "stdout").lstrip() + "\n\n"
     if stderr:
         msg += _format_block_smart("", stderr, "stderr").lstrip() + "\n\n"
-    if not compact_stdout and not stdout and not stderr:
+    if captured_output is not None:
+        msg += captured_output + "\n\n"
+    if captured_output is None and not compact_stdout and not stdout and not stderr:
         if byte_cap_exceeded:
             msg += "No output before byte cap\n"
         elif timed_out:
@@ -2676,6 +3934,13 @@ def _format_shell_output(
     elif returncode:
         msg += f"Return code: {returncode}\n"
 
+    if redacted_lines:
+        msg += (
+            f"Redacted secret values on {redacted_lines} output "
+            f"{'line' if redacted_lines == 1 else 'lines'} "
+            "(set GPTME_SHELL_REDACT_SECRETS=0 to disable)\n"
+        )
+
     return msg
 
 
@@ -2684,28 +3949,241 @@ def execute_shell_impl(
 ) -> Generator[Message, None, None]:
     """Execute shell command and format output."""
     shell = get_shell()
+    shell.restart_after_interrupt()  # a second Ctrl+C may have cut the first one's short
     allowlisted = is_allowlisted(cmd, cwd=shell.get_cwd())
 
     start_time = time.monotonic()
-    try:
-        returncode, stdout, stderr = shell.run(cmd, timeout=timeout)
+    # Classify interactive commands before choosing how to run them. Without a
+    # usable TTY, leave parsing inside run() so promotion can cover its cost.
+    commands = split_commands(cmd) if shell._can_use_tty() else None
+    needs_tty = commands is not None and shell._needs_tty(cmd, _commands=commands)
+    capture = None
+    if logdir is not None and not _is_windows and not needs_tty:
+        from uuid import uuid4
+
+        capture = BackgroundJob(
+            0,
+            cmd,
+            PromotedJobProcess(),
+            time.time(),
+            conversation_id=_current_conversation_id(),
+            log_dir=logdir,
+            capture_id=f"foreground-{uuid4().hex}",
+        )
+    foreground_timeout = _get_foreground_timeout()
+    explicit_timeout = _explicit_timeout_seconds(cmd)
+    if foreground_timeout is not None and explicit_timeout is not None:
+        # A `timeout N` wrapping the whole call states how long the caller is
+        # prepared to wait; don't promote before that limit (+ grace) is up.
+        # If the hard limit would kill it first, keep normal promotion rather
+        # than blocking the foreground until the hard kill.
+        budget = explicit_timeout + _EXPLICIT_TIMEOUT_GRACE
+        if timeout is None or budget < timeout:
+            foreground_timeout = max(foreground_timeout, budget)
+    # Promotion is POSIX-only: Windows has no start_new_session / killpg path.
+    promoted = (
+        not _is_windows
+        and foreground_timeout is not None
+        and (timeout is None or foreground_timeout < timeout)
+        and not needs_tty
+    )
+    if promoted:
+        result: dict[str, tuple[int | None, str, str]] = {}
+        error: list[BaseException] = []
+        finished = threading.Event()
+
+        def run_foreground() -> None:
+            try:
+                # Echoes while it runs; muted if the command is promoted.
+                result["value"] = shell.run(
+                    cmd,
+                    timeout=timeout,
+                    capture=capture,
+                    _commands=commands,
+                )
+            except BaseException as exc:
+                error.append(exc)
+            finally:
+                finished.set()
+
+        # copy_context() is required: Thread.start() does not propagate
+        # ContextVars, and shell.run() reads workspace cwd from one.
+        ctx = copy_context()
+        worker = threading.Thread(target=ctx.run, args=(run_foreground,), daemon=True)
+        worker.start()
+        try:
+            # Short waits, not one long one: an interrupt raised into this
+            # thread from another (the TUI's Ctrl+C) lands only between them.
+            # Not worker.join(): before Python 3.13, an interrupt inside it
+            # marks the running thread as finished.
+            deadline = time.monotonic() + (
+                math.inf if foreground_timeout is None else foreground_timeout
+            )
+            while worker.is_alive() and (left := deadline - time.monotonic()) > 0:
+                if finished.wait(min(left, 0.2)):
+                    worker.join()
+        except KeyboardInterrupt as e:
+            # Ctrl-C lands on the main thread while it is blocked in join.
+            # Kill the command (not bash): SIGINT-to-pgid waits for bash to
+            # exit, but bash survives a child SIGINT, so that wait burns the
+            # 10s fast-CI budget and leaves a busy shell for the next call.
+            stdout, stderr = _partial_output_from_interrupt(e, shell)
+            stopped_process = shell.process  # not the one that may replace it below
+            if _restart_on_timeout(cmd):
+                # In `make test; git push`, killing only the running child
+                # would let Bash go on to the push.
+                shell.interrupt_list()
+                worker.join(5.0)  # includes starting the replacement shell
+            else:
+                _kill_descendants(
+                    shell._command_parent_pid(), keep=shell.earlier_jobs()
+                )
+                worker.join(1.0)
+            if worker.is_alive():
+                _terminate_interrupted_shell(shell)
+                worker.join(1.0)
+            if worker.is_alive():
+                try:
+                    shell.close()
+                except Exception:
+                    pass
+                # Clearing _shell_var makes independent_shell_context skip
+                # _finish_worker_shell, so drop the registry entry here.
+                _unregister_worker_shell(shell)
+                if _shell_var.get() is shell:
+                    _shell_var.set(None)
+            else:
+                shell.restart_after_interrupt()
+            if "value" in result:
+                returncode, stdout, stderr = result["value"]
+            else:
+                returncode = stopped_process.returncode
+            interrupted = True
+            timed_out = False
+            byte_cap_exceeded = False
+            promoted = False
+        else:
+            if worker.is_alive():
+                shell.mute_terminal_echo()
+                # The command is already executing in ``shell``. Register that
+                # shell as the job and let the existing worker publish its
+                # eventual result.
+                process = PromotedJobProcess()
+
+                def kill_promoted() -> None:
+                    _kill_descendants(shell._command_parent_pid())
+                    process.finish(-signal.SIGTERM)
+
+                job = register_background_job(
+                    cmd,
+                    process,
+                    start_time=time.time() - (time.monotonic() - start_time),
+                    kill_callback=kill_promoted,
+                    close_callback=shell.close,
+                    output_callback=shell.active_output,
+                    capture=capture,
+                )
+                # Converge on the direct-job capture: the job follows the
+                # chunks this command already captured (and keeps capturing)
+                # into its launch-time spool.  Without a conversation logdir
+                # the job keeps the RAM-only callback path.
+                adopted = adopt_foreground_capture(job, shell.capture_segments())
+                _replace_promoted_shell(shell)
+
+                def publish() -> None:
+                    worker.join()
+                    job_returncode: int | None
+                    if error:
+                        job_returncode, stdout, stderr = -1, "", str(error[0])
+                    else:
+                        job_returncode, stdout, stderr = result["value"]
+                    process.finish(job_returncode if job_returncode is not None else -1)
+                    if adopted or job._spool_from_reader:
+                        # Promotion can beat run()'s parsing/setup; the budget
+                        # trigger may have opened the shared capture afterwards.
+                        complete_adopted_job(
+                            job,
+                            error_text=str(error[0]) if error else None,
+                            partial_reason=(
+                                "foreground_byte_cap"
+                                if job_returncode == -125
+                                else None
+                            ),
+                        )
+                    else:
+                        complete_background_job(job, stdout, stderr)
+                    shell.close()
+                    job._close_callback = None
+
+                threading.Thread(target=publish, daemon=True).start()
+                partial_stdout, partial_stderr = shell.active_output()
+                partial = format_job_output(job, partial_stdout, partial_stderr)
+                tail = f"\n\nOutput so far:\n\n{partial}" if partial else ""
+                msg = (
+                    f"Promoted to background shell job #{job.id} after "
+                    f"{foreground_timeout:g}s: `{cmd}`\n\n"
+                    "The command is still running. Its exit code and output "
+                    "will be reported automatically when it finishes.\n\n"
+                    f"{control_commands_help(job.id)}{tail}"
+                )
+                yield Message(
+                    "system",
+                    msg,
+                    terminal_display_content=(
+                        f"Promoted to background shell job #{job.id} after "
+                        f"{foreground_timeout:g}s; completion will be reported automatically. "
+                        + (
+                            f"Stop it with job_stop({job.id}) from the jobs tool (not a PID)."
+                            if _jobs_tool_loaded()
+                            else f"No job controls are loaded; #{job.id} is not a PID."
+                        )
+                    ),
+                )
+                return
+            if error:
+                raise error[0]
+            returncode, stdout, stderr = result["value"]
+    else:
+        try:
+            returncode, stdout, stderr = shell.run(
+                cmd, timeout=timeout, capture=capture, _commands=commands
+            )
+        except KeyboardInterrupt as e:
+            # Extract partial output and handle subprocess termination
+            stdout = stderr = ""
+            if e.args and isinstance(e.args[0], tuple) and len(e.args[0]) == 2:
+                stdout, stderr = e.args[0]
+
+            if not shell._statement_in_shell:
+                # Interrupted on the TTY path (or before any statement ran):
+                # _run_with_tty already killed its own `bash -c`, the persistent
+                # Bash is idle, and the exception skips the remaining statements.
+                # Leave Bash, and the background jobs it holds, alone.
+                returncode = None
+            elif not _is_windows and _restart_on_timeout(cmd):
+                # A child may handle SIGINT and exit normally (pytest does),
+                # and Bash then goes on to the next statement.
+                shell.interrupt_list()
+                returncode = -signal.SIGKILL
+                shell.restart_after_interrupt()
+            else:
+                _terminate_interrupted_shell(shell)
+                returncode = shell.process.returncode
+
+            interrupted = True
+            timed_out = False
+            byte_cap_exceeded = False
+        except Exception as e:
+            raise ValueError(f"Shell error: {e}") from None
+        else:
+            interrupted = False
+            timed_out = returncode == -124
+            byte_cap_exceeded = returncode == -125
+
+    if promoted:
         interrupted = False
-        timed_out = returncode == -124  # Our timeout return code
-        byte_cap_exceeded = returncode == -125  # Output byte cap return code
-    except KeyboardInterrupt as e:
-        # Extract partial output and handle subprocess termination
-        stdout = stderr = ""
-        if e.args and isinstance(e.args[0], tuple) and len(e.args[0]) == 2:
-            stdout, stderr = e.args[0]
-
-        _terminate_interrupted_shell(shell)
-
-        returncode = shell.process.returncode
-        interrupted = True
-        timed_out = False
-        byte_cap_exceeded = False
-    except Exception as e:
-        raise ValueError(f"Shell error: {e}") from None
+        timed_out = returncode == -124
+        byte_cap_exceeded = returncode == -125
     duration = time.monotonic() - start_time
 
     # Format and yield output
@@ -2721,6 +4199,7 @@ def execute_shell_impl(
         logdir=logdir,
         byte_cap_exceeded=byte_cap_exceeded,
         cap_bytes=_get_max_output_bytes() if byte_cap_exceeded else None,
+        capture=capture,
     )
     # Workspace-awareness: notify when cd enters a directory with gptme.toml.
     # Append hint text directly to the command output (single yield) so no
@@ -2771,7 +4250,11 @@ def execute_shell_impl(
         # Detail markers generated by compact/truncated formatting precede the
         # first output codeblock. Do not scan user output: it can legitimately
         # contain marker-like text that was already streamed to the terminal.
-        details = msg.split("```", 1)[0]
+        # A multi-line or backticked command is itself a fenced block: skip it
+        # so its fence isn't mistaken for the first output codeblock.
+        details = re.sub(
+            r"\A[^\n]*:\n(`{3,})bash\n.*?\n\1\n", "", msg, flags=re.DOTALL
+        ).split("```", 1)[0]
         truncation_lines = [
             line.strip()
             for line in details.splitlines()
@@ -2791,12 +4274,31 @@ def execute_shell_impl(
         ]
         if compact_detail_lines:
             terminal_parts.extend(compact_detail_lines)
+        # Only long output is saved, and the terminal may have shown just part of it.
+        if capture is not None and capture._spool_from_reader:
+            whole = capture._capture_finished.is_set() and not capture._capture_partial
+            label = "Full output" if whole else "Partial output"
+            if stdout and capture.log_path:
+                terminal_parts.append(f"{label}: `{capture.log_path}`")
+            if stderr and capture.stderr_log_path:
+                terminal_parts.append(f"{label} (stderr): `{capture.stderr_log_path}`")
     if workspace_hint_content:
         terminal_parts.append(workspace_hint_content.strip())
 
+    # A normal nonzero command exit still completed. Reserve tool failure
+    # for an interrupted/incomplete shell, not grep's no-match status.
+    shell_failed = (
+        interrupted
+        or returncode is None
+        or returncode < 0
+        or (isinstance(restart_notice, str) and bool(restart_notice))
+        # No replacement shell: the next call cannot run.
+        or getattr(shell, "_restart_failed", False) is True
+    )
     yield Message(
         "system",
         msg + workspace_hint_content,
+        metadata={"tool_status": "failed"} if shell_failed else None,
         terminal_display_content="\n\n".join(terminal_parts),
     )
 
@@ -2809,12 +4311,36 @@ def execute_shell_impl(
 _hinted_workspaces: set[str] = set()
 
 
+def _subagent_available() -> bool:
+    """Whether ``subagent()`` is callable from the ipython tool this session.
+
+    Suggesting the call when it isn't available yields a NameError, so check
+    that:
+    - both the subagent and ipython tools are loaded,
+    - ``subagent`` is actually registered as an ipython function (a subagent
+      tool enabled mid-session may not have been), and
+    - Python runs in-process: the docker/wasmtime sandbox backends don't
+      expose host-registered functions.
+    """
+    from . import has_tool  # fmt: skip
+
+    if not (has_tool("subagent") and has_tool("ipython")):
+        return False
+    if os.environ.get("GPTME_SANDBOX", "none").lower() in ("docker", "wasmtime"):
+        return False
+    # ipython is loaded, so this module is already imported.
+    from .python import registered_functions  # fmt: skip
+
+    return "subagent" in registered_functions
+
+
 def _check_workspace_config() -> Message | None:
     """Return a hint message if the current directory has a gptme.toml config.
 
     Called after a successful ``cd`` to let the agent know it can spawn a
     workspace-aware subagent instead of running in a generic context.
-    Returns None if no gptme.toml is found (or CWD lookup fails), or if this
+    Returns None if no gptme.toml is found (or CWD lookup fails), if the
+    subagent tool is not loaded (the suggested call would fail), or if this
     workspace has already been hinted this session.
 
     Uses the persistent shell's cwd, not ``Path.cwd()``. In server contexts
@@ -2836,23 +4362,65 @@ def _check_workspace_config() -> Message | None:
     if not config_file.exists():
         return None
 
+    # The hint suggests calling subagent(); only show it when that works.
+    # Checked before recording the workspace, so the hint can still appear
+    # if the tool is loaded later in the session.
+    if not _subagent_available():
+        return None
+
     # Only hint once per workspace per session.
-    workspace_key = str(cwd.resolve())
+    workspace_key = str(cwd)
     if workspace_key in _hinted_workspaces:
         return None
     _hinted_workspaces.add(workspace_key)
 
-    workspace_name = cwd.name
     return Message(
         "system",
         f"📂 Workspace detected: `{cwd}` has a `gptme.toml` config.\n"
         f"To work within this workspace context (custom tools, files, prompt), "
-        f"spawn a subagent here:\n"
+        f"spawn a subagent here (the first argument is any short ID you choose "
+        f"for the subagent):\n"
         f"```ipython\n"
-        f'subagent("{workspace_name}", "Your task here", workdir="{cwd}", use_subprocess=True)\n'
+        f'subagent("workspace-task", "Your task here", workdir="{cwd}", use_subprocess=True)\n'
         f"```\n"
         f"The subagent will load the workspace config from `{config_file}`.",
     )
+
+
+def _live_process_cwd(pid: int) -> str | None:
+    """Best-effort live cwd for a running shell process."""
+    if _is_windows:
+        return None
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        pass
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        if line.startswith("n"):
+            return line[1:]
+    return None
+
+
+def _partial_output_from_interrupt(
+    exc: KeyboardInterrupt, shell: ShellSession
+) -> tuple[str, str]:
+    """Prefer KeyboardInterrupt payload, else output captured so far."""
+    if exc.args and isinstance(exc.args[0], tuple) and len(exc.args[0]) == 2:
+        stdout, stderr = exc.args[0]
+        if isinstance(stdout, str) and isinstance(stderr, str):
+            return stdout, stderr
+    return shell.active_output()
 
 
 def _terminate_interrupted_shell(
@@ -2860,8 +4428,8 @@ def _terminate_interrupted_shell(
 ) -> None:
     logger.info("%s interrupted, sending SIGINT to subprocess", log_context)
     try:
-        if _is_windows:
-            shell.process.terminate()
+        if _is_windows:  # pragma: no cover - Windows only
+            kill_process_tree(shell.process)
             shell.process.wait(timeout=2.0)
         else:
             pgid = os.getpgid(shell.process.pid)
@@ -2886,6 +4454,187 @@ def get_path_fn(*args, **kwargs) -> Path | None:
 
     manager = LogManager.get_current_log()
     return manager.logdir if manager and manager.logdir else None
+
+
+def _get_foreground_timeout() -> float | None:
+    """Return the foreground soft timeout; zero disables promotion.
+
+    Promotion itself is POSIX-only (see ``execute_shell_impl``). This helper
+    still parses the env var on Windows so invalid values are logged, but the
+    setting has no effect there.
+    """
+    raw = os.environ.get("GPTME_SHELL_FOREGROUND_TIMEOUT", "120")
+    try:
+        timeout = float(raw)
+        if not math.isfinite(timeout):
+            raise ValueError
+    except ValueError:
+        logger.warning(
+            "Invalid GPTME_SHELL_FOREGROUND_TIMEOUT value: %s, using 120s", raw
+        )
+        return 120.0
+    return timeout if timeout > 0 else None
+
+
+# Extra foreground time granted beyond a leading `timeout N` before promotion,
+# so the command's own timeout fires (and is reported) in the foreground.
+_EXPLICIT_TIMEOUT_GRACE = 5.0
+_TIMEOUT_DURATION_RE = re.compile(r"(\d+(?:\.\d*)?|\.\d+)([smhd]?)")
+_TIMEOUT_UNITS = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def _parse_timeout_duration(value: str) -> float | None:
+    match = _TIMEOUT_DURATION_RE.fullmatch(value)
+    if not match:
+        return None
+    return float(match.group(1)) * _TIMEOUT_UNITS[match.group(2)]
+
+
+def _explicit_timeout_seconds(cmd: str) -> float | None:
+    """Return the limit of ``timeout DURATION cmd`` when it bounds the whole call.
+
+    Includes ``-k/--kill-after``. Returns None unless the tool call parses as a
+    single simple command starting with ``timeout`` (redirections allowed; no
+    ``;``, ``&&``, ``||``, pipes, ``&`` or further statements, which would run
+    outside the timeout), and for a zero duration (which disables the limit).
+    Quoted arguments such as ``bash -c 'a; b'`` stay inside the timeout.
+    """
+    if "timeout" not in cmd:
+        return None  # Skip the parser for the common case.
+    root = _parse_bash(cmd.encode())
+    if root.has_error:
+        return None
+    statements = [c for c in root.named_children if c.type != "comment"]
+    if len(statements) != 1 or len(root.children) != len(root.named_children):
+        return None  # Several statements, or a trailing `&`/`;`.
+    node = statements[0]
+    if node.type == "redirected_statement":
+        node = node.child_by_field_name("body") or node.children[0]
+    if node.type != "command" or node.text is None:
+        return None
+    if _has_descendant(node, ("command_substitution", "process_substitution")):
+        return None  # Bash runs these before `timeout` starts: not bounded.
+    try:
+        tokens = shlex.split(node.text.decode())
+    except ValueError:
+        return None
+    if not tokens or os.path.basename(tokens[0]) not in ("timeout", "gtimeout"):
+        return None
+    kill_after = 0.0
+    i = 1
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--":
+            i += 1
+            break
+        if token in ("-s", "--signal"):
+            i += 2
+            continue
+        if token in ("-k", "--kill-after"):
+            value = tokens[i + 1] if i + 1 < len(tokens) else ""
+            i += 2
+        elif token.startswith(("--kill-after=", "-k")):
+            value = token.split("=", 1)[1] if "=" in token else token[2:]
+            i += 1
+        elif token.startswith("-"):
+            i += 1  # -v, --foreground, --preserve-status, -sKILL, --signal=...
+            continue
+        else:
+            break
+        parsed = _parse_timeout_duration(value)
+        if parsed is None:
+            return None
+        kill_after = parsed
+    # The duration must be followed by the command it limits.
+    if i + 1 >= len(tokens):
+        return None
+    duration = _parse_timeout_duration(tokens[i])
+    if not duration:
+        return None
+    return duration + kill_after
+
+
+def _has_descendant(node: "Node", types: tuple[str, ...]) -> bool:
+    stack = list(node.children)
+    while stack:
+        child = stack.pop()
+        if child.type in types:
+            return True
+        stack.extend(child.children)
+    return False
+
+
+_LEGACY_CONTROL_RE = re.compile(
+    r"(?P<verb>output|wait|kill|job-kill) (?P<id>\d+)(?: (?P<arg>[^\s]+))?"
+)
+
+
+def _jobs_tool_loaded() -> bool:
+    return jobs_controls_reachable()
+
+
+def _legacy_job_control_pointer(cmd: str) -> str | None:
+    """Point a bare legacy job control at the jobs tool.
+
+    ``job-kill N`` is not a Bash command, so it is always answered. ``jobs``,
+    ``output N`` and ``wait N`` are Bash's own: they are answered once per
+    command text when they name this conversation's managed jobs, then run as
+    Bash. ``kill N`` is answered for as long as job N runs: a repeat usually
+    still means the job, and Bash would signal whatever process has PID N.
+    """
+    if not jobs_controls_reachable():
+        return None  # Nothing to point at: the command runs as Bash.
+    always = False
+    tail = ""
+    if cmd == "jobs":
+        if not list_background_jobs():
+            return None
+        use = "jobs_list()"
+    else:
+        match = _LEGACY_CONTROL_RE.fullmatch(cmd)
+        if match is None:
+            return None
+        verb, job_id = match.group("verb"), int(match.group("id"))
+        always = verb == "job-kill"
+        job = get_background_job(job_id)
+        if not always and job is None:
+            return None
+        arg = match.group("arg")
+        if arg and verb == "kill":
+            return None  # `kill N SIG-or-PID`: not a job control, runs as Bash.
+        if verb == "kill" and job is not None and job.is_running():
+            always = True
+            tail = f" To signal PID {job_id} instead, use `command kill {job_id}`."
+        if (
+            arg
+            and verb == "wait"
+            and (arg.isdigit() or _parse_timeout_duration(arg) is None)
+        ):
+            # `wait N M` / `wait N %2`: Bash waiting on several targets, not a timeout.
+            return None
+        output_call = f"job_output({job_id}, new=True)" if arg == "--new" else None
+        wait_call = f"job_wait({job_id}, timeout={arg!r})" if arg else None
+        use = {
+            "output": output_call or f"job_output({job_id})",
+            "wait": wait_call or f"job_wait({job_id})",
+            "kill": f"job_stop({job_id})",
+            "job-kill": f"job_stop({job_id})",
+        }[verb]
+    from .shell_background import _current_conversation_id, _job_lock
+
+    key = (_current_conversation_id(), cmd)
+    # reset_background_jobs iterates this set under _job_lock (SESSION_END).
+    with _job_lock:
+        if not always and key in _legacy_pointer_shown:
+            return None
+        _legacy_pointer_shown.add(key)
+    if not always:
+        tail = " Send the same command again to run it as Bash."
+    return (
+        f"Not run: `{cmd}` is no longer a gptme job control. Managed background jobs "
+        f"are controlled with the `jobs` tool: `{use}`. In the shell this is plain "
+        f"Bash, where a number is a PID or Bash job number.{tail}"
+    )
 
 
 def _get_timeout() -> float | None:
@@ -2919,38 +4668,31 @@ def execute_shell(
         and background_value.lower() in {"1", "true", "yes", "on"}
     )
 
-    # Management commands remain available, but only as complete tool calls and
-    # only when they refer to this conversation's harness-owned jobs. Otherwise
-    # Bash owns the command (notably its ``jobs``, ``wait``, and ``kill`` builtins).
-    if cmd_stripped == "jobs" and list_background_jobs():
-        yield from execute_jobs_command()
+    # Job control lives in the typed `jobs` tool. The shell runs everything as
+    # Bash, except that a bare legacy control naming a managed job gets a
+    # pointer before it runs, so `kill 2` never silently means PID 2.
+    if (pointer := _legacy_job_control_pointer(cmd_stripped)) is not None:
+        yield Message("system", pointer)
         return
-    if match := re.fullmatch(r"output (\d+)( --new)?", cmd_stripped):
-        if get_background_job(int(match.group(1))) is not None:
-            suffix = " --new" if match.group(2) else ""
-            yield from execute_output_command(f"{match.group(1)}{suffix}")
-            return
-    if match := re.fullmatch(r"wait (\d+)(?: ([^\s]+))?", cmd_stripped):
-        if get_background_job(int(match.group(1))) is not None:
-            yield from execute_wait_command(match.group(1), match.group(2))
-            return
-    if match := re.fullmatch(r"kill (\d+)", cmd_stripped):
-        if get_background_job(int(match.group(1))) is not None:
-            yield from execute_kill_command(match.group(1))
-            return
+    if (self_kill := find_self_kill(cmd)) is not None:
+        yield Message("system", self_kill)
+        return
 
     timeout = _get_timeout()
 
     # Check with shellcheck if available
     has_issues, should_block, shellcheck_msg = check_with_shellcheck(cmd)
     if has_issues:
-        yield Message("system", shellcheck_msg)
         if should_block:
+            yield Message("system", format_denial(shellcheck_msg))
             return
+        yield Message("system", shellcheck_msg)
 
     is_denied, deny_reason, matched_cmd = is_denylisted(cmd)
     if is_denied:
-        yield Message("system", f"Command denied: `{matched_cmd}`\n\n{deny_reason}")
+        yield policy_block_message(
+            "denylist", format_denylist_denial(matched_cmd, deny_reason)
+        )
         return
 
     logger.debug("Routing shell command through hook chain: %s", cmd[:80])
@@ -2960,17 +4702,27 @@ def execute_shell(
             command
         )
         if is_edited_denied:
-            yield Message(
-                "system",
-                f"Command denied: `{edited_matched_cmd}`\n\n{edited_deny_reason}",
+            yield policy_block_message(
+                "denylist",
+                format_denylist_denial(edited_matched_cmd, edited_deny_reason),
             )
             return
+        # The user may have edited the command at the confirmation prompt.
+        if command != cmd and (edited_self_kill := find_self_kill(command)):
+            yield Message("system", edited_self_kill)
+            return
         if background:
-            job = start_background_job(command, memory_limit=_get_memory_limit())
+            try:
+                job = start_background_job(command, memory_limit=_get_memory_limit())
+            except (OSError, RuntimeError) as exc:
+                # RuntimeError: the configured sandbox backend is unavailable.
+                yield Message("system", f"Error: Failed to start background job: {exc}")
+                return
             yield Message(
                 "system",
                 f"Started background shell job #{job.id}: `{command}`\n\n"
-                "Completion will be reported automatically.",
+                "Its exit code and output will be reported automatically when "
+                f"it finishes.\n\n{control_commands_help(job.id)}",
             )
             return
         yield from execute_shell_impl(command, path, timeout=timeout)
@@ -2994,10 +4746,18 @@ def _format_block_smart(header: str, cmd: str, lang="") -> str:
     s = ""
     if header:
         s += f"{header}:"
-    if len(cmd.split("\n")) == 1:
+    # Single-line content is inlined, unless it contains backticks: those would
+    # break the inline code span, so fall through to a fenced block instead.
+    if len(cmd.split("\n")) == 1 and "`" not in cmd:
         s += f" `{cmd}`"
     else:
-        s += f"\n```{lang}\n{cmd}\n```"
+        # Use a fence longer than any backtick run in the content, so output
+        # that itself contains ``` (e.g. `cat README.md`) cannot close the block early.
+        # Conservative: counts any backtick run, not just line-start runs
+        # (the only ones CommonMark treats as closing fences).
+        longest_run = max((len(m) for m in re.findall(r"`+", cmd)), default=0)
+        fence = "`" * max(3, longest_run + 1)
+        s += f"\n{fence}{lang}\n{cmd}\n{fence}"
     return s
 
 
@@ -3011,6 +4771,8 @@ def _shorten_stdout(
     strip_common_prefix_lines=0,
     logdir: Path | None = None,
     cmd: str | None = None,
+    retained_capture: BackgroundJob | None = None,
+    retained_path: Path | None = None,
 ) -> str:
     lines = stdout.split("\n")
 
@@ -3023,6 +4785,8 @@ def _shorten_stdout(
     will_truncate_by_tokens = False
     tokenizer = None
     tokens: list[int] = []
+    # Model whose tokenizer produced ``tokens`` from ``stdout``, if any.
+    stdout_tokens_model: str | None = None
     # Resolved lazily on first use, reused by tokenizer + savings-recording paths.
     model_name: str | None = None
     if pre_tokens is not None and post_tokens is not None:
@@ -3032,15 +4796,26 @@ def _shorten_stdout(
         model_name = model.model if model else "gpt-4"
         tokenizer = get_tokenizer(model_name)
         if tokenizer is not None:
-            tokens = tokenizer.encode(stdout)
+            # Count special token strings (e.g. "<|endoftext|>") as plain text,
+            # matching len_tokens(); default encode() raises ValueError on them,
+            # which would fail the whole tool call.
+            tokens = tokenizer.encode(stdout, disallowed_special=[])
+            stdout_tokens_model = model_name
             will_truncate_by_tokens = len(tokens) > pre_tokens + post_tokens
         else:
             # Char-based approximation (~4 chars/token) when tokenizer unavailable
             will_truncate_by_tokens = len(stdout) > (pre_tokens + post_tokens) * 4
 
     # If truncation will happen, save full output to file
-    saved_path = None
-    if will_truncate_by_lines or will_truncate_by_tokens:
+    saved_path = (
+        retained_path
+        if retained_capture
+        and not retained_capture._capture_partial
+        and retained_capture._capture_finished.is_set()
+        and (will_truncate_by_lines or will_truncate_by_tokens)
+        else None
+    )
+    if (will_truncate_by_lines or will_truncate_by_tokens) and retained_capture is None:
         # Fallback: if the caller didn't pass logdir (e.g. a code path that
         # bypassed execute_shell's get_path_fn), try the current LogManager
         # context directly. This avoids silent telemetry loss in cases where
@@ -3121,9 +4896,11 @@ def _shorten_stdout(
             from ..llm.models import get_default_model  # fmt: skip
 
             model = get_default_model()
-            tokenizer = get_tokenizer(model.model if model else "gpt-4")
+            model_name = model.model if model else "gpt-4"
+            tokenizer = get_tokenizer(model_name)
             if tokenizer is not None:
-                tokens = tokenizer.encode(stdout)
+                tokens = tokenizer.encode(stdout, disallowed_special=[])
+                stdout_tokens_model = model_name
         if tokenizer is not None and len(tokens) > pre_tokens + post_tokens:
             truncation_msg = "... (output truncated"
             if saved_path:
@@ -3155,234 +4932,17 @@ def _shorten_stdout(
         record_context_savings(
             logdir=logdir,
             source="shell",
-            original_tokens=len_tokens(stdout, model_name),
+            # Reuse the encoding made above for the same model and text: a
+            # second pass over a multi-MiB output costs as much as the first.
+            original_tokens=len(tokens)
+            if stdout_tokens_model == model_name
+            else len_tokens(stdout, model_name),
             kept_tokens=len_tokens(result, model_name),
             command_info=cmd,
             saved_path=saved_path,
         )
 
     return result
-
-
-def _find_max_heredoc_pos(node, current_max: int = 0) -> int:
-    """Recursively find the maximum position from any heredoc nodes.
-
-    This is needed because bashlex stores heredoc content in nested RedirectNode
-    objects, and the top-level part.pos doesn't include the heredoc content positions.
-    """
-    max_pos = current_max
-
-    # Check if this node has a heredoc
-    if hasattr(node, "heredoc") and node.heredoc:
-        heredoc_end = node.heredoc.pos[1]
-        max_pos = max(max_pos, heredoc_end)
-
-    # Recursively check child nodes
-    if hasattr(node, "parts"):
-        for part in node.parts:
-            max_pos = max(max_pos, _find_max_heredoc_pos(part, max_pos))
-
-    if hasattr(node, "list"):
-        for item in node.list:
-            max_pos = max(max_pos, _find_max_heredoc_pos(item, max_pos))
-
-    return max_pos
-
-
-# bashlex tokenizes ``time`` as a reserved word but its grammar action for it is
-# a ``NotImplementedError`` stub, so any script containing ``time <cmd>`` fails
-# to parse. ``TIME`` is an ordinary word to both bash and bashlex, and has the
-# same length, so node positions from the masked parse index the real script.
-# Occurrences that are not the keyword (``$time``, ``time=1``, ``echo time``,
-# heredoc delimiters and their terminators) become the same construct spelled
-# differently, which leaves the parse tree shape unchanged.
-_TIME_KEYWORD_RE = re.compile(r"\btime\b")
-
-
-def _mask_time_keyword(script: str) -> str:
-    """Length-preserving rewrite of ``time`` so bashlex can parse the script."""
-    return _TIME_KEYWORD_RE.sub("TIME", script)
-
-
-def _bash_syntax_error(script: str, fallback: str) -> str | None:
-    """Ask bash itself whether ``script`` is syntactically valid.
-
-    bashlex rejects valid bash it does not model (``[[ ]]``, ``$(( ))``,
-    ``<( )``, ``time`` mid-pipeline, ...), so its parse error alone cannot
-    distinguish "unsupported" from "broken". ``bash -n`` parses without
-    executing anything and is the authority.
-
-    Returns None when bash accepts the script, bash's own error message when it
-    rejects it, and ``fallback`` when the check could not run. Bash is resolved
-    the same way :class:`ShellSession` launches it (via PATH), so the split
-    boundary validation also applies on Windows/Msys2-Git-Bash — otherwise the
-    new splitter would be silently disabled on that supported path and lose
-    stop-on-failure for extended-syntax scripts.
-    """
-    bash = shutil.which("bash")
-    if bash is None:
-        return fallback
-    try:
-        result = subprocess.run(
-            [bash, "-n"],
-            input=script,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return fallback
-    if result.returncode == 0:
-        return None
-    # "/usr/bin/bash: line 2: syntax error ..." -> "line 2: syntax error ..."
-    message = re.sub(r"^\S*bash: ", "", result.stderr.strip(), flags=re.MULTILINE)
-    return message or fallback
-
-
-def split_commands(script: str) -> list[str]:
-    """Split at top-level newlines, preserving Bash lists and original source.
-
-    Tree-sitter spans include heredoc bodies and use byte offsets, so slicing
-    UTF-8 source preserves quoted delimiters and non-ASCII text without rewrites.
-    Keep bashlex as a compatibility fallback for one release: tree-sitter's
-    error recovery must never turn an incomplete tree into executable fragments.
-    """
-    source = script.encode("utf-8")
-    root = _parse_bash(source)
-    if root.has_error:
-        return _split_commands_bashlex(script)
-
-    commands: list[str] = []
-    start: int | None = None
-    end = 0
-    after_comment = False
-    for node in root.children:
-        if node.type == "comment":
-            after_comment = True
-            continue
-        # Semicolon/background lists stay together on the same logical line.
-        # Newlines inside compound statements, pipelines, and heredocs are
-        # already contained by their top-level node.
-        gap = source[end : node.start_byte]
-        if not after_comment:
-            gap = gap.replace(b"\\\n", b"")
-        if start is not None and b"\n" in gap:
-            commands.append(source[start:end].decode("utf-8"))
-            start = None
-        if start is None:
-            start = node.start_byte
-        end = node.end_byte
-        after_comment = False
-    if start is not None:
-        commands.append(source[start:end].decode("utf-8"))
-
-    # A clean tree is not proof of correct Bash boundaries. In particular,
-    # tree-sitter can parse `time { ... }` as ordinary words, with no ERROR
-    # node. Let Bash reject incomplete fragments before they reach the shell.
-    if len(commands) > 1 and any(
-        _bash_syntax_error(command, fallback="Cannot validate split boundary")
-        is not None
-        for command in commands
-    ):
-        return _split_commands_bashlex(script)
-    return commands
-
-
-def _split_commands_bashlex(script: str) -> list[str]:
-    """Legacy parser retained temporarily for tree-sitter grammar gaps."""
-    import bashlex
-
-    # Preprocess script to handle quoted heredoc delimiters that bashlex can't parse
-    processed_script = _preprocess_quoted_heredocs(script)
-
-    try:
-        parts = bashlex.parse(_mask_time_keyword(processed_script))
-    except NotImplementedError as e:
-        # bashlex stubs out grammar it never implemented (select, coproc,
-        # [[ ]], arithmetic expansion, ...). That is valid bash, not a syntax
-        # error: run the script whole and let bash parse it. Splitting only
-        # affects per-command stdin redirection and stop-on-failure between
-        # top-level commands; permission checks never depend on it.
-        logger.debug(
-            "bashlex does not support a construct in this script, "
-            "running it as a single command: %s",
-            e,
-        )
-        return [script]
-    except Exception as e:
-        # bashlex also raises ParsingError on valid bash it does not model
-        # (``ls | time wc``, process substitution). bash decides; a real
-        # syntax error fails fast with bash's message instead of hanging.
-        bash_error = _bash_syntax_error(script, fallback=str(e))
-        if bash_error is None:
-            logger.debug(
-                "bashlex cannot parse script that bash accepts, "
-                "running it as a single command: %s",
-                e,
-            )
-            return [script]
-        raise ValueError(
-            f"Shell syntax error: {bash_error}\n"
-            f"Please fix the syntax or use a different approach."
-        ) from e
-
-    commands = []
-    for part in parts:
-        if part.kind == "command":
-            # A heredoc body is stored on the redirect node, outside the
-            # command's own span. When another redirect follows the heredoc
-            # operator (``cat <<EOF > out``) the body would be dropped and
-            # the shell left waiting for a terminator; slice through it.
-            max_pos = _find_max_heredoc_pos(part, part.pos[1])
-            if max_pos > part.pos[1]:
-                commands.append(processed_script[part.pos[0] : max_pos])
-                continue
-            command_parts = []
-            for word in part.parts:
-                start, end = word.pos
-                command_parts.append(processed_script[start:end])
-            command = " ".join(command_parts)
-            commands.append(command)
-        elif part.kind in ["function", "pipeline", "list", "compound"]:
-            # Find the maximum position including heredoc content
-            max_pos = _find_max_heredoc_pos(part, part.pos[1])
-            commands.append(processed_script[part.pos[0] : max_pos])
-        else:
-            logger.warning(
-                f"Unknown shell script part of kind '{part.kind}', hoping this works"
-            )
-            commands.append(processed_script[part.pos[0] : part.pos[1]])
-
-    # Convert back to original heredoc syntax if we modified it
-    return [_restore_quoted_heredocs(cmd, script) for cmd in commands]
-
-
-def _preprocess_quoted_heredocs(script: str) -> str:
-    """Convert quoted heredoc delimiters to unquoted ones for bashlex parsing."""
-    # Match heredoc operators with quoted delimiters: <<'DELIMITER' or <<"DELIMITER"
-    # Allow optional whitespace between << and the quoted delimiter
-    heredoc_pattern = re.compile(r'<<\s*(["\'])([^"\'\s]+)\1')
-    return heredoc_pattern.sub(r"<<\2", script)
-
-
-def _restore_quoted_heredocs(command: str, original_script: str) -> str:
-    """Restore quoted heredoc delimiters in the processed command."""
-    # If the original script had quoted heredocs, restore them
-    # Allow optional whitespace between << and the quoted delimiter
-    heredoc_pattern = re.compile(r'<<\s*(["\'])([^"\'\s]+)\1')
-    original_matches = heredoc_pattern.findall(original_script)
-
-    if not original_matches:
-        return command
-
-    # Replace unquoted delimiters back to quoted ones
-    for quote, delimiter in original_matches:
-        unquoted_pattern = f"<<{delimiter}"
-        quoted_replacement = f"<<{quote}{delimiter}{quote}"
-        command = command.replace(unquoted_pattern, quoted_replacement)
-
-    return command
 
 
 tool = ToolSpec(
@@ -3403,7 +4963,12 @@ tool = ToolSpec(
         Parameter(
             name="background",
             type="boolean",
-            description="Run the whole tool call as a background job.",
+            description=(
+                "Run the whole tool call in a separate shell with the Python "
+                "parent's cwd/environment. Do not rely on prior foreground "
+                "cd/export or shell-local variables; initialize paths and variables "
+                "in this call. Defaults to false (foreground execution)."
+            ),
             required=False,
         ),
     ],

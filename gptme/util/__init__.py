@@ -2,22 +2,38 @@
 Utility package for gptme.
 """
 
+import errno
 import functools
 import logging
+import os
 import re
 import shutil
 import textwrap
+import threading
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
-from xml.sax.saxutils import escape as xml_escape
+from typing import ParamSpec, TypeVar
 
-from rich.console import Console
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 EMOJI_WARN = "⚠️"
 
 logger = logging.getLogger(__name__)
-console = Console(log_path=False)
+
+
+def __getattr__(name: str):
+    # The shared rich console is created on first use: importing rich (and
+    # xml.sax.saxutils, which pulls in urllib.request) cost every `import gptme`
+    # noticeable time, including latency-sensitive hook processes.
+    if name == "console":
+        from rich.console import Console
+
+        globals()["console"] = value = Console(log_path=False)
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def epoch_to_age(epoch, incl_date=False):
@@ -85,6 +101,8 @@ def example_to_xml(s: str) -> str:
     """
     Transforms an example with "> Role:" dividers into XML format <role>message</role>.
     """
+    from xml.sax.saxutils import escape as xml_escape
+
     s = clean_example(s)
     orig = s
 
@@ -203,12 +221,24 @@ def document_prompt_function(*args, **kwargs):
     return decorator
 
 
+def resolve_path(path: str | Path) -> Path:
+    """Resolve a path, reporting a symlink loop as OSError(ELOOP), not RuntimeError.
+
+    Only Python < 3.13 raises (RuntimeError) for a loop. Later versions return the
+    path, and the caller's next filesystem call raises OSError(ELOOP).
+    """
+    try:
+        return Path(path).resolve()
+    except RuntimeError as exc:
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path)) from exc
+
+
 def path_with_tilde(path: Path) -> Path:
-    home = str(Path.home())
-    path_str = str(path)
-    if path_str.startswith(home):
-        return Path(path_str.replace(home, "~", 1))
-    return path
+    """The path with the home directory as ``~`` (``/home/me/x`` -> ``~/x``)."""
+    try:
+        return Path("~") / Path(path).relative_to(Path.home())
+    except ValueError:  # not under home (or relative): as is
+        return path
 
 
 @functools.lru_cache
@@ -218,3 +248,15 @@ def get_installed_programs(candidates: tuple[str, ...]) -> set[str]:
         if shutil.which(candidate) is not None:
             installed.add(candidate)
     return installed
+
+
+def serialized(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Run ``fn`` under its own lock, so concurrent calls execute one at a time."""
+    lock = threading.RLock()
+
+    @functools.wraps(fn)
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with lock:
+            return fn(*args, **kwargs)
+
+    return wrapper

@@ -71,6 +71,43 @@ class TestFindJsonEnd:
         s = "}"
         assert find_json_end(s, 0) is None
 
+    def test_unterminated_string_and_dangling_backslash(self):
+        assert find_json_end('{"a": "x}', 0) is None
+        assert find_json_end('{"a": "x\\', 0) is None
+
+    def test_escape_outside_a_string_skips_the_next_char(self):
+        # Kept from the original character loop: a backslash always escapes.
+        assert find_json_end('{\\} "}"}', 0) == 8
+
+    def test_matches_the_character_loop_it_replaced(self):
+        import random
+
+        def reference(s: str, start: int) -> int | None:
+            depth, in_string, escape = 0, False, False
+            for i, c in enumerate(s[start:], start):
+                if escape:
+                    escape = False
+                elif c == "\\":
+                    escape = True
+                elif c == '"':
+                    in_string = not in_string
+                elif not in_string and c == "{":
+                    depth += 1
+                elif not in_string and c == "}":
+                    if not depth:
+                        return None
+                    depth -= 1
+                    if not depth:
+                        return i + 1
+            return None
+
+        rng = random.Random(3)
+        alphabet = ["{", "}", '"', "\\", "a", " ", "\n", '\\"', "\\\\"]
+        for _ in range(5000):
+            s = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 25)))
+            start = rng.randint(0, len(s))
+            assert find_json_end(s, start) == reference(s, start), (s, start)
+
 
 # ── _codeblock_char_ranges ─────────────────────────────────────────
 
@@ -916,6 +953,13 @@ class TestToolUseFormatting:
         result = tu.to_output("markdown")
         assert result == "```ipython\nprint(1)\n```"
 
+    def test_to_markdown_without_content_renders_empty_body(self):
+        # gh examples are args-only calls; they used to render a literal "None"
+        tu = ToolUse("gh", ["issue", "view", "123"], None, start=0)
+        result = tu.to_output("markdown")
+        assert result == "```gh issue view 123\n\n```"
+        assert "None" not in result
+
     def test_to_xml(self):
         tu = ToolUse("shell", ["bash"], "echo hello", start=0)
         result = tu.to_output("xml")
@@ -968,6 +1012,130 @@ class TestToolUseFormatting:
         ]
         assert streamed == [actual_output]
 
+    def test_native_call_missing_required_argument_is_not_run(self, monkeypatch):
+        # The model sent save's arguments to shell; that used to answer "No output".
+        ran = []
+
+        def execute(code, args, kwargs) -> Message:
+            ran.append(kwargs)
+            return Message("system", "ran")
+
+        spec = ToolSpec(
+            name="test_tool",
+            desc="test",
+            execute=execute,
+            parameters=[Parameter(name="command", type="string", required=True)],
+        )
+        monkeypatch.setattr("gptme.tools.get_tool", lambda name: spec)
+        monkeypatch.setattr("gptme.hooks.trigger_hook", lambda hook_type, data: [])
+        recorded: list[dict] = []
+        monkeypatch.setattr(
+            "gptme.telemetry.record_tool_call",
+            lambda tool, **kw: recorded.append({"tool": tool, **kw}),
+        )
+        streamed: list[Message] = []
+        kwargs = {"path": "/tmp/x.md", "content": "hi"}
+        call = ToolUse("test_tool", None, None, kwargs=kwargs, call_id="call_1")
+        [result] = call.execute(on_result_message=streamed.append)
+
+        assert ran == []
+        assert "missing required argument(s) command" in result.content
+        assert "it got content, path" in result.content
+        assert result.call_id == "call_1"
+        assert result.metadata == {"tool": "test_tool", "tool_status": "failed"}
+        assert streamed == [result]
+        # Counted as a failed call, so wrong-argument calls show in failure rates.
+        assert [(r["tool"], r["success"], r["error_type"]) for r in recorded] == [
+            ("test_tool", False, "MissingArgument")
+        ]
+        # A required argument sent as JSON null is missing too (it would reach the
+        # tool as None and crash there).
+        null_kwargs = {"command": None, "x": "y"}  # as parsed from JSON null
+        call = ToolUse("test_tool", None, None, kwargs=null_kwargs, call_id="n")  # type: ignore[arg-type]
+        [null_result] = call.execute()
+        assert ran == []
+        assert "missing required argument(s) command (it got x)" in null_result.content
+        call = ToolUse("test_tool", None, None, kwargs={"command": "ls"}, call_id="c")
+        list(call.execute())
+        assert ran == [{"command": "ls"}]
+        # A schema that allows null (MCP: "type": ["string", "null"]) takes it as a value.
+        spec.parameters[0] = Parameter(
+            name="command",
+            type=["string", "null"],  # type: ignore[arg-type]
+            required=True,
+        )
+        ran.clear()
+        call = ToolUse("test_tool", None, None, kwargs={"command": None}, call_id="d")  # type: ignore[dict-item]
+        list(call.execute())
+        assert ran == [{"command": None}]
+        # So does an omitted type (anyOf schemas), which Parameter keeps as None.
+        spec.parameters[0] = Parameter(name="command", type=None, required=True)
+        ran.clear()
+        call = ToolUse("test_tool", None, None, kwargs={"command": None}, call_id="f")  # type: ignore[dict-item]
+        list(call.execute())
+        assert ran == [{"command": None}]
+        # Function-derived parameters (ToolSpec.from_function) carry Python type names.
+        for py_type in ("Union[str, None]", "any"):
+            spec.parameters[0] = Parameter(name="command", type=py_type, required=True)
+            ran.clear()
+            call = ToolUse(
+                "test_tool",
+                None,
+                None,
+                kwargs={"command": None},  # type: ignore[dict-item]
+                call_id="g",
+            )
+            list(call.execute())
+            assert ran == [{"command": None}], py_type
+        # An absent key is still missing.
+        ran.clear()
+        [absent] = ToolUse("test_tool", None, None, kwargs={}, call_id="e").execute()
+        assert ran == []
+        assert "missing required argument(s) command" in absent.content
+
+    def test_shell_call_with_empty_command_is_an_error(self):
+        from gptme.tools.shell import get_shell_command
+
+        with pytest.raises(ValueError, match="`command` is empty"):
+            get_shell_command(None, None, {"command": " "})
+
+    @pytest.mark.parametrize("call_id", [None, "call-post-hook"])
+    @pytest.mark.parametrize("result_kind", ["empty", "single", "generator"])
+    def test_post_hook_error_does_not_mark_successful_tool_failed(
+        self, monkeypatch, call_id, result_kind
+    ):
+        actual_output = Message("system", "actual output")
+
+        def generate():
+            yield actual_output
+
+        def execute(code, args, kwargs):
+            if result_kind == "generator":
+                return generate()
+            return actual_output if result_kind == "single" else None
+
+        def hook(hook_type, data):
+            if hook_type == HookType.TOOL_EXECUTE_POST:
+                raise RuntimeError("post hook broke")
+            return []
+
+        monkeypatch.setattr(
+            "gptme.tools.get_tool",
+            lambda name: ToolSpec(name="test_tool", desc="test", execute=execute),
+        )
+        monkeypatch.setattr("gptme.hooks.trigger_hook", hook)
+        streamed: list[Message] = []
+        yielded = list(
+            ToolUse("test_tool", [], None, call_id=call_id).execute(
+                on_result_message=streamed.append
+            )
+        )
+
+        assert "post hook broke" in yielded[-1].content
+        assert yielded[-1].metadata == {"tool": "test_tool"}
+        assert yielded[-1].call_id == (call_id if result_kind == "empty" else None)
+        assert streamed == ([] if result_kind == "empty" else [actual_output])
+
     def test_execute_adds_tool_provenance_to_identified_result(self, monkeypatch):
         actual_output = Message(
             "system",
@@ -1017,7 +1185,7 @@ class TestToolUseFormatting:
         )
 
         assert yielded[0].call_id == "call-1"
-        assert yielded[0].metadata == {"tool": "test_tool"}
+        assert yielded[0].metadata == {"tool": "test_tool", "tool_status": "failed"}
         assert "boom" in yielded[0].content
 
     def test_execute_on_result_message_streams_generator_progressively(
@@ -1269,6 +1437,22 @@ tool_b = ToolSpec(name="tool_b", desc="Second")
         assert "tool_a" in names
         assert "tool_b" in names
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("x = 1\ny = (\n", r"SyntaxError: .*line 2"),
+            (
+                "x = 1\nimport nosuchdep_xyz\n",
+                r"No module named 'nosuchdep_xyz' \(line 2\)",
+            ),
+        ],
+    )
+    def test_broken_file_names_file_and_line(self, tmp_path, text, expected):
+        tool_file = tmp_path / "broken.py"
+        tool_file.write_text(text)
+        with pytest.raises(ValueError, match=rf"broken\.py: .*{expected}"):
+            load_from_file(tool_file)
+
 
 # ── set/get tool_format ────────────────────────────────────────────
 
@@ -1451,3 +1635,193 @@ class TestInitSingleTool:
         tool = ToolSpec(name="plain", desc="no init")
         result = _init_single_tool(tool)
         assert result is tool
+
+    def test_skip_unregisters_partial_hooks(self):
+        """on_error='skip' must unregister hooks registered before the failure."""
+        from typing import Any, cast
+
+        from gptme.hooks import clear_hooks, get_hooks
+        from gptme.tools import _init_single_tool
+
+        def good_hook(**kwargs: Any) -> None:
+            return None
+
+        clear_hooks()
+        tool = ToolSpec(
+            name="leaky",
+            desc="partial hooks",
+            hooks=cast(
+                Any,
+                {
+                    "good": ("session.start", good_hook, 0),
+                    "bad": None,
+                },
+            ),
+        )
+        result = _init_single_tool(tool, on_error="skip")
+        assert result is None
+        assert not any(h.name.startswith("leaky.") for h in get_hooks())
+
+    def test_skip_does_not_delete_preexisting_same_named_hook(self):
+        """init() failure must not unregister a hook this tool never registered."""
+        from typing import Any, cast
+
+        from gptme.hooks import HookType, clear_hooks, get_hooks, register_hook
+        from gptme.tools import _init_single_tool
+
+        def existing(**kwargs: Any) -> None:
+            return None
+
+        def boom() -> ToolSpec:
+            raise RuntimeError("init failed")
+
+        clear_hooks()
+        register_hook(
+            "shared.good",
+            HookType.SESSION_START,
+            existing,  # type: ignore[call-overload]
+        )
+        tool = ToolSpec(
+            name="shared",
+            desc="same hook names",
+            init=boom,
+            hooks=cast(Any, {"good": ("session.start", existing, 0)}),
+        )
+        result = _init_single_tool(tool, on_error="skip")
+        assert result is None
+        assert any(h.name == "shared.good" for h in get_hooks())
+
+
+# ── TOOL_EXECUTE_PRE denial (central policy seam) ─────────────────
+
+
+class TestToolExecutePreDeny:
+    """A TOOL_EXECUTE_PRE hook can prevent a call from running.
+
+    The seam is central, so it covers tools that never reach TOOL_CONFIRM
+    (``gh``, ``browser``, ``convert``) without per-tool wiring.
+    """
+
+    def test_denial_prevents_execution_and_skips_post_hook(self, monkeypatch):
+        ran: list[tuple] = []
+        actual_output = Message("system", "actual output")
+
+        def execute(code, args, kwargs):
+            ran.append((code, args, kwargs))
+            yield actual_output
+
+        fake_tool = ToolSpec(name="test_tool", desc="test", execute=execute)
+
+        def fake_trigger_hook(hook_type, data):
+            if hook_type == HookType.TOOL_EXECUTE_PRE:
+                data.deny("blocked by policy")
+                return [Message("system", "pre hook")]
+            if hook_type == HookType.TOOL_EXECUTE_POST:
+                return [Message("system", "post hook")]
+            return []
+
+        monkeypatch.setattr("gptme.tools.get_tool", lambda name: fake_tool)
+        monkeypatch.setattr("gptme.hooks.trigger_hook", fake_trigger_hook)
+
+        yielded = list(ToolUse("test_tool", [], None, start=0).execute())
+
+        assert ran == [], "denied tool must not execute"
+        contents = [msg.content for msg in yielded]
+        assert any("blocked by policy" in c for c in contents)
+        assert "actual output" not in contents
+        assert "post hook" not in contents, "a denied call has no post hook"
+
+    def test_denial_callback_error_preserves_original_failure(self, monkeypatch):
+        def execute(code, args, kwargs):
+            pytest.fail("denied tool must not execute")
+
+        def deny(hook_type, data):
+            assert hook_type == HookType.TOOL_EXECUTE_PRE
+            data.deny("blocked by policy")
+            return []
+
+        def disconnected(message):
+            raise RuntimeError("stream disconnected")
+
+        monkeypatch.setattr(
+            "gptme.tools.get_tool",
+            lambda name: ToolSpec(name="test_tool", desc="test", execute=execute),
+        )
+        monkeypatch.setattr("gptme.hooks.trigger_hook", deny)
+        results = list(
+            ToolUse("test_tool", [], None, call_id="call-denied").execute(
+                on_result_message=disconnected
+            )
+        )
+        assert len(results) == 1
+        assert results[0].content == (
+            "Error executing tool 'test_tool': stream disconnected"
+        )
+        assert results[0].call_id == "call-denied"
+
+    @pytest.mark.parametrize("reason", ["", "   ", "\n\t"])
+    def test_denial_without_reason_still_blocks(self, monkeypatch, reason):
+        ran: list[tuple] = []
+
+        def execute(code, args, kwargs):
+            ran.append((code, args, kwargs))
+            yield Message("system", "ran")
+
+        fake_tool = ToolSpec(name="test_tool", desc="test", execute=execute)
+        monkeypatch.setattr("gptme.tools.get_tool", lambda name: fake_tool)
+
+        def deny(hook_type, data):
+            if hook_type == HookType.TOOL_EXECUTE_PRE:
+                data.deny(reason)
+            return []
+
+        monkeypatch.setattr("gptme.hooks.trigger_hook", deny)
+
+        yielded = list(ToolUse("test_tool", [], None, start=0).execute())
+
+        assert ran == []
+        assert [msg.content for msg in yielded] == [
+            "Tool execution denied: Denied by policy"
+        ]
+
+    def test_pre_hook_without_denial_does_not_block(self, monkeypatch):
+        ran: list[tuple] = []
+
+        def execute(code, args, kwargs):
+            ran.append((code, args, kwargs))
+            yield Message("system", "ran")
+
+        fake_tool = ToolSpec(name="test_tool", desc="test", execute=execute)
+        monkeypatch.setattr("gptme.tools.get_tool", lambda name: fake_tool)
+        monkeypatch.setattr(
+            "gptme.hooks.trigger_hook",
+            lambda hook_type, data: (
+                [Message("system", "observed")]
+                if hook_type == HookType.TOOL_EXECUTE_PRE
+                else []
+            ),
+        )
+
+        yielded = list(ToolUse("test_tool", [], None, start=0).execute())
+
+        assert len(ran) == 1
+        assert [msg.content for msg in yielded] == ["observed", "ran"]
+
+    def test_real_registry_hook_denies_real_tool(self, tmp_path: Path):
+        from gptme.hooks import clear_hooks, register_hook
+
+        target = tmp_path / "denied.txt"
+        clear_hooks()
+
+        def deny_all(data):
+            data.deny("test policy")
+            return []
+
+        register_hook("test.deny", HookType.TOOL_EXECUTE_PRE, deny_all)
+        try:
+            yielded = list(ToolUse("shell", [], f"touch {target}", start=0).execute())
+        finally:
+            clear_hooks()
+
+        assert not target.exists(), "the shell command must not have run"
+        assert any("test policy" in msg.content for msg in yielded)

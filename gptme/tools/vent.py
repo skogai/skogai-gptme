@@ -34,18 +34,23 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..hooks import HookType
 from ..message import Message
-from .base import ToolSpec
+from ..util.workspace import current_workspace
+from .base import (
+    Parameter,
+    ToolSpec,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from pathlib import Path
 
     from ..logmanager import LogManager
 
@@ -117,6 +122,12 @@ def execute_vent(
     kwargs: dict[str, str] | None,
 ) -> Message:
     """Append a friction entry to the ledger."""
+    if code is None and kwargs:
+        # Native tool calls: rebuild the block form so the owner tag is parsed
+        # (and validated) by the same path as a Markdown vent block.
+        code = kwargs.get("message") or ""
+        if owner := kwargs.get("resolution_owner"):
+            code = f"{code}\nOwner: {owner}"
     if not code or not code.strip():
         return Message("system", "vent: no message — nothing recorded.", quiet=True)
 
@@ -131,11 +142,21 @@ def execute_vent(
     if not message:
         return Message("system", "vent: no message — nothing recorded.", quiet=True)
 
+    from ..llm.models import get_default_model
+
     entry: dict[str, str] = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "workspace": str(Path.cwd()),
+        "workspace": str(current_workspace()),
         "message": message,
+        "harness": "gptme",
     }
+    # Launchers supply the session-record identity; manual runs stay unattributed.
+    for key in ("GPTME_SESSION_ID", "AGENT_SESSION_ID", "BOB_SESSION_ID"):
+        if session_id := os.environ.get(key, "").strip():
+            entry["session_id"] = session_id
+            break
+    if model := get_default_model():
+        entry["model"] = model.full
     if resolution_owner:
         entry["resolution_owner"] = resolution_owner
 
@@ -185,6 +206,20 @@ Owner: self
 """.strip(),
     execute=execute_vent,
     block_types=["vent"],
+    parameters=[
+        Parameter(
+            name="message",
+            type="string",
+            description="What you are trying to do and what is blocking you",
+            required=True,
+        ),
+        Parameter(
+            name="resolution_owner",
+            type="string",
+            description="Optional: who/what would unblock it",
+            enum=list(VALID_OWNERS),
+        ),
+    ],
     available=True,
     hooks={
         "reset_vent_limit": (

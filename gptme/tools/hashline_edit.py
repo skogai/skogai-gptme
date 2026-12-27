@@ -42,7 +42,6 @@ edit is rejected with a clear error — no silent corruption.
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 import tempfile
@@ -51,9 +50,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from ..message import Message
+from ..util.context import md_codeblock
+from ..util.file_write import write_text_preserving_original
 from ..util.git_cmd import GIT_CMD
+from ..util.workspace import check_not_conversation_config, resolve_in_workspace
 from ._hashline_snapshot import lookup_snapshot, store_snapshot
-from .base import Parameter, ToolSpec, ToolUse
+from .base import (
+    Parameter,
+    ToolSpec,
+    ToolUse,
+    file_newline,
+    read_text_lf,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -77,6 +85,11 @@ class HashlineOp:
     text: str | None  # None for delete or for register-read ops (resolved before apply)
     register_name: str | None = None  # for CUT @name (capture) or PUT @name (paste)
     resolved_register_lines: list[str] | None = None
+    # Original line terminators of resolved_register_lines (parallel list).
+    resolved_register_endings: list[str | None] | None = None
+    # Parsed ``+`` content lines. ``text`` joins these with "\n", which cannot
+    # distinguish "no lines" from "one blank line"; the list can.
+    text_lines: list[str] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -116,9 +129,13 @@ def _parse_operations(code: str) -> tuple[str, str, list[HashlineOp]]:
 
     Raises :class:`ParseError` on any syntax problem.
     """
-    lines = code.splitlines()
-    if not lines:
+    if not code:
         raise ParseError("Empty edit block")
+    # Split on "\n" only: content lines may legitimately contain characters such
+    # as "\f" or "\x85" that str.splitlines() would treat as line breaks. CRLF
+    # block endings are normalized first so "+" lines don't keep a stray "\r";
+    # lone carriage returns inside content are kept.
+    lines = code.replace("\r\n", "\n").split("\n")
 
     # First line must be [PATH#TAG]
     m = _RE_HEADER.match(lines[0].strip())
@@ -172,8 +189,16 @@ def _parse_operations(code: str) -> tuple[str, str, list[HashlineOp]]:
             start, end = int(m.group(1)), int(m.group(2))
             if start > end:
                 raise ParseError(f"PUT range start {start} > end {end}")
-            i, text = _collect_content(lines, i + 1)
-            ops.append(HashlineOp(kind="replace", start=start, end=end, text=text))
+            i, text_lines = _collect_content(lines, i + 1)
+            ops.append(
+                HashlineOp(
+                    kind="replace",
+                    start=start,
+                    end=end,
+                    text="\n".join(text_lines),
+                    text_lines=text_lines,
+                )
+            )
             continue
 
         # Register-paste: PUT <N @name — insert register content before line N
@@ -189,8 +214,16 @@ def _parse_operations(code: str) -> tuple[str, str, list[HashlineOp]]:
 
         if m := _RE_PUT_BEFORE.match(line):
             n = int(m.group(1))
-            i, text = _collect_content(lines, i + 1)
-            ops.append(HashlineOp(kind="insert_before", start=n, end=n, text=text))
+            i, text_lines = _collect_content(lines, i + 1)
+            ops.append(
+                HashlineOp(
+                    kind="insert_before",
+                    start=n,
+                    end=n,
+                    text="\n".join(text_lines),
+                    text_lines=text_lines,
+                )
+            )
             continue
 
         # Register-paste: PUT >N @name — insert register content after line N
@@ -206,15 +239,31 @@ def _parse_operations(code: str) -> tuple[str, str, list[HashlineOp]]:
 
         if m := _RE_PUT_AFTER.match(line):
             n = int(m.group(1))
-            i, text = _collect_content(lines, i + 1)
-            ops.append(HashlineOp(kind="insert_after", start=n, end=n, text=text))
+            i, text_lines = _collect_content(lines, i + 1)
+            ops.append(
+                HashlineOp(
+                    kind="insert_after",
+                    start=n,
+                    end=n,
+                    text="\n".join(text_lines),
+                    text_lines=text_lines,
+                )
+            )
             continue
 
         if m := _RE_PUT_BLOCK.match(line):
             n = int(m.group(1))
-            i, text = _collect_content(lines, i + 1)
+            i, text_lines = _collect_content(lines, i + 1)
             # end=-1 is a sentinel; resolved against live file in _apply_operations
-            ops.append(HashlineOp(kind="block_replace", start=n, end=-1, text=text))
+            ops.append(
+                HashlineOp(
+                    kind="block_replace",
+                    start=n,
+                    end=-1,
+                    text="\n".join(text_lines),
+                    text_lines=text_lines,
+                )
+            )
             continue
 
         if line.strip() == "" or line.strip().startswith("#"):
@@ -240,10 +289,10 @@ def _is_op_header(line: str) -> bool:
     )
 
 
-def _collect_content(lines: list[str], start_idx: int) -> tuple[int, str]:
+def _collect_content(lines: list[str], start_idx: int) -> tuple[int, list[str]]:
     """Collect ``+``-prefixed content lines starting at *start_idx*.
 
-    Returns (next_index, collected_text).
+    Returns (next_index, collected_lines).
     """
     content_lines: list[str] = []
     i = start_idx
@@ -261,7 +310,7 @@ def _collect_content(lines: list[str], start_idx: int) -> tuple[int, str]:
             raise ParseError(
                 f"Expected '+'-prefixed content line or next operation, got: {line!r}"
             )
-    return i, "\n".join(content_lines)
+    return i, content_lines
 
 
 # ---------------------------------------------------------------------------
@@ -331,6 +380,89 @@ def _scan_line(line: str, open_quote: str | None = None) -> tuple[int, str | Non
     return depth, triple
 
 
+_RE_C_NOISE = re.compile(
+    r"\"(?:\\.|[^\"\\])*\""  # double-quoted string
+    r"|//.*"  # line comment
+    r"|/\*.*?\*/"  # single-line block comment
+)
+_RE_C_SINGLE_QUOTED = re.compile(r"'(?:\\.|[^'\\])*'")
+# Noise in a span of several lines. Strings stay on one line; a block comment may
+# cross lines, but only counts as one when it closes, so a lone `/*` is code.
+_RE_C_SPAN_NOISE = re.compile(
+    r"\"(?:\\.|[^\"\\\n])*\""  # double-quoted string
+    # One character between quotes, such as `'{'`. A Rust lifetime never closes
+    # with a quote, so this cannot eat code between two lifetimes.
+    r"|'(?:\\.|[^'\\\n])'"
+    # Single-quoted string. Not after `&` or `<`, where Rust writes lifetimes, and
+    # never across a brace, so two other lifetimes cannot swallow one.
+    r"|(?<![&<])'(?:\\.|[^'\\\n{}])*'"
+    r"|`(?:\\.|[^`\\\n])*`"  # single-line template literal
+    r"|//.*"  # line comment
+    r"|/\*.*?\*/"  # single-line block comment
+    # Multi-line block comment. The opener must start its line or follow one of
+    # `{;(),=` (spaces optional between). After an operator (`+ & | ? : } ] ! < > ^ % ~`),
+    # a number, or `return`/`else` it needs at least one space or tab before it, because
+    # those same characters end shell words: `${dir}/*`, `~/*` and `tmp1/*` are globs,
+    # while `x = a + /*` is a comment. Shell globs such as `dir/*` or `ls /*` do not
+    # start one, even when a later line holds a `*/` glob. Lexically a shell word and
+    # a C identifier look alike, so a comment after an identifier (`int x /*`) and an
+    # argument after a number (`du -d 1 /*`) are the price of that guard.
+    r"|(?:(?<![^\n{;(),=])[ \t]*"
+    r"|(?:(?<=[+&|?:}\]!<>^%~0-9])|(?<=\breturn)|(?<=\belse))[ \t]+)"
+    r"/\*(?s:.*?)\*/"
+)
+
+
+def _strip_c_noise(line: str, *, single_quotes: bool = False) -> str:
+    """Drop strings and comments from *line*, read as C-style code.
+
+    Single-quoted spans are dropped only on request, and only when the line has
+    an even number of unescaped ``'``: a JS string such as ``'done)'`` pairs up,
+    but Rust lifetimes (``fn f<'a>(&'a self)``) pair up too and would eat a ``(``
+    while keeping its ``)``. Brace-only callers therefore leave them alone.
+    """
+    text = _RE_C_NOISE.sub("", line)
+    if single_quotes and len(re.findall(r"(?<!\\)'", text)) % 2 == 0:
+        text = _RE_C_SINGLE_QUOTED.sub("", text)
+    return text
+
+
+def _c_bracket_delta(line: str) -> int:
+    """Net bracket depth change of *line* read as C-style code.
+
+    Strings and comments are dropped first (single-quoted spans too), so a ``}``
+    inside a comment or a ``//`` inside ``"https://"`` neither counts nor cuts
+    the line. Unlike :func:`_scan_line` this never carries state across lines;
+    it only sizes the clause that follows a ``}`` (``} else if (``).
+    """
+    text = _strip_c_noise(line, single_quotes=True)
+    return sum(text.count(c) for c in "([{") - sum(text.count(c) for c in ")]}")
+
+
+def _code_lines(lines: list[str]) -> list[str]:
+    """*lines* without strings and comments, one entry per input line."""
+    return _RE_C_SPAN_NOISE.sub(
+        lambda m: "\n" * m.group().count("\n"), "\n".join(lines)
+    ).split("\n")
+
+
+def _opens_c_brace(code: str) -> bool:
+    """True when the line of code leaves a ``{`` open."""
+    return code.count("{") > code.count("}")
+
+
+def _closes_header_brace(code: list[str]) -> bool:
+    """True when *code* (header through the current line) net-closes the header's ``{``.
+
+    Counts braces only, over the whole span, so an inner block's ``}`` leaves the
+    header's own brace open. Parentheses and quote pairing are what the
+    Python-oriented scan gets wrong, and a bare ``)`` line (a Rust
+    ``) -> &'a str`` header continuation) closes no brace.
+    """
+    text = "\n".join(code)
+    return "}" in code[-1] and text.count("{") <= text.count("}")
+
+
 def _resolve_block_end(file_lines: list[str], start: int) -> int:
     """Return the 1-indexed last line of the syntactic block starting at *start*.
 
@@ -365,9 +497,21 @@ def _resolve_block_end(file_lines: list[str], start: int) -> int:
     header_indent = len(header) - len(header.lstrip())
     python_compound = bool(_RE_PYTHON_COMPOUND_HEADER.match(header.lstrip()))
     bracket_depth, open_quote = _scan_line(header)
+    # Raw text first: a `//` inside a single-quoted string would cut the stripped one.
+    header_opens_brace = header.rstrip().endswith("{") or _strip_c_noise(
+        header
+    ).rstrip().endswith("{")
 
+    # Stripped to the end of the file so that a comment's closing `*/` is seen.
+    code = _code_lines(file_lines[start - 1 :])
     end = start
     i = start  # file_lines[start] is the line AFTER the header (0-indexed)
+    # Set once the bracket scan reached depth 0 on a line that genuinely closes
+    # more brackets than it opens (so `};` and `stmt; }` count): that brace is the
+    # header's own, so a later same-indent `}` belongs to an enclosing scope (e.g.
+    # an unindented C++ namespace body). A `}` inside a comment, or a balanced
+    # `{ ... }` the Python-oriented scan miscounted, does not count.
+    scan_closed_header = False
     while i < total:
         line = file_lines[i]
         if bracket_depth > 0 or open_quote is not None:
@@ -375,6 +519,15 @@ def _resolve_block_end(file_lines: list[str], start: int) -> int:
             # verbatim, indentation carries no meaning here.
             delta, open_quote = _scan_line(line, open_quote)
             bracket_depth += delta
+            # A later clause's `{` may follow a multi-line condition.
+            if _opens_c_brace(code[i - start + 1]):
+                scan_closed_header = False
+            if (
+                bracket_depth <= 0
+                and open_quote is None
+                and _closes_header_brace(code[: i - start + 2])
+            ):
+                scan_closed_header = True
             end = i + 1
             i += 1
             continue
@@ -391,11 +544,50 @@ def _resolve_block_end(file_lines: list[str], start: int) -> int:
         elif line.lstrip().startswith("#"):
             i += 1  # comments may separate continuation clauses
         elif (
+            header_opens_brace
+            and not scan_closed_header
+            and not code[i - start + 1].strip()
+            and not any(
+                c.startswith(header[:header_indent] + "}")
+                for c in code[1 : i - start + 1]
+            )
+        ):
+            # A line of a multi-line `/* ... */` comment before any `}` at the
+            # header's indent: code commented out there does not end the block.
+            # After such a `}` it does, or the indented lines of the next
+            # function's doc comment would join this block. Braces are not counted
+            # here: one inside a quoted string can keep the count open. Not once the
+            # bracket scan closed the header on a body line (`work(); }`).
+            i += 1
+        elif (
             python_compound
             and indent == header_indent
             and _RE_CONTINUATION_CLAUSE.match(line.lstrip())
         ):
             end = i + 1  # absorb the continuation clause header itself
+            # Continuation headers can span lines just like the initial header.
+            # Carry their lexical state into the same scan/EOF guard above.
+            bracket_depth, open_quote = _scan_line(line)
+            # A clause that opens its own brace gets its own closing `}`. A
+            # brace-less one does not: a later `}` belongs to an enclosing scope.
+            if _opens_c_brace(code[i - start + 1]):
+                scan_closed_header = False
+            i += 1
+        elif (
+            not scan_closed_header
+            and indent == header_indent
+            and header_opens_brace
+            and line.lstrip().startswith("}")
+        ):
+            # The closing brace of a brace header whose bracket count the
+            # Python-oriented scan got wrong, e.g. Rust lifetimes or a `}` in
+            # a `//` comment (gptme#6160). Leaving it out strands an orphan `}`.
+            end = i + 1
+            # `} else {` / `} else if (` opens the next clause: scan what follows
+            # the `}` so its body (and any multi-line header) is consumed too. A
+            # bare `}` closes the header's brace; an `else` may still follow.
+            bracket_depth, open_quote = _c_bracket_delta(line.lstrip()[1:]), None
+            scan_closed_header = bracket_depth <= 0
             i += 1
         else:
             break  # same or lower indent, not a continuation clause: block is complete
@@ -427,11 +619,17 @@ def _apply_operations(content: str, ops: list[HashlineOp]) -> str:
     1. Pre-scan: capture lines for all ``CUT @name`` ops (using ORIGINAL lines).
     2. Resolve: attach the captured lines to matching register PUT operations.
 
-    Raises :class:`ValueError` on out-of-range line references or a missing register.
+    Raises :class:`ValueError` on out-of-range line references, incompatible
+    overlapping mutations, or a missing register.
     """
-    had_trailing_newline = content.endswith("\n")
-    file_lines = content.splitlines()
+    # Line boundaries match str.splitlines() (and therefore the read tool's line
+    # numbers), but every original line keeps its own terminator. Rejoining with
+    # "\n" would turn untouched "\f", "\v", "\x85", lone "\r", ... into newlines.
+    file_lines, original_endings = _split_keep_endings(content)
     total = len(file_lines)
+    final_ending = original_endings[-1] if original_endings else ""
+    # None marks a line without an original terminator (new content).
+    endings: list[str | None] = list(original_endings)
 
     # Resolve block_replace ops to concrete replace ranges before validation/sorting
     step1: list[HashlineOp] = []
@@ -439,7 +637,13 @@ def _apply_operations(content: str, ops: list[HashlineOp]) -> str:
         if op.kind == "block_replace":
             end = _resolve_block_end(file_lines, op.start)
             step1.append(
-                HashlineOp(kind="replace", start=op.start, end=end, text=op.text)
+                HashlineOp(
+                    kind="replace",
+                    start=op.start,
+                    end=end,
+                    text=op.text,
+                    text_lines=op.text_lines,
+                )
             )
         else:
             step1.append(op)
@@ -447,6 +651,7 @@ def _apply_operations(content: str, ops: list[HashlineOp]) -> str:
 
     # Pre-scan: capture register content from CUT @name ops (original line numbers)
     registers: dict[str, list[str]] = {}
+    register_endings: dict[str, list[str | None]] = {}
     register_sources: dict[str, HashlineOp] = {}
     for op in ops:
         if op.kind == "delete" and op.register_name:
@@ -457,6 +662,7 @@ def _apply_operations(content: str, ops: list[HashlineOp]) -> str:
                 )
             s, e = op.start - 1, op.end  # 0-indexed slice
             registers[op.register_name] = file_lines[s:e]
+            register_endings[op.register_name] = endings[s:e]
             register_sources[op.register_name] = op
 
     # Resolve register-read ops by attaching the original captured line list.
@@ -467,7 +673,7 @@ def _apply_operations(content: str, ops: list[HashlineOp]) -> str:
             if reg not in registers:
                 raise ValueError(
                     f"Register @{reg} is not defined — "
-                    "add a 'CUT N.=M @{reg}' operation earlier in the same edit block"
+                    f"add a 'CUT N.=M @{reg}' operation earlier in the same edit block"
                 )
             source = register_sources[reg]
             if op.start <= source.end and source.start <= op.end:
@@ -483,6 +689,7 @@ def _apply_operations(content: str, ops: list[HashlineOp]) -> str:
                     end=op.end,
                     text=None,
                     resolved_register_lines=registers[reg],
+                    resolved_register_endings=register_endings[reg],
                 )
             )
         else:
@@ -490,8 +697,8 @@ def _apply_operations(content: str, ops: list[HashlineOp]) -> str:
     ops = step2
 
     # A register paste that shares its start coordinate with another operation
-    # has order-dependent semantics on the mutable line list. Preserve the
-    # existing behavior for same-coordinate ordinary edits.
+    # has order-dependent semantics on the mutable line list. Ordinary insertions
+    # are handled separately below; retain the stricter register contract.
     for register_put in (op for op in ops if op.resolved_register_lines is not None):
         if any(
             other is not register_put and other.start == register_put.start
@@ -532,33 +739,124 @@ def _apply_operations(content: str, ops: list[HashlineOp]) -> str:
         if op.end < 1 or op.end > total:
             raise ValueError(f"Line {op.end} out of range (file has {total} lines)")
 
-    # Apply bottom-up (highest line numbers first) to keep earlier indices stable
-    for op in sorted(ops, key=lambda o: o.start, reverse=True):
+    # All ranges are now concrete ORIGINAL coordinates, including block extents.
+    # Destructive ranges cannot intersect. Insertions use a gap between original
+    # lines: the outer boundaries survive, but a gap inside a range does not.
+    mutations = [op for op in ops if op.kind in ("replace", "delete")]
+    for i, mutation in enumerate(mutations):
+        for other in mutations[i + 1 :]:
+            if mutation.start <= other.end and other.start <= mutation.end:
+                raise ValueError(
+                    f"Mutation lines {mutation.start}-{mutation.end} overlap "
+                    f"{other.kind} lines {other.start}-{other.end}; "
+                    "use non-overlapping original ranges"
+                )
+        for insertion in ops:
+            if insertion.kind not in ("insert_before", "insert_after"):
+                continue
+            gap = (
+                insertion.start - 1
+                if insertion.kind == "insert_before"
+                else insertion.start
+            )
+            if mutation.start - 1 < gap < mutation.end:
+                raise ValueError(
+                    f"{insertion.kind} at line {insertion.start} overlaps "
+                    f"{mutation.kind} lines {mutation.start}-{mutation.end}; "
+                    "insert outside the range or at an outer boundary"
+                )
+
+    # At the same original line, insert AFTER first, mutate second, and insert
+    # BEFORE last. This preserves both outer boundaries even when replacement
+    # changes the line count. Stable sorting retains same-kind insertion order.
+    priority = {"insert_after": 1, "replace": 0, "delete": 0, "insert_before": -1}
+    for op in sorted(ops, key=lambda o: (o.start, priority[o.kind]), reverse=True):
         s = op.start - 1  # convert to 0-indexed
         e = op.end  # exclusive end for slicing
 
         if op.kind == "delete":
             del file_lines[s:e]
+            del endings[s:e]
             continue
 
-        new_lines = (
-            op.resolved_register_lines
-            if op.resolved_register_lines is not None
-            else op.text.splitlines()
-            if op.text
-            else []
-        )
+        new_endings: list[str | None]
+        if op.resolved_register_lines is not None:
+            new_lines = op.resolved_register_lines
+            new_endings = list(
+                op.resolved_register_endings
+                if op.resolved_register_endings is not None
+                else [None] * len(new_lines)
+            )
+        else:
+            if op.text_lines is not None:
+                new_lines = op.text_lines
+            else:
+                new_lines = op.text.split("\n") if op.text else []
+            new_endings = [None] * len(new_lines)
         if op.kind == "replace":
+            replaced_endings = endings[s:e]
             file_lines[s:e] = new_lines
+            endings[s:e] = new_endings
+            # New content inherits the terminator of the line it replaces. Without
+            # this, replacing the last of a CR/FF-terminated run would substitute
+            # "\n" at join time and silently change the file's physical structure
+            # (e.g. turning a lone "\r" inside a string literal into "\n").
+            if (
+                new_lines
+                and new_lines[-1] != ""
+                and new_endings[-1] is None
+                and replaced_endings
+            ):
+                endings[s + len(new_lines) - 1] = replaced_endings[-1]
         elif op.kind == "insert_before":
             file_lines[s:s] = new_lines
+            endings[s:s] = new_endings
         elif op.kind == "insert_after":
             file_lines[e:e] = new_lines
+            endings[e:e] = new_endings
 
-    result = "\n".join(file_lines)
-    if had_trailing_newline:
-        result += "\n"
-    return result
+    if not file_lines:
+        # Deleting every line (including a file whose only line is blank) leaves
+        # no content at all, not a lone newline.
+        return ""
+    parts: list[str] = []
+    last = len(file_lines) - 1
+    for idx, (line, ending) in enumerate(zip(file_lines, endings, strict=True)):
+        if idx == last:
+            # An originally unterminated file stays unterminated. Otherwise a
+            # surviving or moved line keeps its own separator ("a\fb\n" minus
+            # "b" is "a\f"); new content takes the file's final terminator.
+            parts.append(line + (ending or final_ending if final_ending else ""))
+        else:
+            # New lines, and an unterminated last line that is no longer last,
+            # get "\n".
+            parts.append(line + (ending or "\n"))
+    # Adjacent CR and LF from distinct logical lines become one CRLF break.
+    # Reject rather than rewrite an untouched separator or lose a blank line
+    # in the LF representation of the edited file.
+    if any(
+        left.endswith("\r") and right.startswith("\n")
+        for left, right in zip(parts, parts[1:])
+    ):
+        raise ValueError(
+            "Edit would collapse separate line endings into CRLF; "
+            "include the preceding line in the replacement with explicit line breaks"
+        )
+    return "".join(parts)
+
+
+def _split_keep_endings(content: str) -> tuple[list[str], list[str]]:
+    """Split like ``str.splitlines()``, returning bodies and their terminators.
+
+    The terminator of an unterminated last line is ``""``.
+    """
+    bodies: list[str] = []
+    endings: list[str] = []
+    for raw in content.splitlines(keepends=True):
+        body = raw.splitlines()[0]
+        bodies.append(body)
+        endings.append(raw[len(body) :])
+    return bodies, endings
 
 
 # ---------------------------------------------------------------------------
@@ -626,6 +924,15 @@ New content lines are prefixed with ``+``.  An empty line ends a content block.
 CUT (with or without a register) has no content block.  Register-paste operations
 (``PUT ... @r``) also have no content block.  Line numbers reference the version
 shown by ``read``.
+
+Destructive ranges (PUT replacements and CUT deletions, including resolved block
+replacements) must not overlap; even a shared endpoint is rejected before
+confirmation or writing. Ordinary insertions may sit at either outer boundary:
+``PUT <N:`` before a range starting at N, or ``PUT >M:`` after a range ending at M.
+Insertions strictly inside a destructive range are rejected. Boundary insertion
+placement does not depend on operation order. Multiple same-kind insertions at
+one coordinate retain their existing bottom-up application order. Register PUTs
+retain the stricter destination checks described above.
 
 ### Example
 
@@ -732,13 +1039,25 @@ def _try_3way_merge(
     try:
         with (
             tempfile.NamedTemporaryFile(
-                mode="w", suffix=".ours", delete=False, encoding="utf-8"
+                mode="w",
+                suffix=".ours",
+                delete=False,
+                encoding="utf-8",
+                newline="",
             ) as f_ours,
             tempfile.NamedTemporaryFile(
-                mode="w", suffix=".base", delete=False, encoding="utf-8"
+                mode="w",
+                suffix=".base",
+                delete=False,
+                encoding="utf-8",
+                newline="",
             ) as f_base,
             tempfile.NamedTemporaryFile(
-                mode="w", suffix=".theirs", delete=False, encoding="utf-8"
+                mode="w",
+                suffix=".theirs",
+                delete=False,
+                encoding="utf-8",
+                newline="",
             ) as f_theirs,
         ):
             # Capture paths before writes so the finally block can clean up even
@@ -767,16 +1086,18 @@ def _try_3way_merge(
                 base_path,
                 theirs_path,
             ],
+            # Bytes, not text=True: universal-newline decoding would turn lone
+            # carriage returns in untouched lines into line feeds.
             capture_output=True,
-            text=True,
-            encoding="utf-8",
             check=False,
         )
+        merged = result.stdout.decode("utf-8")
+        stderr = result.stderr.decode("utf-8", errors="replace")
         had_conflicts = 0 < result.returncode <= 127
         if (
             result.returncode < 0
             or result.returncode > 127
-            or (result.returncode != 0 and not result.stdout.strip())
+            or (result.returncode != 0 and not merged.strip())
         ):
             # returncode < 0   → process killed by signal (OOM, SIGKILL, etc.)
             # returncode > 127 → git operational error.
@@ -786,9 +1107,9 @@ def _try_3way_merge(
             # stderr presence alone is NOT a reliable indicator of operational failure.
             raise ValueError(
                 f"git merge-file failed (exit {result.returncode}): "
-                + (result.stderr.strip() or "no diagnostic available")
+                + (stderr.strip() or "no diagnostic available")
             )
-        return result.stdout, had_conflicts
+        return merged, had_conflicts
     except FileNotFoundError as e:
         raise ValueError(
             "git not found — cannot attempt 3-way merge recovery; "
@@ -815,8 +1136,15 @@ def execute_hashline_edit(
         yield Message("system", "hashline_edit: no path provided")
         return
 
-    body = (code or "").strip()
-    if not body:
+    if code is None and kwargs:
+        code = kwargs.get("edit")
+    # Trim leading whitespace/blank lines and trailing line breaks, but keep
+    # trailing spaces on the final content line: they may be significant (e.g.
+    # Markdown hard line breaks or string literals).
+    body = (code or "").lstrip()
+    if body:
+        body = body.rstrip("\r\n")
+    if not body.strip():
         yield Message("system", "hashline_edit: empty edit block")
         return
 
@@ -832,7 +1160,12 @@ def execute_hashline_edit(
         return
 
     # Resolve and read the actual file
-    resolved = path.expanduser().resolve()
+    resolved = resolve_in_workspace(path)
+    try:
+        check_not_conversation_config(resolved)
+    except ValueError as e:
+        yield Message("system", f"hashline_edit: {e}")
+        return
     if not resolved.exists():
         yield Message("system", f"hashline_edit: file not found: {resolved}")
         return
@@ -841,7 +1174,7 @@ def execute_hashline_edit(
         return
 
     try:
-        live_content = resolved.read_text(encoding="utf-8")
+        live_content = read_text_lf(resolved)
     except (UnicodeDecodeError, PermissionError, OSError) as e:
         yield Message("system", f"hashline_edit: cannot read file: {e}")
         return
@@ -892,7 +1225,7 @@ def execute_hashline_edit(
                 "system",
                 f"hashline_edit: file has changed since snapshot was captured for {resolved}. "
                 "Automatic 3-way merge produced conflicts:\n\n"
-                f"```\n{updated}\n```\n\n"
+                f"{md_codeblock('', updated)}\n\n"
                 "Resolve the conflicts manually, then call `read` to capture a fresh snapshot.",
             )
             return
@@ -924,46 +1257,49 @@ def execute_hashline_edit(
         confirm_result.action == ConfirmAction.EDIT
         and confirm_result.edited_content is not None
     ):
-        updated = confirm_result.edited_content
+        edited = confirm_result.edited_content
+        if "\r\n" in updated:
+            # A CRLF-only edit of a mixed preview is ambiguous: its CRs could
+            # be editor separators rather than file content. Do not double them.
+            edited_lines = edited.split("\n")[:-1]
+            if (
+                edited != updated
+                and edited_lines
+                and all(line.endswith("\r") for line in edited_lines)
+            ):
+                yield Message(
+                    "system",
+                    "hashline_edit: edited preview uses ambiguous CRLF line endings; "
+                    "no changes written. Retry with the preview's original line endings.",
+                )
+                return
+            updated = edited
+        else:
+            updated = edited.replace("\r\n", "\n")
 
-    # For merge-recovered edits, re-read the file right before writing to guard
-    # against concurrent changes that arrived during the confirmation dialog.
-    # This applies regardless of whether the user edited the proposed content —
-    # the live file could have changed while the confirmation dialog was open.
-    if merge_recovered:
-        try:
-            post_confirm_content = resolved.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, PermissionError, OSError) as e:
-            yield Message(
-                "system", f"hashline_edit: cannot re-read file before write: {e}"
-            )
-            return
-        if post_confirm_content != live_content:
-            yield Message(
-                "system",
-                f"hashline_edit: file changed again during confirmation for {resolved}. "
-                "Call `read` to get a fresh snapshot and retry.",
-            )
-            return
-
-    # Write result atomically: write to a temp file in the same directory,
-    # then rename into place.  os.replace() is a single POSIX syscall (rename(2))
-    # so readers always see either the old or the new content — never a partial
-    # write.  This closes the non-atomic write window noted by the AI reviewer
-    # (the check→write TOCTOU window above is inherent to file I/O without
-    # OS-level locking and is not specific to this path).
+    # Re-read before every write: ordinary and merge-recovered targets can both
+    # change while confirmation is open, including when the user edits the preview.
     try:
-        tmp_fd, tmp_name = tempfile.mkstemp(
-            dir=resolved.parent, prefix=".gptme_hashline_", suffix=".tmp"
+        post_confirm_content = read_text_lf(resolved)
+    except (UnicodeDecodeError, PermissionError, OSError) as e:
+        yield Message("system", f"hashline_edit: cannot re-read file before write: {e}")
+        return
+    if post_confirm_content != live_content:
+        yield Message(
+            "system",
+            f"hashline_edit: file changed again during confirmation for {resolved}. "
+            "Call `read` to get a fresh snapshot and retry.",
         )
-        try:
-            with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-                fh.write(updated)
-        except Exception:
-            os.unlink(tmp_name)
-            raise
-        os.replace(tmp_name, resolved)
-    except (PermissionError, OSError) as e:
+        return
+
+    # Write via the shared atomic writer (stage beside the target, then
+    # os.replace), keeping the file's line endings. Like patch/save, it refuses
+    # hard-linked targets instead of silently splitting them from their aliases.
+    # Expand LF to the target ending without stripping content CRs.
+    try:
+        newline = file_newline(resolved)
+        write_text_preserving_original(resolved, updated, newline=newline)
+    except (UnicodeEncodeError, ValueError, OSError) as e:
         yield Message("system", f"hashline_edit: write failed: {e}")
         return
 

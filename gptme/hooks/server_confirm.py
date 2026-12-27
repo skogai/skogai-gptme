@@ -34,11 +34,20 @@ current_conversation_id: ContextVar[str | None] = ContextVar(
 current_session_id: ContextVar[str | None] = ContextVar(
     "current_session_id", default=None
 )
+# The server binds the branch alongside the session before starting a worker.
+# It remains stable even if a nested operation loads another conversation log.
+current_server_branch: ContextVar[str | None] = ContextVar(
+    "current_server_branch", default=None
+)
 
 if TYPE_CHECKING:
     from ..tools.base import ToolUse
 
 logger = logging.getLogger(__name__)
+
+# How long the hook blocks waiting for a client decision. Kept as a module
+# constant so tests can shrink it instead of waiting an hour.
+PENDING_WAIT_TIMEOUT_S = 3600.0
 
 
 @dataclass
@@ -158,11 +167,30 @@ def server_confirm_hook(
 
     try:
         # Import SessionManager and event types for SSE events
-        from ..server.api_v2_common import ToolPendingEvent
+        from ..server.api_v2_common import (
+            ToolPendingEvent,
+            ToolUseDict,
+            tool_edit_refusal,
+        )
         from ..server.api_v2_sessions import SessionManager
 
         # Create pending confirmation
         pending = register_pending(tool_id, tool_use, preview)
+
+        tooluse: ToolUseDict = {
+            "tool": tool_use.tool,
+            "args": tool_use.args or [],
+            # The resolved preview (e.g. shell's command) takes precedence.
+            "content": preview or tool_use.preview_content or "",
+            "editable": tool_edit_refusal(tool_use) is None,
+        }
+        # Native (tool-format) calls carry their arguments, including a
+        # save/patch destination path, only in kwargs; the client needs them
+        # to show what will run and to know the call cannot be edited.
+        if tool_use.kwargs is not None:
+            tooluse["kwargs"] = tool_use.kwargs
+        if tool_use.confirmation_header is not None:
+            tooluse["confirmation_header"] = tool_use.confirmation_header
 
         # Emit SSE event to notify client
         SessionManager.add_event(
@@ -170,26 +198,29 @@ def server_confirm_hook(
             ToolPendingEvent(
                 type="tool_pending",
                 tool_id=tool_id,
-                tooluse={
-                    "tool": tool_use.tool,
-                    "args": tool_use.args or [],
-                    "content": tool_use.content or "",
-                },
+                tooluse=tooluse,
                 auto_confirm=False,
             ),
         )
 
         logger.debug(f"Server confirmation hook: emitted SSE event for tool {tool_id}")
 
+        # Notify out-of-band sinks that the agent is about to block on the human.
+        from .types import emit_turn_blocked
+
+        emit_turn_blocked(
+            "confirmation",
+            f"Approve {tool_use.tool} execution",
+            tool=tool_use.tool,
+        )
+
         # Wait for resolution (with timeout to prevent infinite blocking)
-        if not pending.event.wait(timeout=3600):  # 1 hour timeout
+        if not pending.event.wait(timeout=PENDING_WAIT_TIMEOUT_S):
             logger.warning(f"Server confirmation timed out for tool {tool_id}")
-            remove_pending(tool_id)
             return ConfirmationResult.skip("Confirmation timed out")
 
         # Get the result
         result = pending.result
-        remove_pending(tool_id)
 
         if result is None:
             logger.error(f"Pending confirmation resolved but no result: {tool_id}")
@@ -208,6 +239,9 @@ def server_confirm_hook(
     except Exception as e:
         logger.exception(f"Error in server confirmation hook: {e}")
         return ConfirmationResult.skip(f"Error: {e}")
+    finally:
+        # Also remove entries abandoned by an SSE publication or wait failure.
+        remove_pending(tool_id)
 
 
 def register() -> None:

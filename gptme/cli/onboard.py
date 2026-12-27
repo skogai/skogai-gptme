@@ -9,19 +9,37 @@ Usage:
 import logging
 import os
 import sys
+import uuid
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import click
+import tomlkit
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
-from ..config import config_path
-from ..llm import list_available_providers
-from ..llm.models import MODELS, PROVIDERS, BuiltinProvider, get_recommended_model
-from ..llm.validate import OAUTH_PROVIDERS, PROVIDER_DOCS, validate_api_key
+from ..config import config_path, get_config, set_config_value
+from ..config.user import (
+    USER_CONFIG_SOURCE_LOCAL,
+    InvalidConfigError,
+    _config_write_lock,
+    _initial_config_data,
+    _load_config_doc,
+    _write_config_text,
+    get_default_model_source,
+    get_user_config_paths,
+)
+from ..credentials import STORED_CREDENTIALS_SOURCE, get_stored_api_key
+from ..util.stdio import allow_unencodable_stdout
+from ..util.terminal import set_env_hint
+
+# NOTE: gptme.llm (providers/models/validate) is imported inside the functions
+# that need it: it costs ~100+ ms and `gptme-onboard --help` does not use it.
+if TYPE_CHECKING:
+    from ..llm.models import BuiltinProvider
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -44,11 +62,15 @@ def _detect_providers() -> dict[str, tuple[bool, str | None]]:
     Detect which providers have API keys configured (in env or config file).
 
     Checks environment variables first, then falls back to the config file
-    for API keys stored in the ``[env]`` section or a model set in ``[chat]``.
+    for API keys stored in the ``[env]`` section and configured servers.
 
     Returns:
         Dict mapping provider name to (has_key, key_preview)
     """
+    from ..llm import list_available_providers
+    from ..llm.models.listing import get_configured_servers
+    from ..llm.validate import OAUTH_PROVIDERS
+
     results: dict[str, tuple[bool, str | None]] = {}
 
     # Check environment variables (highest priority, shows key preview)
@@ -68,12 +90,18 @@ def _detect_providers() -> dict[str, tuple[bool, str | None]]:
         for provider, source in list_available_providers():
             if provider in OAUTH_PROVIDERS:
                 results[provider] = (True, source)
+            elif (
+                source == STORED_CREDENTIALS_SOURCE
+                and not results.get(provider, (False,))[0]
+            ):
+                # Keys saved by `/account setup` live in credentials.toml.
+                results[provider] = (True, f"({STORED_CREDENTIALS_SOURCE})")
     except (OSError, ValueError) as e:
         logger.warning(
             "OAuth credential check failed: %s — run `gptme auth` to re-authenticate", e
         )
 
-    # Also check config file for API keys and configured model
+    # Also check config file for API keys and configured servers
     try:
         from ..config import get_config
 
@@ -91,12 +119,9 @@ def _detect_providers() -> dict[str, tuple[bool, str | None]]:
                     )
                     results[provider] = (True, f"{preview} (config)")
 
-        # Check if a model is already configured (implies provider is available)
-        model = (config.chat.model if config.chat else None) or config.get_env("MODEL")
-        if model and "/" in model:
-            provider_name = model.split("/")[0]
-            if provider_name in results and not results[provider_name][0]:
-                results[provider_name] = (True, f"(model: {model})")
+        # Servers that are ready by their address: local and [[providers]]
+        for server in get_configured_servers():
+            results.setdefault(server, (True, "(config)"))
     except Exception:
         pass  # Config not available yet — env var detection is sufficient
 
@@ -105,6 +130,22 @@ def _detect_providers() -> dict[str, tuple[bool, str | None]]:
 
 def _test_provider(provider: str) -> tuple[bool, str]:
     """Test if a provider is working (checks env vars and config file)."""
+    from ..llm import PROVIDER_API_KEYS, list_available_providers
+    from ..llm.models import PROVIDERS
+    from ..llm.models.listing import get_configured_servers
+    from ..llm.validate import (
+        OAUTH_PROVIDERS,
+        ApiKeyValidationStatus,
+        validate_api_key_status,
+    )
+
+    # Only these can be such a server. Reading the config for the others would stop
+    # setup on a broken file, before it offers to replace it.
+    if (
+        provider == "local" or provider not in PROVIDERS
+    ) and provider in get_configured_servers():
+        return True, "Server address found (not contacted during onboarding)"
+
     if provider in OAUTH_PROVIDERS:
         try:
             available = {name for name, _ in list_available_providers()}
@@ -119,13 +160,15 @@ def _test_provider(provider: str) -> tuple[bool, str]:
             return True, "OAuth credentials found (not validated during onboarding)"
         return False, f"Not authenticated (run gptme auth {provider})"
 
-    env_var = PROVIDER_ENV_VARS.get(provider)
-    if not env_var:
-        return False, f"Unknown provider: {provider}"
+    # Detection also lists any provider with a key in credentials.toml (e.g.
+    # moonshot), so look that key up before rejecting a provider as unknown.
+    env_var = PROVIDER_ENV_VARS.get(provider) or PROVIDER_API_KEYS.get(provider)
+    api_key: str | None = None
 
     # Check env var first, then config file
-    api_key = os.environ.get(env_var)
-    if not api_key:
+    if env_var:
+        api_key = os.environ.get(env_var)
+    if env_var and not api_key:
         try:
             from ..config import get_config
 
@@ -133,13 +176,26 @@ def _test_provider(provider: str) -> tuple[bool, str]:
         except Exception:
             pass
     if not api_key:
+        try:
+            api_key = get_stored_api_key(provider)
+        except (OSError, ValueError):
+            api_key = None
+    if not api_key:
+        if not env_var:
+            return False, f"Unknown provider: {provider}"
         return False, f"No API key found (set {env_var})"
 
-    return validate_api_key(api_key, provider)
+    status, message = validate_api_key_status(api_key, provider)
+    if status == ApiKeyValidationStatus.UNSUPPORTED:
+        return True, message or "API key found (not validated during onboarding)"
+    return status != ApiKeyValidationStatus.INVALID, message
 
 
 def _show_provider_status(providers: dict[str, tuple[bool, str | None]]) -> None:
     """Display provider status in a nice table."""
+    from ..llm.models import PROVIDERS
+    from ..llm.validate import PROVIDER_DOCS
+
     table = Table(title="API Provider Status")
     table.add_column("Provider", style="cyan")
     table.add_column("Status", style="green")
@@ -149,7 +205,9 @@ def _show_provider_status(providers: dict[str, tuple[bool, str | None]]) -> None
     # Show all builtin providers plus any additional (e.g. OAuth) providers
     # detected in `providers` that aren't in the builtin list, so a
     # configured OAuth provider isn't silently omitted from the table.
-    all_providers = list(PROVIDERS) + [p for p in providers if p not in PROVIDERS]
+    # The offline "mock" provider needs no setup and is not one to sign up for.
+    all_providers: list[str] = [p for p in PROVIDERS if p != "mock"]
+    all_providers += [p for p in providers if p not in PROVIDERS]
     for provider in all_providers:
         has_key, preview = providers.get(provider, (False, None))
         if has_key:
@@ -178,15 +236,21 @@ def _get_default_model(provider: str) -> str:
     Callers must treat an empty return as "no default available" and require
     the user to supply a full ``provider/model`` string explicitly.
     """
+    from ..llm.models import MODELS, PROVIDERS, get_recommended_model
+
     if provider in PROVIDERS:
         try:
-            rec = get_recommended_model(cast(BuiltinProvider, provider))
+            rec = get_recommended_model(cast("BuiltinProvider", provider))
             return f"{provider}/{rec}"
         except ValueError:
             pass
+    else:
+        for custom in get_config().user.providers:
+            if custom.name == provider and custom.default_model:
+                return f"{provider}/{custom.default_model}"
     # Fallback: first model in the static MODELS dict, if any.
     # MODELS keys are Literal types; cast provider str to avoid the mypy overload mismatch.
-    provider_models = list(MODELS.get(cast(BuiltinProvider, provider), {}).keys())
+    provider_models = list(MODELS.get(cast("BuiltinProvider", provider), {}).keys())
     if provider_models:
         return f"{provider}/{provider_models[0]}"
     # No default known — returning the bare provider name would produce an invalid
@@ -196,6 +260,8 @@ def _get_default_model(provider: str) -> str:
 
 def _select_provider(providers: dict[str, tuple[bool, str | None]]) -> str | None:
     """Let user select a provider from available ones."""
+    from ..llm.models import PROVIDERS, get_recommended_model
+
     available = [p for p, (has_key, _) in providers.items() if has_key]
 
     if not available:
@@ -207,7 +273,7 @@ def _select_provider(providers: dict[str, tuple[bool, str | None]]) -> str | Non
         # Cast to BuiltinProvider for type safety (we only support builtins here)
         if provider in PROVIDERS:
             try:
-                rec_model = get_recommended_model(cast(BuiltinProvider, provider))
+                rec_model = get_recommended_model(cast("BuiltinProvider", provider))
                 console.print(f"  {i}. {provider} (recommended: {rec_model})")
             except ValueError:
                 # Provider doesn't have a recommended model configured
@@ -239,16 +305,133 @@ def _select_provider(providers: dict[str, tuple[bool, str | None]]) -> str | Non
         console.print("[red]Invalid selection. Try again.[/red]")
 
 
-def _create_config(provider: str, model: str | None = None) -> Path:
-    """Create initial gptme configuration file."""
-    # Determine config path
+def _get_corrupt_config_paths() -> list[Path]:
+    """Identify unreadable user configs before asking permission to move them."""
+    corrupt_paths = []
+    for path in get_user_config_paths():
+        if not path.exists():
+            continue
+        try:
+            _load_config_doc(str(path))
+        except tomlkit.exceptions.TOMLKitError:
+            corrupt_paths.append(path)
+    return corrupt_paths
+
+
+def _back_up_corrupt_configs(paths: list[Path]) -> None:
+    """Move unparseable user config files aside so onboarding can rewrite them.
+
+    Onboarding used to offer to overwrite an existing config. Now that it saves
+    through the shared writer, a corrupt file must be removed first or the
+    writer (and ``get_config``) would keep failing on it.
+
+    Each move resolves the path first: a config symlinked from a dotfiles
+    checkout must be replaced at its target, not have the link itself moved.
+    Backups get a unique suffix so a second incident cannot erase the copy
+    saved by the first.
+    """
+    for path in paths:
+        # Each file has its own sidecar lock. In particular, locking only the
+        # main config would not exclude a concurrent config.local.toml save.
+        with _config_write_lock(path):
+            if not path.exists():
+                continue
+            target = path.resolve()
+            try:
+                _load_config_doc(str(target))
+            except tomlkit.exceptions.TOMLKitError:
+                backup = target.with_name(
+                    f"{target.name}.corrupt-{uuid.uuid4().hex[:8]}"
+                )
+                target.replace(backup)
+                # A symlinked config must keep resolving: recreate the file at
+                # the link's target, or the wizard would skip the dangling link
+                # and write the other config, silently losing the local override.
+                # Give it the content a missing config would be created with: an
+                # empty file parses as an empty document, so the rewrite would
+                # keep only [models] where a plain corrupt file gets the full
+                # defaults. The shared writer also keeps config.local.toml 0600.
+                if path.is_symlink():
+                    _write_config_text(
+                        path,
+                        tomlkit.dumps(_initial_config_data(str(path))),
+                        exclusive=True,
+                    )
+                console.print(f"[yellow]Moved corrupt config to: {backup}[/yellow]")
+
+
+def _config_sets_non_table_models(path: Path) -> bool:
+    """True when a user config sets ``models`` to something but a table.
+
+    In ``config.local.toml`` a scalar or array ``models`` key replaces the whole
+    ``[models]`` table on merge, so a default saved to ``config.toml`` is
+    discarded on the next load while onboarding still reports success. In
+    ``config.toml`` itself the writer cannot add ``models.default`` under it.
+    """
+    if not path.exists():
+        return False
+    try:
+        models = _load_config_doc(str(path)).unwrap().get("models")
+    except tomlkit.exceptions.TOMLKitError:
+        return False
+    return models is not None and not isinstance(models, dict)
+
+
+def _report_still_invalid(error: ValueError) -> None:
+    """Say what is left to fix after the corrupt files moved to their backups."""
+    console.print(
+        f"\n[red]The user config is still invalid: {escape(str(error))}[/red]"
+    )
+    console.print(
+        "Fix that setting and re-run onboarding. "
+        "The moved files are kept in the backups listed above.",
+        markup=False,
+    )
+
+
+def _refuse_non_table_models(path: Path, shadows_main: bool) -> None:
+    console.print(f"\n[red]{path} sets `models` to a value that is not a table.[/red]")
+    if shadows_main:
+        reason = (
+            "It replaces the whole [models] table from config.toml, so a default "
+            "saved there would be discarded."
+        )
+    else:
+        reason = "A default model cannot be saved under it."
+    console.print(
+        f"{reason} Fix that entry to a [models] table and re-run onboarding.",
+        markup=False,
+    )
+
+
+def _current_default_model() -> tuple[str | None, bool]:
+    """Return the user config's effective default model and whether it is local.
+
+    ``[models].default`` outranks the user config's ``[env].MODEL``, so a
+    default saved by onboarding would silently shadow that variable. Count it
+    as the current default so the replacement is confirmed first.
+    """
+    user = get_config().user
+    current = user.models.default or user.env.get("MODEL") or None
+    in_local = get_default_model_source() == USER_CONFIG_SOURCE_LOCAL
+    return current, in_local
+
+
+def _create_config(provider: str, model: str | None = None) -> Path | None:
+    """Save the chosen default model to the gptme config file.
+
+    Writes ``[models] default`` (the key gptme reads) through the shared config
+    writer, so the rest of an existing config is kept as-is. Returns None if
+    the user declines a change, rather than reporting a successful save.
+    """
+    from ..llm.models import PROVIDERS, get_recommended_model
+
     conf_path = Path(config_path)
-    conf_path.parent.mkdir(parents=True, exist_ok=True)
 
     if model is None:
         if provider in PROVIDERS:
             try:
-                rec_model = get_recommended_model(cast(BuiltinProvider, provider))
+                rec_model = get_recommended_model(cast("BuiltinProvider", provider))
                 model = f"{provider}/{rec_model}"
             except ValueError:
                 # Provider doesn't have a recommended model configured
@@ -256,36 +439,74 @@ def _create_config(provider: str, model: str | None = None) -> Path:
         else:
             model = provider
 
-    # Create minimal TOML config
-    config_content = f"""# gptme configuration
-# Generated by gptme onboard
-# See: https://gptme.org/docs/config.html
-
-[chat]
-model = "{model}"
-
-# Uncomment to set default tools:
-# tools = ["shell", "python", "browser"]
-
-# Uncomment to enable auto-save:
-# auto_save = true
-"""
-
-    # Check if config already exists
-    if conf_path.exists():
-        console.print(f"\n[yellow]Config already exists at: {conf_path}[/yellow]")
-        if not Confirm.ask("Overwrite existing config?"):
+    try:
+        current, in_local = _current_default_model()
+    except tomlkit.exceptions.TOMLKitError:
+        corrupt_paths = _get_corrupt_config_paths()
+        if not corrupt_paths:
+            raise
+        console.print("\n[red]These user config files are not valid TOML:[/red]")
+        for path in corrupt_paths:
+            console.print(f"  {path}", markup=False)
+        console.print(
+            "[yellow]Recovery will move these files to backups. "
+            "Settings such as API keys must be restored from those backups.[/yellow]"
+        )
+        if not Confirm.ask("Back up these files and continue?", default=True):
             console.print("[dim]Skipping config creation.[/dim]")
-            return conf_path
+            return None
+        _back_up_corrupt_configs(corrupt_paths)
+        # Re-read what survived the backup. A valid config.local.toml may still
+        # set a default, and that must go through the same replacement
+        # confirmation as the non-corrupt path: the user only agreed to move
+        # the unparseable file aside, not to replace a default that was never
+        # corrupt.
+        try:
+            current, in_local = _current_default_model()
+        except InvalidConfigError as e:
+            # Also a TOMLKitError, but here the surviving config parses and is
+            # not a valid user config. Don't write into it.
+            _report_still_invalid(e)
+            return None
+        except tomlkit.exceptions.TOMLKitError:
+            current = None
+            in_local = False
+        except ValueError as e:
+            _report_still_invalid(e)
+            return None
 
-    conf_path.write_text(config_content)
-    console.print(f"\n[green]✅ Config created at: {conf_path}[/green]")
+    # config.local.toml overrides config.toml, so update it if it sets one.
+    # Use the startup loader, which also accepts legacy-encoded files.
+    main_path, local_path = get_user_config_paths()
+    # The local file is also the write target when it sets the default (or
+    # ``[env].MODEL``), so its own non-table ``models`` must be refused on that
+    # path too: the writer would otherwise raise after the user confirmed the
+    # replacement.
+    if _config_sets_non_table_models(local_path):
+        _refuse_non_table_models(local_path, shadows_main=True)
+        return None
+    if not in_local and _config_sets_non_table_models(main_path):
+        _refuse_non_table_models(main_path, shadows_main=False)
+        return None
+
+    if current and current != model:
+        console.print(f"\n[yellow]Default model already set: {current}[/yellow]")
+        if not Confirm.ask(f"Replace it with {model}?"):
+            console.print("[dim]Keeping the existing default model.[/dim]")
+            return None
+
+    if in_local:
+        conf_path = local_path
+    set_config_value("models.default", model, local=in_local)
+    console.print(f"\n[green]✅ Default model saved to: {conf_path}[/green]")
 
     return conf_path
 
 
 def _run_wizard(check_only: bool = False) -> int:
     """Run the onboarding wizard."""
+    from ..llm.validate import OAUTH_PROVIDERS
+
     console.print(
         Panel.fit(
             "[bold blue]gptme Onboarding Wizard[/bold blue]\n\n"
@@ -313,9 +534,9 @@ def _run_wizard(check_only: bool = False) -> int:
         )
         console.print("  [cyan]gptme-auth grok-subscription[/cyan]      # SuperGrok")
         console.print("\n[bold]Option 2[/bold] — set an API key:")
-        console.print("  export ANTHROPIC_API_KEY='sk-ant-...'")
-        console.print("  export OPENAI_API_KEY='sk-...'")
-        console.print("  export OPENROUTER_API_KEY='sk-or-...'")
+        console.print(f"  {set_env_hint('ANTHROPIC_API_KEY', 'sk-ant-...')}")
+        console.print(f"  {set_env_hint('OPENAI_API_KEY', 'sk-...')}")
+        console.print(f"  {set_env_hint('OPENROUTER_API_KEY', 'sk-or-...')}")
         console.print(
             "\nThen re-run [bold]gptme-onboard[/bold] or just start with [bold]gptme[/bold]."
         )
@@ -383,6 +604,11 @@ def _run_wizard(check_only: bool = False) -> int:
 
     # Create config
     config_created = _create_config(selected, model)
+    if config_created is None:
+        console.print(
+            "[yellow]Configuration was not changed; setup cancelled.[/yellow]"
+        )
+        return 1
 
     # Final summary
     console.print(
@@ -413,6 +639,7 @@ def main(check: bool = False, verbose: bool = False) -> None:
     - Create initial configuration
     - Test connectivity
     """
+    allow_unencodable_stdout()
     if verbose:
         logging.basicConfig(level=logging.DEBUG)
 

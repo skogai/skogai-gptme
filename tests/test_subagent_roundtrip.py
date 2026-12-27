@@ -156,7 +156,7 @@ class TestThreadModeCompletionRoundtrip:
 
         # The completion hook should have queued a notification
         assert not _completion_queue.empty()
-        agent_id, status, summary = _completion_queue.get_nowait()
+        _parent_logdir, agent_id, status, summary, *_ = _completion_queue.get_nowait()
         assert agent_id == "hook-test"
         assert status == "success"
 
@@ -180,7 +180,7 @@ class TestThreadModeCompletionRoundtrip:
             sa.thread.join(timeout=10)
 
         # Drain the hook — it should yield a system message
-        manager = MagicMock()
+        manager = MagicMock(logdir=sa.parent_logdir)
         messages = list(
             _subagent_completion_hook(manager, interactive=False, prompt_queue=None)
         )
@@ -188,6 +188,70 @@ class TestThreadModeCompletionRoundtrip:
         assert messages[0].role == "system"
         assert "hook-delivery" in messages[0].content
         assert "✅" in messages[0].content
+
+    def test_completion_notification_contains_full_report(self, monkeypatch, tmp_path):
+        """Completion delivery uses the same 2k report budget as subagent_wait."""
+        _setup_patches(monkeypatch, tmp_path)
+        report = "R" * 1500
+
+        def fast_thread(**kwargs):
+            _make_log_file(kwargs["logdir"], f"```complete\n{report}\n```")
+
+        monkeypatch.setattr(subagent_api._exec, "_create_subagent_thread", fast_thread)
+        subagent("full-report", "task")
+        with _subagents_lock:
+            sa = next(s for s in _subagents if s.agent_id == "full-report")
+        assert sa.thread is not None
+        sa.thread.join(timeout=10)
+
+        _parent_logdir, _agent_id, _status, summary, *_ = _completion_queue.get_nowait()
+        assert report in summary
+        assert len(summary) > 200
+
+    def test_completion_notification_carries_report_across_nudge(
+        self, monkeypatch, tmp_path
+    ):
+        """Report -> production completion nudge -> native complete reaches the parent."""
+        from gptme.logmanager import Log
+        from gptme.message import Message
+        from gptme.tools.complete import auto_reply_hook
+
+        _setup_patches(monkeypatch, tmp_path)
+        report = "Findings: the bug is in parser.py:42."
+        manager = MagicMock()
+        manager.log = Log([Message("user", "task"), Message("assistant", report)])
+        (nudge,) = list(auto_reply_hook(manager, interactive=False, prompt_queue=None))
+        assert isinstance(nudge, Message)
+
+        def fast_thread(**kwargs):
+            logdir = kwargs["logdir"]
+            logdir.mkdir(parents=True, exist_ok=True)
+            msgs = [
+                Message("user", "Task"),
+                Message("assistant", report),
+                nudge,
+                Message("assistant", "@complete(call_complete): {}"),
+            ]
+            (logdir / "conversation.jsonl").write_text(
+                "".join(json.dumps(m.to_dict()) + "\n" for m in msgs)
+            )
+
+        monkeypatch.setattr(subagent_api._exec, "_create_subagent_thread", fast_thread)
+        subagent("nudged-report", "task")
+        with _subagents_lock:
+            sa = next(s for s in _subagents if s.agent_id == "nudged-report")
+        assert sa.thread is not None
+        sa.thread.join(timeout=10)
+
+        notified = list(
+            _subagent_completion_hook(
+                MagicMock(logdir=sa.parent_logdir), interactive=False
+            )
+        )
+        assert len(notified) == 1
+        assert report in notified[0].content
+        assert "no summary provided" not in notified[0].content
+        assert report in subagent_wait("nudged-report", timeout=10)["result"]
 
     def test_result_stored_in_cache_for_subagent_wait(self, monkeypatch, tmp_path):
         """After thread completes, result is in _subagent_results for subagent_wait."""
@@ -252,7 +316,7 @@ class TestClarificationRoundtrip:
         if sa.thread:
             sa.thread.join(timeout=10)
 
-        manager = MagicMock()
+        manager = MagicMock(logdir=sa.parent_logdir)
         messages = list(
             _subagent_completion_hook(manager, interactive=False, prompt_queue=None)
         )

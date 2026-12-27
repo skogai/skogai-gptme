@@ -1,8 +1,15 @@
 """Tests for custom OpenAI-compatible providers configuration."""
 
+import logging
+import os
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from gptme.config import Config, ProviderConfig, UserConfig
+from gptme.config.user import get_user_config_runtime_path, load_user_config
 
 
 def test_provider_config_creation():
@@ -78,6 +85,283 @@ def test_backward_compatibility_local_provider():
     # This is tested in the init function with the existing elif branch
 
 
+def test_malformed_provider_entries_skipped_not_fatal():
+    """A malformed [[providers]] entry must not crash config loading.
+
+    Regression test: a provider missing a required field (name or base_url)
+    previously raised an unhandled TypeError from `_load_user_config`, which
+    crashed every gptme/gptme-util invocation (including `--help`) since
+    config loading happens eagerly at startup.
+    """
+    config_toml = """
+[[providers]]
+name = "missing-base-url"
+
+[[providers]]
+base_url = "http://localhost:9999/v1"
+
+[[providers]]
+name = "valid"
+base_url = "http://localhost:8000/v1"
+
+[env]
+"""
+    with tempfile.NamedTemporaryFile(
+        encoding="utf-8", mode="w", suffix=".toml", delete=False
+    ) as f:
+        f.write(config_toml)
+    try:
+        config = load_user_config(f.name)
+        # Only the valid entry should survive; malformed ones are skipped.
+        assert len(config.providers) == 1
+        assert config.providers[0].name == "valid"
+    finally:
+        os.remove(f.name)
+
+
+def test_non_dict_provider_entry_skipped_not_fatal():
+    """A non-table [[providers]] entry (e.g. a bare string) must not crash."""
+    config_toml = """
+providers = ["not-a-table"]
+
+[env]
+"""
+    with tempfile.NamedTemporaryFile(
+        encoding="utf-8", mode="w", suffix=".toml", delete=False
+    ) as f:
+        f.write(config_toml)
+    try:
+        config = load_user_config(f.name)
+        assert config.providers == []
+    finally:
+        os.remove(f.name)
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    ['"invalid"', "42", "true", '{ name = "bad" }', '["bad", 42, {}]'],
+)
+@pytest.mark.parametrize("runtime", [False, True])
+def test_malformed_main_providers_allow_local_overlay(
+    tmp_path: Path, caplog, malformed: str, runtime: bool
+) -> None:
+    main = tmp_path / "config.toml"
+    main.write_text(f"providers = {malformed}\n", encoding="utf-8")
+    (tmp_path / "config.local.toml").write_text(
+        '[[providers]]\nname = "local"\nbase_url = "http://localhost:8000/v1"\n',
+        encoding="utf-8",
+    )
+    if runtime:
+        get_user_config_runtime_path(str(main)).write_text("# defaults\n")
+
+    config = load_user_config(str(main))
+
+    assert [p.name for p in config.providers] == ["local"]
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ]
+    assert any("providers" in message for message in warnings)
+    assert all("runtime defaults" not in message for message in warnings)
+
+
+@pytest.mark.parametrize("runtime", [False, True])
+@pytest.mark.parametrize(
+    ("main_value", "local_value", "expected"),
+    [
+        ('"openai"', '"anthropic"', "anthropic"),
+        ('{ region = "old" }', '{ region = "new" }', {"region": "new"}),
+        ('["openai"]', '["anthropic"]', ["anthropic"]),
+    ],
+)
+def test_nested_plugin_providers_keep_normal_overlay_semantics(
+    tmp_path: Path,
+    runtime: bool,
+    main_value: str,
+    local_value: str,
+    expected: str | dict[str, str] | list[str],
+) -> None:
+    main = tmp_path / "config.toml"
+    main.write_text(f"[plugin.router]\nproviders = {main_value}\n", encoding="utf-8")
+    (tmp_path / "config.local.toml").write_text(
+        f"[plugin.router]\nproviders = {local_value}\n", encoding="utf-8"
+    )
+    if runtime:
+        get_user_config_runtime_path(str(main)).write_text(
+            '[plugin.router]\nproviders = "runtime"\n', encoding="utf-8"
+        )
+
+    config = load_user_config(str(main))
+
+    assert config.plugin["router"]["providers"] == expected
+
+
+@pytest.mark.parametrize("malformed", ['"invalid"', "42", '{ name = "bad" }'])
+def test_malformed_local_provider_container_keeps_main(
+    tmp_path: Path, caplog, malformed: str
+) -> None:
+    main = tmp_path / "config.toml"
+    main.write_text(
+        '[[providers]]\nname = "main"\nbase_url = "http://localhost:8000/v1"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "config.local.toml").write_text(f"providers = {malformed}\n")
+
+    assert [p.name for p in load_user_config(str(main)).providers] == ["main"]
+    assert "providers" in caplog.text
+
+
+@pytest.mark.parametrize("malformed", ['"invalid"', "42", '{ name = "bad" }'])
+def test_malformed_runtime_providers_are_not_repaired_by_local_overlay(
+    tmp_path: Path, malformed: str
+) -> None:
+    main = tmp_path / "config.toml"
+    main.write_text("# user\n")
+    runtime = get_user_config_runtime_path(str(main))
+    runtime.write_text(f"providers = {malformed}\n")
+    (tmp_path / "config.local.toml").write_text(
+        '[[providers]]\nname = "local"\nbase_url = "http://localhost:8000/v1"\n'
+    )
+
+    with pytest.raises(ValueError, match="providers.*should be a list") as exc_info:
+        load_user_config(str(main))
+    assert str(runtime) in str(exc_info.value)
+
+
+def test_local_provider_partial_override_and_malformed_override(tmp_path: Path) -> None:
+    main = tmp_path / "config.toml"
+    main.write_text(
+        '[[providers]]\nname = "keep"\nbase_url = "http://localhost:8000/v1"\n'
+        '[[providers]]\nname = "override"\nbase_url = "http://localhost:9000/v1"\n'
+    )
+    (tmp_path / "config.local.toml").write_text(
+        '[[providers]]\nname = "keep"\nunexpected_key = true\n'
+        '[[providers]]\nname = "override"\napi_key = "synthetic-key"\n'
+        '[[providers]]\nname = "new"\nbase_url = "http://localhost:7000/v1"\n'
+    )
+
+    providers = load_user_config(str(main)).providers
+    assert [p.name for p in providers] == ["keep", "override", "new"]
+    assert providers[0].base_url == "http://localhost:8000/v1"
+    assert providers[1].base_url == "http://localhost:9000/v1"
+    assert providers[1].api_key == "synthetic-key"
+
+
+def test_malformed_user_providers_skipped_with_empty_runtime_overlay(
+    tmp_path: Path,
+) -> None:
+    """A runtime overlay with no providers must not make user errors fatal."""
+    main = tmp_path / "config.toml"
+    main.write_text(
+        """
+[[providers]]
+name = "missing-base-url"
+
+[[providers]]
+name = "valid"
+base_url = "http://localhost:8000/v1"
+""",
+        encoding="utf-8",
+    )
+    get_user_config_runtime_path(str(main)).write_text(
+        "# runtime overlay, no providers\n", encoding="utf-8"
+    )
+
+    config = load_user_config(str(main))
+    assert [p.name for p in config.providers] == ["valid"]
+
+
+def test_malformed_user_provider_skipped_alongside_runtime_providers(
+    tmp_path: Path,
+) -> None:
+    """Valid runtime providers survive a malformed extra in user config."""
+    main = tmp_path / "config.toml"
+    main.write_text(
+        """
+[[providers]]
+name = "missing-base-url"
+
+[[providers]]
+name = "valid-user"
+base_url = "http://localhost:8000/v1"
+""",
+        encoding="utf-8",
+    )
+    get_user_config_runtime_path(str(main)).write_text(
+        """
+[[providers]]
+name = "runtime-ok"
+base_url = "http://localhost:9000/v1"
+""",
+        encoding="utf-8",
+    )
+
+    config = load_user_config(str(main))
+    names = [p.name for p in config.providers]
+    assert "missing-base-url" not in names
+    assert "runtime-ok" in names
+    assert "valid-user" in names
+
+
+def test_malformed_same_name_override_does_not_drop_runtime_provider(
+    tmp_path: Path,
+) -> None:
+    """A malformed user override of a runtime provider must not remove it.
+
+    Merge-by-name used to apply unexpected keys onto the runtime entry, after
+    which non-strict parse skipped the whole provider.
+    """
+    main = tmp_path / "config.toml"
+    main.write_text(
+        """
+[[providers]]
+name = "runtime-ok"
+unexpected_key = true
+""",
+        encoding="utf-8",
+    )
+    get_user_config_runtime_path(str(main)).write_text(
+        """
+[[providers]]
+name = "runtime-ok"
+base_url = "http://localhost:9000/v1"
+""",
+        encoding="utf-8",
+    )
+
+    config = load_user_config(str(main))
+    assert [p.name for p in config.providers] == ["runtime-ok"]
+    assert config.providers[0].base_url == "http://localhost:9000/v1"
+
+
+def test_valid_same_name_user_override_still_applies(tmp_path: Path) -> None:
+    """A well-formed same-name override still merges onto the runtime entry."""
+    main = tmp_path / "config.toml"
+    main.write_text(
+        """
+[[providers]]
+name = "runtime-ok"
+api_key = "user-secret"
+""",
+        encoding="utf-8",
+    )
+    get_user_config_runtime_path(str(main)).write_text(
+        """
+[[providers]]
+name = "runtime-ok"
+base_url = "http://localhost:9000/v1"
+""",
+        encoding="utf-8",
+    )
+
+    config = load_user_config(str(main))
+    assert len(config.providers) == 1
+    assert config.providers[0].name == "runtime-ok"
+    assert config.providers[0].base_url == "http://localhost:9000/v1"
+    assert config.providers[0].api_key == "user-secret"
+
+
 def test_custom_provider_supports_tools_api():
     """Test that custom providers support the tools API.
 
@@ -121,6 +405,53 @@ def test_custom_provider_supports_tools_api():
     assert result["type"] == "function"
     assert result["function"]["name"] == "test_tool"
     assert "parameters" in result["function"]
+
+
+def test_usage_cost_with_custom_provider_does_not_use_openai_pricing():
+    """A config-defined [[providers]] model must not be priced as OpenAI.
+
+    Regression test for https://github.com/gptme/gptme/issues/5918: usage
+    recording passed provider="openai", so an unpriced custom-provider model
+    was looked up as "openai/myllm/qwen3" and closest-matched an OpenAI model,
+    inventing a cost. Custom providers have no catalog prices, so the lookup
+    must use the qualified name and record 0.
+    """
+    from types import SimpleNamespace
+
+    from gptme.config import get_config, set_config
+    from gptme.llm.llm_openai import _record_usage
+    from gptme.util.cost_tracker import CostTracker
+
+    previous = get_config()
+    set_config(
+        Config(
+            user=UserConfig(
+                providers=[
+                    ProviderConfig(
+                        name="myllm",
+                        base_url="http://localhost:8000/v1",
+                    )
+                ]
+            )
+        )
+    )
+    usage = SimpleNamespace(
+        prompt_tokens=100_000,
+        completion_tokens=1_000,
+        total_tokens=101_000,
+    )
+    CostTracker.start_session("custom-provider-pricing")
+    try:
+        metadata = _record_usage(usage, "myllm/qwen3")
+    finally:
+        costs = CostTracker.end_session("custom-provider-pricing")
+        set_config(previous)
+
+    assert costs is not None
+    (entry,) = costs.entries
+    assert entry.cost == 0.0
+    assert metadata is not None
+    assert metadata.get("cost", 0.0) == 0.0
 
 
 # Example configuration that would be in gptme.toml:

@@ -17,6 +17,7 @@ from gptme.eval.agents import GPTMe
 from gptme.eval.run import execute
 from gptme.eval.suites.basic import tests
 from gptme.eval.types import EvalSpec
+from gptme.llm.models import get_recommended_model
 from gptme.prompts import prompt_gptme
 
 from .hybrid_optimizer import HybridOptimizer
@@ -62,11 +63,11 @@ class ModelNameMapper:
     def get_reflection_model(base_model: str) -> str:
         """Get a more powerful model for reflection tasks."""
         if base_model.startswith("anthropic/"):
-            return "claude-sonnet-4-5"
+            return "claude-sonnet-5-5"
         if base_model.startswith("openai/"):
-            return "gpt-5"
+            return get_recommended_model("openai")
         if "gemini" in base_model or base_model.startswith("google/"):
-            return "google/gemini-3-pro-preview"
+            return "gemini/gemini-4-neon"  # LiteLLM has no "google/" provider
         return ModelNameMapper.to_dspy_format(base_model)
 
 
@@ -255,12 +256,12 @@ class PromptOptimizer:
     Usage Example:
 
         optimizer = PromptOptimizer(
-            model="anthropic/claude-sonnet-4-5",
+            model="anthropic/claude-sonnet-5-5",
             optimizer_type="miprov2",
         )
 
     Args:
-        model: Base model for prompt execution (e.g., "anthropic/claude-sonnet-4-5")
+        model: Base model for prompt execution (e.g., "anthropic/claude-sonnet-5-5")
         optimizer_type: Optimization algorithm ("miprov2" or "gepa")
         max_demos: Maximum number of demonstration examples to include
         num_trials: Number of optimization trials to run

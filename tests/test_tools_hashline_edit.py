@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import stat
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -18,6 +21,7 @@ from gptme.tools._hashline_snapshot import (
     lookup_snapshot,
     store_snapshot,
 )
+from gptme.tools.base import ToolUse, read_text_lf
 from gptme.tools.hashline_edit import (
     HashlineOp,
     OperationKind,
@@ -28,7 +32,7 @@ from gptme.tools.hashline_edit import (
     execute_hashline_edit,
     tool,
 )
-from gptme.tools.read import execute_read
+from gptme.tools.read import _read_text_bounded, execute_read
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -157,6 +161,11 @@ class TestParser:
         _, _, ops = _parse_operations(block)
         assert ops[0].text == "line a\nline b\nline c"
 
+    def test_crlf_block_lines_keep_no_carriage_return(self):
+        block = "[f.py#A1B2C3D4]\r\nPUT 1.=2:\r\n+line a\r\n+x\ry\r\n"
+        _, _, ops = _parse_operations(block)
+        assert ops[0].text == "line a\nx\ry"
+
     def test_empty_block_raises(self):
         with pytest.raises(ParseError):
             _parse_operations("")
@@ -203,6 +212,51 @@ class TestApplyOperations:
         content = "a\nb\nc\nd\n"
         ops = [HashlineOp(kind="replace", start=2, end=3, text="X\nY")]
         assert _apply_operations(content, ops) == "a\nX\nY\nd\n"
+
+    def test_replace_inherits_terminator_of_last_replaced_line(self):
+        """A replace keeps the physical terminator of the line it replaces.
+
+        ``str.splitlines()`` treats a lone ``\r`` as a line break, so a CR inside
+        a string literal is its own physical line. Substituting ``\n`` there
+        would turn ``bar = "a\rb"`` into two LF lines and corrupt the literal.
+        """
+        content = 'bar = "a\rb"\n'
+        ops = [HashlineOp(kind="replace", start=1, end=1, text='bar = "c')]
+        assert _apply_operations(content, ops) == 'bar = "c\rb"\n'
+
+    def test_blank_replacement_leaves_untouched_separators_alone(self):
+        """Replacing a line with a blank one must not rewrite other lines' breaks.
+
+        Converting separators to bare CRs would keep ``splitlines()`` happy but
+        makes git (which counts ``\n``) see fewer lines. Only the replaced
+        line's own content may change.
+        """
+        content = "a\rb\n\nc\n"
+        ops = [HashlineOp(kind="replace", start=2, end=2, text=None, text_lines=[""])]
+        with pytest.raises(ValueError, match="collapse.*CRLF"):
+            _apply_operations(content, ops)
+
+    @pytest.mark.parametrize(
+        ("original", "operation"),
+        [(b"a\rb\n", "PUT >1:"), (b"a\rb\n\nc\n", "PUT 2.=2:")],
+    )
+    def test_execute_rejects_collapsing_blank_after_cr(
+        self, tmp_path: Path, monkeypatch, original: bytes, operation: str
+    ):
+        from unittest.mock import Mock
+
+        f = tmp_path / "mixed.txt"
+        f.write_bytes(original)
+        snapshot = read_text_lf(f)
+        tag = store_snapshot(str(f.resolve()), snapshot)
+        confirm = Mock()
+        monkeypatch.setattr("gptme.hooks.get_confirmation", confirm)
+        block = f"[{f.resolve()}#{tag}]\n{operation}\n+\n"
+        msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert any("collapse" in msg and "CRLF" in msg for msg in msgs), msgs
+        confirm.assert_not_called()
+        assert f.read_bytes() == original
+        assert lookup_snapshot(str(f.resolve()), tag) == (True, read_text_lf(f))
 
     def test_insert_before(self):
         content = "alpha\nbeta\n"
@@ -407,6 +461,22 @@ class TestRegisterOperations:
         with pytest.raises(ValueError, match="overlap its CUT lines 2-3"):
             _apply_operations(content, ops)
 
+    def test_undefined_register_put_raises(self):
+        """The error for an undefined register names the register in both places."""
+        content = "a\nb\nc\n"
+        ops = [
+            HashlineOp(
+                kind="insert_after", start=2, end=2, register_name="missing", text=None
+            ),
+        ]
+        with pytest.raises(
+            ValueError, match="Register @missing is not defined"
+        ) as excinfo:
+            _apply_operations(content, ops)
+        message = str(excinfo.value)
+        assert "add a 'CUT N.=M @missing' operation" in message
+        assert "{reg}" not in message
+
     def test_duplicate_register_capture_raises(self):
         """Each register has one unambiguous source range."""
         content = "a\nb\nc\nd\ne\n"
@@ -552,6 +622,124 @@ class TestRegisterOperations:
 # ---------------------------------------------------------------------------
 
 
+class TestMutationAdmission:
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("kind", ["replace", "delete"])
+    @pytest.mark.parametrize("insert_kind", ["insert_before", "insert_after"])
+    @pytest.mark.parametrize("line", [1, 2, 3, 4, 5])
+    @pytest.mark.parametrize("replacement", ["X", "X\nY\nZ\nW"])
+    def test_insertion_boundaries_use_original_coordinates(
+        self,
+        reverse: bool,
+        kind: OperationKind,
+        insert_kind: OperationKind,
+        line: int,
+        replacement: str,
+    ):
+        content = "a\nb\nc\nd\ne\n"
+        mutation = HashlineOp(kind=kind, start=2, end=4, text=replacement)
+        insertion = HashlineOp(kind=insert_kind, start=line, end=line, text="INSERT")
+        ops = [mutation, insertion]
+        if reverse:
+            ops.reverse()
+        gap = line - 1 if insert_kind == "insert_before" else line
+        if 1 < gap < 4:
+            with pytest.raises(ValueError, match="overlap"):
+                _apply_operations(content, ops)
+        else:
+            before = ["a"]
+            after = ["e"]
+            if gap <= 1:
+                before.insert(gap, "INSERT")
+            else:
+                after.insert(gap - 4, "INSERT")
+            new_lines = replacement.splitlines() if kind == "replace" else []
+            assert (
+                _apply_operations(content, ops)
+                == "\n".join(before + new_lines + after) + "\n"
+            )
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_shared_insertion_gap_preserves_existing_order(self, reverse: bool):
+        ops = [
+            HashlineOp(kind="insert_before", start=2, end=2, text="BEFORE"),
+            HashlineOp(kind="insert_after", start=1, end=1, text="AFTER"),
+        ]
+        if reverse:
+            ops.reverse()
+        assert _apply_operations("a\nb\n", ops) == "a\nAFTER\nBEFORE\nb\n"
+
+    @pytest.mark.parametrize("changed_live", [False, True])
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize(
+        "operations",
+        [
+            ("PUT 1.=3:\n+abc = 123", "PUT 2.=4:\n+bcd = 234"),
+            ("CUT 1.=3", "PUT 2.=4:\n+bcd = 234"),
+            ("CUT 1.=3", "CUT 2.=4"),
+            ("PUT 2.=4:\n+replacement", "PUT 2.=4:\n+other"),
+            ("PUT 1.=5:\n+replacement", "CUT 2.=3"),
+            ("CUT 1.=3", "PUT 3.=4:\n+shared_endpoint"),
+            ("PUT 1*:\n+replacement", "PUT 2.=2:\n+inside_block"),
+            ("PUT 1*:\n+replacement", "PUT 2*:\n+inside_block"),
+            ("PUT 1.=3:\n+replacement", "PUT <2:\n+inside_range"),
+            ("CUT 1.=3", "PUT >2:\n+inside_range"),
+            ("CUT 1.=3 @r", "PUT 2.=4:\n+overlapping_capture"),
+        ],
+    )
+    def test_overlapping_mutations_rejected_before_confirmation(
+        self,
+        tmp_path: Path,
+        operations: tuple[str, str],
+        reverse: bool,
+        changed_live: bool,
+    ):
+        from unittest.mock import patch
+
+        f = tmp_path / "overlap.py"
+        original = "if a:\n    x = 1\n    y = 2\nz = 3\nafter()\n"
+        f.write_text(original)
+        tag = store_snapshot(str(f.resolve()), original)
+        if changed_live:
+            f.write_text(original + "external()\n")
+        f.chmod(0o640)
+        before = f.read_bytes()
+        mode = f.stat().st_mode
+        ordered = operations[::-1] if reverse else operations
+        block = f"[{f.resolve()}#{tag}]\n" + "\n".join(ordered) + "\n"
+        with (
+            patch("gptme.hooks.get_confirmation") as confirm,
+            patch(
+                "gptme.tools.hashline_edit.write_text_preserving_original"
+            ) as publish,
+            patch("gptme.tools.hashline_edit.subprocess.run") as merge,
+        ):
+            msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert "overlap" in msgs[0].lower(), msgs
+        confirm.assert_not_called()
+        publish.assert_not_called()
+        merge.assert_not_called()
+        assert f.read_bytes() == before
+        assert f.stat().st_mode == mode
+        assert lookup_snapshot(str(f.resolve()), tag) == (True, original)
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["overlap.py"]
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_independent_mutations_and_boundary_insertions(
+        self, tmp_path: Path, reverse: bool
+    ):
+        f = tmp_path / "independent.txt"
+        f.write_text("a\nb\nc\nd\ne\n")
+        tag = store_snapshot(str(f.resolve()), f.read_text())
+        ops = ["PUT 1.=2:\n+AB", "PUT <3:\n+BETWEEN", "PUT 3.=4:\n+CD"]
+        if reverse:
+            ops.reverse()
+        block = f"[{f.resolve()}#{tag}]\n" + "\n".join(ops) + "\n"
+        msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert "applied" in msgs[0].lower(), msgs
+        assert f.read_text() == "AB\nBETWEEN\nCD\ne\n"
+
+
 class TestExecuteHashlineEdit:
     def test_basic_replace(self, tmp_path: Path):
         f = tmp_path / "f.txt"
@@ -561,6 +749,28 @@ class TestExecuteHashlineEdit:
         msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
         assert "applied" in msgs[0].lower()
         assert f.read_text() == "alpha\nBETA\ngamma\n"
+
+    @pytest.mark.parametrize("eol", [b"\n", b"\r\n"])
+    def test_preserves_line_endings(self, tmp_path: Path, eol: bytes):
+        f = tmp_path / "f.txt"
+        f.write_bytes(eol.join([b"alpha", b"beta", b"gamma", b""]))
+        tag = store_snapshot(str(f.resolve()), f.read_text())
+        block = f"[{f.resolve()}#{tag}]\nPUT 2.=2:\n+BETA\n"
+        msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert "applied" in msgs[0].lower()
+        assert f.read_bytes() == eol.join([b"alpha", b"BETA", b"gamma", b""])
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_preserves_file_mode(self, tmp_path: Path):
+        f = tmp_path / "run.sh"
+        f.write_text("#!/bin/sh\necho a\n")
+        f.chmod(0o755)
+        tag = store_snapshot(str(f.resolve()), f.read_text())
+        block = f"[{f.resolve()}#{tag}]\nPUT 2.=2:\n+echo b\n"
+        msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert "applied" in msgs[0].lower()
+        assert f.read_text() == "#!/bin/sh\necho b\n"
+        assert stat.S_IMODE(f.stat().st_mode) == 0o755
 
     def test_tag_mismatch_rejected(self, tmp_path: Path):
         f = tmp_path / "f.txt"
@@ -657,6 +867,37 @@ class TestExecuteHashlineEdit:
         msgs = _msgs(execute_hashline_edit(block, None, {"path": str(f)}))
         assert "applied" in msgs[0].lower()
         assert f.read_text() == "world\n"
+
+    def test_native_kwargs_edit(self, tmp_path: Path):
+        """A native tool call carries the edit block as a kwarg, with no code."""
+        f = tmp_path / "f.txt"
+        f.write_text("hello\n")
+        tag = store_snapshot(str(f.resolve()), f.read_text())
+        block = f"[{f.resolve()}#{tag}]\nPUT 1.=1:\n+world\n"
+        msgs = _msgs(execute_hashline_edit(None, None, {"path": str(f), "edit": block}))
+        assert "applied" in msgs[0].lower(), msgs
+        assert f.read_text() == "world\n"
+
+    @pytest.mark.parametrize("as_kwarg", [False, True])
+    @pytest.mark.parametrize("trailing_newline", [False, True])
+    def test_last_content_line_keeps_trailing_whitespace(
+        self, tmp_path: Path, as_kwarg: bool, trailing_newline: bool
+    ):
+        """Trailing spaces on the final '+' line must survive the edit."""
+        f = tmp_path / "f.txt"
+        f.write_text("alpha\nbeta\n")
+        tag = store_snapshot(str(f.resolve()), f.read_text())
+        block = f"[{f.resolve()}#{tag}]\nPUT 2.=2:\n+s = '''end   "
+        if trailing_newline:
+            block += "\n"
+        if as_kwarg:
+            msgs = _msgs(
+                execute_hashline_edit(None, None, {"path": str(f), "edit": block})
+            )
+        else:
+            msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert "applied" in msgs[0].lower(), msgs
+        assert f.read_bytes() == b"alpha\ns = '''end   \n"
 
     def test_insert_into_empty_file(self, tmp_path: Path):
         """PUT <1: should work on an empty file (P2 fix: empty-file insertion)."""
@@ -780,6 +1021,57 @@ class TestReadIntegration:
         result = f.read_text()
         assert "Hi" in result
         assert "msg" not in result
+
+    @pytest.mark.parametrize(
+        ("edit", "expected"),
+        [
+            pytest.param("PUT 2.=2:\n+", b"a\n\nc\n", id="blank-replacement"),
+            pytest.param("PUT 2.=2:", b"a\nc\n", id="empty-replacement"),
+            pytest.param("PUT 2.=2:\n+B", b"a\nB\nc\n", id="plain-replacement"),
+            pytest.param("PUT <2:\n+B\n+\n+", b"a\nB\n\n\nb\nc\n", id="insert-before"),
+            pytest.param("PUT >2:\n+\n+B\n+", b"a\nb\n\nB\n\nc\n", id="insert-after"),
+            pytest.param("PUT 2*:\n+B\n+", b"a\nB\n\nc\n", id="block-replacement"),
+        ],
+    )
+    def test_read_then_edit_preserves_explicit_blank_lines(
+        self, tmp_path: Path, edit: str, expected: bytes
+    ) -> None:
+        f = tmp_path / "f.txt"
+        f.write_bytes(b"a\nb\nc\n")
+        read_msgs = _msgs(execute_read(None, [str(f)], None))
+        header = next(
+            line for line in read_msgs[0].splitlines() if line.startswith("[")
+        )
+
+        (call,) = ToolUse.iter_from_content(
+            f"```hashline_edit {f}\n{header}\n{edit}\n```",
+            tool_format_override="markdown",
+        )
+        assert any("hashline_edit applied" in msg for msg in _msgs(call.execute()))
+        assert f.read_bytes() == expected
+
+    @pytest.mark.parametrize(
+        ("content", "edit"),
+        [
+            pytest.param(b"one\ntwo\n", "CUT 1.=2", id="cut-all-trailing-newline"),
+            pytest.param(b"one\ntwo", "CUT 1.=2", id="cut-all-no-trailing-newline"),
+            pytest.param(b"one\r\ntwo\r\n", "CUT 1.=2", id="cut-all-crlf"),
+            pytest.param(b"\n", "CUT 1.=1", id="cut-only-blank-line"),
+            pytest.param(b"one\n", "PUT 1.=1:", id="replace-all-with-empty"),
+        ],
+    )
+    def test_deleting_all_lines_leaves_empty_file(
+        self, tmp_path: Path, content: bytes, edit: str
+    ) -> None:
+        f = tmp_path / "f.txt"
+        f.write_bytes(content)
+        list(execute_read(None, [str(f)], None))
+        tag = get_stored_tag(str(f.resolve()))
+        assert tag is not None
+        block = f"[{f.resolve()}#{tag}]\n{edit}\n"
+        msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert "applied" in msgs[0].lower()
+        assert f.read_bytes() == b""
 
     def test_second_read_updates_snapshot(self, tmp_path: Path):
         f = tmp_path / "f.txt"
@@ -998,6 +1290,84 @@ class TestResolveBlockEnd:
 # ---------------------------------------------------------------------------
 
 
+class TestContinuationHeaders:
+    @pytest.mark.parametrize(
+        "original",
+        [
+            "if a:\n    x = 1\nelif (\n    b\n):\n    x = 2\nelse:\n    x = 3\n",
+            "try:\n    risky()\nexcept (\n    ValueError,\n    TypeError,\n):\n    handle()\nfinally:\n    cleanup()\n",
+            "if a:\n    x = 1\nelif (  # unmatched ]\n    check(') # [')\n):\n    if nested:\n        act()\nelse:\n    other()\n",
+            'if a:\n    x = 1\nelif check("""\nleft aligned ) # text\n"""):\n    act()\nelse:\n    other()\n',
+            "try:\n    risky()\nexcept (\n    ValueError,\n):\n    handle()\nexcept (\n    TypeError,\n):\n    other()\nelse:\n    ok()\nfinally:\n    cleanup()\n",
+            "if a:\n    x = 1\nelif b:\n    x = 2\nelse:\n    x = 3\n",
+            "if (\n    a\n):\n    x = 1\nelse:\n    x = 2\n",
+        ],
+    )
+    @pytest.mark.parametrize("changed_live", [False, True])
+    def test_complete_continuation_replacement(
+        self, tmp_path: Path, original: str, changed_live: bool
+    ):
+        original += "after()\n"
+        compile(original, "before.py", "exec")
+        assert (
+            _resolve_block_end(original.splitlines(), 1)
+            == len(original.splitlines()) - 1
+        )
+        f = tmp_path / "continuation.py"
+        f.write_text(original)
+        tag = store_snapshot(str(f.resolve()), original)
+        if changed_live:
+            f.write_text(original + "external()\n")
+        block = f"[{f.resolve()}#{tag}]\nPUT 1*:\n+replacement()\n"
+        msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert "applied" in msgs[0].lower(), msgs
+        expected = "replacement()\nafter()\n"
+        if changed_live:
+            expected += "external()\n"
+        assert f.read_text() == expected
+        compile(f.read_text(), str(f), "exec")
+
+    @pytest.mark.parametrize(
+        ("original", "error"),
+        [
+            ("if a:\n    x = 1\nelif (\n    b\nafter()\n", "bracket"),
+            ("try:\n    risky()\nexcept (\n    ValueError,\nafter()\n", "bracket"),
+            ('if a:\n    x = 1\nelif """\nunclosed\nafter()\n', "string"),
+        ],
+    )
+    @pytest.mark.parametrize("changed_live", [False, True])
+    def test_unterminated_continuation_rejected_before_confirmation(
+        self, tmp_path: Path, original: str, error: str, changed_live: bool
+    ):
+        from unittest.mock import patch
+
+        f = tmp_path / "unterminated.py"
+        f.write_text(original)
+        tag = store_snapshot(str(f.resolve()), original)
+        if changed_live:
+            f.write_text(original + "external()\n")
+        f.chmod(0o640)
+        before = f.read_bytes()
+        mode = f.stat().st_mode
+        block = f"[{f.resolve()}#{tag}]\nPUT 1*:\n+replacement()\n"
+        with (
+            patch("gptme.hooks.get_confirmation") as confirm,
+            patch(
+                "gptme.tools.hashline_edit.write_text_preserving_original"
+            ) as publish,
+            patch("gptme.tools.hashline_edit.subprocess.run") as merge,
+        ):
+            msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert f"unterminated {error}" in msgs[0], msgs
+        confirm.assert_not_called()
+        publish.assert_not_called()
+        merge.assert_not_called()
+        assert f.read_bytes() == before
+        assert f.stat().st_mode == mode
+        assert lookup_snapshot(str(f.resolve()), tag) == (True, original)
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["unterminated.py"]
+
+
 class TestBlockReplace:
     def test_parse_put_block_op(self):
         code = "[foo.py#A1B2C3D4]\nPUT 1*:\n+def foo():\n+    pass\n"
@@ -1144,6 +1514,28 @@ class TestMergeRecovery:
         # File is left unchanged so the user can resolve manually
         assert f.read_text() == "EXTERNAL_CHANGE\nline2\n"
 
+    def test_conflict_preview_fence_survives_inner_backticks(self, tmp_path: Path):
+        """A conflicting file containing ``` must not break the preview fence."""
+        from markdown_it import MarkdownIt
+
+        f = tmp_path / "conflict.md"
+        original = "line1\n```python\nprint(1)\n```\n"
+        f.write_text(original)
+        tag = store_snapshot(str(f.resolve()), original)
+        # External change and model edit both touch line 1 -> conflict.
+        f.write_text("EXTERNAL\n```python\nprint(2)\n```\n")
+        block = f"[{f.resolve()}#{tag}]\nPUT 1.=1:\n+MODEL\n"
+        msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert "conflict" in msgs[0].lower(), msgs
+        fences = [
+            t for t in MarkdownIt("commonmark").parse(msgs[0]) if t.type == "fence"
+        ]
+        # One preview fence, with the conflict markers and the file's own
+        # ```python block kept inside it.
+        assert len(fences) == 1, msgs
+        assert "<<<<<<<" in fences[0].content
+        assert "```python" in fences[0].content
+
     def test_merge_recovery_note_absent_on_clean_apply(self, tmp_path: Path):
         """When file is unchanged, success message has no merge-recovery note."""
         f = tmp_path / "f.txt"
@@ -1222,8 +1614,8 @@ class TestMergeRecovery:
         fake_result = CompletedProcess(
             args=["git", "merge-file", "-p"],
             returncode=128,
-            stdout="",
-            stderr="error: could not read repository",
+            stdout=b"",
+            stderr=b"error: could not read repository",
         )
         with patch("subprocess.run", return_value=fake_result):
             msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
@@ -1254,8 +1646,8 @@ class TestMergeRecovery:
         fake_result = CompletedProcess(
             args=["git", "merge-file", "-p"],
             returncode=1,
-            stdout=conflict_output,
-            stderr="warning: too many conflicts",
+            stdout=conflict_output.encode(),
+            stderr=b"warning: too many conflicts",
         )
         with patch("subprocess.run", return_value=fake_result):
             msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
@@ -1304,8 +1696,8 @@ class TestMergeRecovery:
         fake_result = CompletedProcess(
             args=["git", "merge-file", "-p"],
             returncode=-9,
-            stdout="partial\noutput\n",
-            stderr="",
+            stdout=b"partial\noutput\n",
+            stderr=b"",
         )
         with patch("subprocess.run", return_value=fake_result):
             msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
@@ -1381,3 +1773,171 @@ class TestToolSpec:
         full = tool.get_instructions("markdown")
         assert "### Operations" in full or "PUT N.=M" in full
         assert len(full) > len(tool.instructions_format["tool"])
+
+
+# ---------------------------------------------------------------------------
+# Line fidelity (gptme#5126)
+# ---------------------------------------------------------------------------
+
+
+class TestLineFidelity:
+    def test_replace_line_with_blank_line(self):
+        _, _, ops = _parse_operations("[f#AAAAAAAA]\nPUT 2.=2:\n+\n")
+        assert _apply_operations("a\nb\nc\n", ops) == "a\n\nc\n"
+
+    def test_trailing_blank_content_lines_kept(self):
+        _, _, ops = _parse_operations("[f#AAAAAAAA]\nPUT >1:\n+x\n+\n+\n")
+        assert _apply_operations("a\nb\n", ops) == "a\nx\n\n\nb\n"
+
+    def test_empty_content_block_still_deletes(self):
+        _, _, ops = _parse_operations("[f#AAAAAAAA]\nPUT 2.=2:\n")
+        assert _apply_operations("a\nb\nc\n", ops) == "a\nc\n"
+
+    @pytest.mark.parametrize(
+        "sep", ["\x0c", "\x0b", "\x1c", "\x1d", "\x1e", "\x85", " ", " "]
+    )
+    def test_untouched_unicode_separators_preserved(self, sep: str):
+        content = f"a\nx{sep}y\nz\n"
+        _, _, ops = _parse_operations("[f#AAAAAAAA]\nPUT 1.=1:\n+A\n")
+        assert _apply_operations(content, ops) == f"A\nx{sep}y\nz\n"
+
+    def test_line_numbers_still_follow_splitlines(self):
+        # "x\fy" is two lines for read's numbering, so line 3 is "y".
+        _, _, ops = _parse_operations("[f#AAAAAAAA]\nPUT 3.=3:\n+Y\n")
+        assert _apply_operations("a\nx\x0cy\nz\n", ops) == "a\nx\x0cY\nz\n"
+
+    def test_unterminated_last_line_kept_unterminated(self):
+        _, _, ops = _parse_operations("[f#AAAAAAAA]\nPUT >2:\n+c\n")
+        assert _apply_operations("a\nb", ops) == "a\nb\nc"
+        _, _, ops = _parse_operations("[f#AAAAAAAA]\nCUT 2.=2\n")
+        assert _apply_operations("a\nb", ops) == "a"
+
+    def test_new_last_line_keeps_its_own_separator(self):
+        _, _, ops = _parse_operations("[f#AAAAAAAA]\nCUT 2.=2\n")
+        assert _apply_operations("a\x0cb\n", ops) == "a\x0c"
+        # A line moved to the end keeps its separator too.
+        _, _, ops = _parse_operations("[f#AAAAAAAA]\nCUT 1.=1 @r\nPUT >3 @r\n")
+        assert _apply_operations("a\x0cb\nc\n", ops) == "b\nc\na\x0c"
+        # New content at the end still takes the file's final terminator.
+        _, _, ops = _parse_operations("[f#AAAAAAAA]\nPUT >2:\n+z\n")
+        assert _apply_operations("a\r\nb\r\n", ops) == "a\r\nb\r\nz\r\n"
+
+    def test_register_move_keeps_line_terminators(self):
+        _, _, ops = _parse_operations("[f#AAAAAAAA]\nCUT 1.=1 @r\nPUT >3 @r\n")
+        assert _apply_operations("a\x0cb\nc\nd\n", ops) == "b\nc\na\x0cd\n"
+
+    def test_execute_keeps_lone_carriage_return(self, tmp_path: Path):
+        f = tmp_path / "progress.py"
+        f.write_bytes(b'one\nbar = "a\rb"\ntwo\n')
+        # read's snapshot content must equal hashline_edit's live read, or the
+        # edit would be treated as a concurrent modification.
+        snapshot = _read_text_bounded(f)
+        assert snapshot == read_text_lf(f) == 'one\nbar = "a\rb"\ntwo\n'
+        tag = store_snapshot(str(f.resolve()), snapshot)
+        # Line 4 is "two": the lone CR is a line boundary for numbering.
+        block = f"[{f.resolve()}#{tag}]\nPUT 4.=4:\n+TWO\n"
+        msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert "applied" in msgs[0].lower(), msgs
+        assert f.read_bytes() == b'one\nbar = "a\rb"\nTWO\n'
+
+    def test_execute_refuses_hardlinked_target(self, tmp_path: Path):
+        f = tmp_path / "f.txt"
+        f.write_text("a\nb\n")
+        alias = tmp_path / "alias.txt"
+        try:
+            os.link(f, alias)
+        except OSError:
+            pytest.skip("hard links unsupported")
+        tag = store_snapshot(str(f.resolve()), f.read_text())
+        block = f"[{f.resolve()}#{tag}]\nPUT 1.=1:\n+A\n"
+        msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert "write failed" in msgs[0], msgs
+        assert alias.read_text() == f.read_text() == "a\nb\n"
+
+    def test_execute_writes_existing_file_on_acl_platforms(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """On macOS/Windows hashline rewrites the existing file in place.
+
+        The shared writer keeps ACLs and the Windows security descriptor by
+        updating the inode instead of replacing it, so an edit succeeds rather
+        than refusing (#5208). The Windows branch is covered at the writer level
+        in tests/test_file_publication.py; flipping ``os.name`` here would make
+        pathlib construct a WindowsPath and fail before the write is attempted.
+        """
+        f = tmp_path / "f.txt"
+        original = "alpha\nbeta\n"
+        f.write_text(original)
+        tag = store_snapshot(str(f.resolve()), f.read_text())
+        block = f"[{f.resolve()}#{tag}]\nPUT 1.=1:\n+ALPHA\n"
+        # Patch the writer's module globals: flipping the real sys.platform
+        # would also make pathlib build a WindowsPath on a Windows runner.
+        from types import SimpleNamespace
+
+        from gptme.util import file_write
+
+        monkeypatch.setattr(file_write, "sys", SimpleNamespace(platform="darwin"))
+        monkeypatch.setattr(
+            file_write, "os", SimpleNamespace(**(vars(os) | {"name": "posix"}))
+        )
+        msgs = _msgs(execute_hashline_edit(block, [str(f)], None))
+        assert any("applied" in m for m in msgs), msgs
+        assert f.read_text() == "ALPHA\nbeta\n"
+        # The inode is updated in place, so nothing is left staged beside it.
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["f.txt"]
+
+
+def test_3way_merge_keeps_lone_carriage_returns_in_untouched_text():
+    """A clean merge must not turn a lone \\r in an untouched line into \\n."""
+    import shutil
+
+    from gptme.tools.hashline_edit import _try_3way_merge
+
+    if shutil.which("git") is None:
+        pytest.skip("git not installed")
+    snapshot = "a\rb\nc\nd\n"
+    live = snapshot + "e\n"
+    ops = [HashlineOp(kind="insert_before", start=1, end=1, text="zero")]
+    merged, had_conflicts = _try_3way_merge(snapshot, ops, live)
+    assert not had_conflicts
+    assert merged == "zero\na\rb\nc\nd\ne\n"
+
+
+@pytest.mark.parametrize("mode", ["confirm", "edit", "rewrite-crlf"])
+def test_hashline_edit_preserves_trailing_content_cr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from gptme.hooks import ConfirmationResult
+
+    def confirm(*, preview: str, default_confirm: bool) -> ConfirmationResult:
+        assert default_confirm
+        assert preview == "first\r\nnew\nlast\n"
+        if mode == "rewrite-crlf":
+            return ConfirmationResult.edit(
+                preview.replace("\r\n", "\n").replace("\n", "\r\n")
+            )
+        if mode == "edit":
+            return ConfirmationResult.edit(preview.replace("last", "LAST"))
+        return ConfirmationResult.confirm()
+
+    monkeypatch.setattr("gptme.hooks.get_confirmation", confirm)
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"first\r\r\nold\r\nlast\r\n")
+
+    list(execute_read(None, [str(target)], None))
+    tag = get_stored_tag(str(target.resolve()))
+    assert tag is not None
+    expected_snapshot = "first\r\nold\nlast\n"
+    assert read_text_lf(target) == expected_snapshot
+    assert lookup_snapshot(str(target.resolve()), tag) == (True, expected_snapshot)
+
+    block = f"[{target.resolve()}#{tag}]\nPUT 2.=2:\n+new\n"
+    messages = _msgs(execute_hashline_edit(block, [str(target)], None))
+
+    if mode == "rewrite-crlf":
+        assert "ambiguous CRLF" in messages[0]
+        assert target.read_bytes() == b"first\r\r\nold\r\nlast\r\n"
+        return
+    assert "applied" in messages[0].lower()
+    last = b"LAST" if mode == "edit" else b"last"
+    assert target.read_bytes() == b"first\r\r\nnew\r\n" + last + b"\r\n"

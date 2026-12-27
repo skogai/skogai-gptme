@@ -12,6 +12,11 @@ from gptme.memory.policy import POLICY_FILENAME
 from gptme.prompts.workspace import prompt_workspace
 
 
+@pytest.fixture(autouse=True)
+def _isolate_memory_prompt_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GPTME_MEMORY_PROMPT_BUDGET", raising=False)
+
+
 def _entry(root: Path, name: str) -> None:
     (root / f"{name}.md").write_text(
         f"---\nname: {name}\ndescription: About {name}\ntype: feedback\n---\n"
@@ -51,6 +56,46 @@ def _memory_content(
         m.content for m in messages if m.content.startswith("## Persistent Memory")
     ]
     return memories[0].split("):\n\n", 1)[1] if memories else ""
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_resaved_superseded_memory_stays_out_of_startup(
+    tmp_path: Path, managed: bool
+) -> None:
+    root = tmp_path / "memory"
+    roots = [MemoryRoot("project", root)]
+    store = MemoryStore(roots)
+    store.save("old", "Obsolete advice", "Original body")
+    store.save("replacement", "Current advice", "Replacement body")
+    store.save("living", "Living control")
+    if managed:
+        _policy(root, ["old.md", "living.md"])
+        store.write_index()
+    store.supersede("old", "replacement")
+    assert "(old.md)" not in _memory_content(tmp_path, roots)
+    index = root / "MEMORY.md"
+    if not managed:
+        index.write_text(index.read_text() + "\nKeep this compatibility prose.\n")
+
+    store.save("old", "Annotated obsolete advice", "Annotated retired body")
+    store.save("living", "Updated living advice")
+
+    content = _memory_content(tmp_path, roots)
+    assert "(old.md)" not in content
+    assert "(replacement.md)" in content
+    assert "Updated living advice" in content
+    if managed:
+        assert store.check_index()
+        assert len(index.read_bytes()) <= 2048
+    else:
+        assert "Keep this compatibility prose." in content
+    retired = store.get("old")
+    replacement = store.get("replacement")
+    assert retired is not None and replacement is not None
+    assert retired.status == "superseded"
+    assert retired.superseded_by == "replacement"
+    assert retired.body.strip() == "Annotated retired body"
+    assert replacement.supersedes == ["old"]
 
 
 def test_prompt_uses_stored_selection_without_hiding_recall(tmp_path: Path) -> None:
@@ -210,3 +255,73 @@ def test_legacy_only_root_rejects_symlinked_index(tmp_path: Path) -> None:
     content = _memory_content(tmp_path, [MemoryRoot("cc", root)])
 
     assert content == ""
+
+
+def _three_entry_root(tmp_path: Path) -> list[MemoryRoot]:
+    root = tmp_path / "memory"
+    roots = [MemoryRoot("project", root)]
+    store = MemoryStore(roots)
+    for name in ("alpha", "beta", "gamma"):
+        store.save(name, f"About {name} " + "x" * 200)
+    return roots
+
+
+def test_memory_prompt_budget_env_zero_disables_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roots = _three_entry_root(tmp_path)
+    assert "(alpha.md)" in _memory_content(tmp_path, roots)
+    monkeypatch.setenv("GPTME_MEMORY_PROMPT_BUDGET", "0")
+    assert _memory_content(tmp_path, roots) == ""
+
+
+def test_memory_prompt_budget_env_lowers_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roots = _three_entry_root(tmp_path)
+    full = _memory_content(tmp_path, roots)
+    monkeypatch.setenv("GPTME_MEMORY_PROMPT_BUDGET", "300")
+    capped = _memory_content(tmp_path, roots)
+    assert capped and len(capped.encode()) <= 300 < len(full.encode())
+
+
+@pytest.mark.parametrize("value", ["300", "2048"])
+def test_memory_prompt_budget_env_preserves_atomic_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    roots = _three_entry_root(tmp_path)
+    root = roots[0].path
+    _policy(root, ["alpha.md", "beta.md", "gamma.md"])
+    store = MemoryStore(roots)
+    store.write_index()
+    original_index = (root / "MEMORY.md").read_bytes()
+    original_policy = (root / POLICY_FILENAME).read_bytes()
+    healthy = tmp_path / "healthy"
+    healthy.mkdir()
+    (healthy / "MEMORY.md").write_text("healthy", encoding="utf-8")
+    roots.append(MemoryRoot("cc", healthy))
+
+    monkeypatch.setenv("GPTME_MEMORY_PROMPT_BUDGET", value)
+    content = _memory_content(tmp_path, roots)
+
+    if value == "300":
+        # Required selections are not silently trimmed to the session cap.
+        assert content == "healthy"
+    else:
+        assert all(f"({name}.md)" in content for name in ("alpha", "beta", "gamma"))
+        assert content.endswith("healthy")
+    assert len(content.encode()) <= int(value)
+    assert (root / "MEMORY.md").read_bytes() == original_index
+    assert (root / POLICY_FILENAME).read_bytes() == original_policy
+    assert {entry.name for entry in store.entries()} == {"alpha", "beta", "gamma"}
+
+
+@pytest.mark.parametrize("value", ["-1", "lots", "999999999"])
+def test_memory_prompt_budget_env_never_raises_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    # Invalid values keep the default; a huge value is clamped to the built-in cap.
+    roots = _three_entry_root(tmp_path)
+    baseline = _memory_content(tmp_path, roots, budget=300)
+    monkeypatch.setenv("GPTME_MEMORY_PROMPT_BUDGET", value)
+    assert _memory_content(tmp_path, roots, budget=300) == baseline

@@ -10,6 +10,8 @@ interface CodeDisplayProps {
   maxHeight?: string;
   showLineNumbers?: boolean;
   language?: string;
+  wrap?: boolean;
+  copyLabel?: string;
 }
 
 export function CodeDisplay({
@@ -17,6 +19,8 @@ export function CodeDisplay({
   maxHeight = '300px',
   showLineNumbers = true,
   language,
+  wrap = false,
+  copyLabel = 'Copy code',
 }: CodeDisplayProps) {
   const [copied, setCopied] = useState(false);
   const [highlightedCode, setHighlightedCode] = useState('');
@@ -49,6 +53,8 @@ export function CodeDisplay({
           variant="ghost"
           size="sm"
           onClick={handleCopy}
+          aria-label={copied ? 'Copied' : copyLabel}
+          title={copied ? 'Copied' : copyLabel}
           className="h-10 w-10 p-1 opacity-50 hover:opacity-100"
         >
           {copied ? <Check size={16} /> : <Clipboard className="drop-shadow-md" size={16} />}
@@ -59,22 +65,26 @@ export function CodeDisplay({
       <div className="overflow-auto text-xs" style={{ maxHeight }}>
         <div className="flex">
           {showLineNumbers && lines.length > 1 && (
-            <div className="min-w-12 flex-none select-none border-r border-muted-foreground/20 bg-muted/50 pr-1 text-right font-mono text-muted-foreground">
-              {lines.map((_, i) => (
-                <div key={i} className="px-2 text-xs leading-6">
-                  {i + 1}
-                </div>
-              ))}
+            // One text, not an element per line: React adds elements to a list that is
+            // on screen in quadratic time, which froze the page on a long log.
+            <div className="min-w-12 flex-none select-none whitespace-pre border-r border-muted-foreground/20 bg-muted/50 px-2 pr-3 text-right font-mono text-xs leading-6 text-muted-foreground">
+              {lines.map((_, i) => i + 1).join('\n')}
             </div>
           )}
 
-          <div className="flex-1">
+          <div className="min-w-0 flex-1">
             {highlightedCode ? (
-              <pre className="whitespace-pre px-4 leading-6">
+              <pre
+                className={`px-4 pr-12 leading-6 ${wrap ? 'whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre'}`}
+              >
                 <code dangerouslySetInnerHTML={{ __html: highlightedCode }} />
               </pre>
             ) : (
-              <pre className="whitespace-pre px-4 leading-6">{code}</pre>
+              <pre
+                className={`px-4 pr-12 leading-6 ${wrap ? 'whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre'}`}
+              >
+                {code}
+              </pre>
             )}
           </div>
         </div>

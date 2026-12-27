@@ -201,33 +201,31 @@ describe('SandboxedIframePanel', () => {
   it('resolves a server-relative src against the instance API base url', () => {
     render(
       <SandboxedIframePanel
-        descriptor={{ ...baseDescriptor, src: '/preview/5173/', title: 'Live App' }}
+        descriptor={{ ...baseDescriptor, src: '/app/5173/', title: 'Live App' }}
         conversationId="conv1"
         apiBaseUrl="https://fleet.gptme.ai/api/v1/instances/abc"
       />
     );
     const frame = screen.getByTitle('Live App') as HTMLIFrameElement;
     // The SPA origin is not the pod; the resolved src must point at the instance.
-    expect(frame.getAttribute('src')).toBe(
-      'https://fleet.gptme.ai/api/v1/instances/abc/preview/5173/'
-    );
+    expect(frame.getAttribute('src')).toBe('https://fleet.gptme.ai/api/v1/instances/abc/app/5173/');
   });
 
   it('leaves a server-relative src alone when no API base url is given', () => {
     render(
       <SandboxedIframePanel
-        descriptor={{ ...baseDescriptor, src: '/preview/5173/', title: 'Live App' }}
+        descriptor={{ ...baseDescriptor, src: '/app/5173/', title: 'Live App' }}
         conversationId="conv1"
       />
     );
     // Local dev serves the SPA and the API from the same origin.
-    expect(screen.getByTitle('Live App').getAttribute('src')).toBe('/preview/5173/');
+    expect(screen.getByTitle('Live App').getAttribute('src')).toBe('/app/5173/');
   });
 
   it('accepts opaque-origin messages from the panel frame and replies to it', async () => {
     render(
       <SandboxedIframePanel
-        descriptor={{ ...baseDescriptor, src: '/preview/5173/', title: 'Live App' }}
+        descriptor={{ ...baseDescriptor, src: '/app/5173/', title: 'Live App' }}
         conversationId="conv1"
         apiBaseUrl="https://fleet.gptme.ai/api/v1/instances/abc"
       />
@@ -253,7 +251,7 @@ describe('SandboxedIframePanel', () => {
       <SandboxedIframePanel
         descriptor={{
           ...baseDescriptor,
-          src: '/preview/5173/',
+          src: '/app/5173/',
           sandbox: ['allow-same-origin'],
           title: 'Live App',
         }}
@@ -408,6 +406,33 @@ describe('SandboxedIframePanel', () => {
     );
   });
 
+  it('does not answer the previous document after the src changes', () => {
+    const { rerender } = render(
+      <SandboxedIframePanel descriptor={baseDescriptor} conversationId="conv-old-doc" />
+    );
+    const oldFrame = getIframe();
+    const oldWindow = oldFrame.contentWindow as Window;
+    const postMessage = jest.spyOn(oldWindow, 'postMessage').mockImplementation(() => undefined);
+
+    rerender(
+      <SandboxedIframePanel
+        descriptor={{ ...baseDescriptor, src: 'http://localhost:9090' }}
+        conversationId="conv-old-doc"
+      />
+    );
+    // Compare elements: jsdom swaps contentWindow on navigation, browsers keep it.
+    expect(getIframe()).not.toBe(oldFrame);
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: 'gptme:ready' },
+        origin: 'null',
+        source: oldWindow,
+      })
+    );
+
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
   it('bootstraps a new document that posts ready before its load event fires', async () => {
     // A cached/same-origin document can post `gptme:ready` before `load`.
     // The guard must be re-armed on the src change itself, not only on load.
@@ -475,5 +500,131 @@ describe('SandboxedIframePanel', () => {
     );
     expect(screen.getByRole('alert')).toBeInTheDocument();
     expect(screen.queryByTitle('Webapp Preview')).not.toBeInTheDocument();
+  });
+
+  it('shows a sign-in notice instead of an iframe for remote instance previews with bearer auth', () => {
+    render(
+      <SandboxedIframePanel
+        descriptor={{ ...baseDescriptor, src: '/preview/5173/' }}
+        conversationId="conv1"
+        apiBaseUrl="https://fleet.gptme.ai/api/v1/instances/abc"
+        bearerAuth
+      />
+    );
+    expect(screen.queryByTitle('Webapp Preview')).toBeNull();
+    expect(screen.getByText('Preview needs sign-in')).toBeTruthy();
+  });
+
+  it('renders the iframe for remote instance previews when no bearer auth is used', () => {
+    render(
+      <SandboxedIframePanel
+        descriptor={{ ...baseDescriptor, src: '/preview/5173/' }}
+        conversationId="conv1"
+        apiBaseUrl="https://fleet.gptme.ai/api/v1/instances/abc"
+      />
+    );
+    expect(screen.getByTitle('Webapp Preview')).toBeTruthy();
+  });
+
+  it('still renders the iframe for local instance previews', () => {
+    render(
+      <SandboxedIframePanel
+        descriptor={{ ...baseDescriptor, src: '/preview/5173/' }}
+        conversationId="conv1"
+        apiBaseUrl="http://localhost:5700"
+      />
+    );
+    expect(getIframe().getAttribute('src')).toBe('http://localhost:5700/preview/5173/');
+  });
+});
+
+describe('SandboxedIframePanel preview tickets', () => {
+  const realFetch = global.fetch;
+  const mockFetch = jest.fn();
+  const panel = (props: Partial<React.ComponentProps<typeof SandboxedIframePanel>> = {}) => (
+    <SandboxedIframePanel
+      descriptor={{ ...baseDescriptor, src: '/preview/5173/docs/?a=1' }}
+      conversationId="conv1"
+      apiBaseUrl="http://localhost:5700"
+      bearerAuth
+      authHeader="Bearer t"
+      {...props}
+    />
+  );
+  const plain = 'http://localhost:5700/preview/5173/docs/?a=1';
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    global.fetch = mockFetch;
+  });
+  afterAll(() => {
+    global.fetch = realFetch;
+  });
+
+  it('opens a preview through a ticket when the connection has a token', async () => {
+    mockFetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ path: '/preview/5173/~ticket/abc/' }),
+    });
+    render(panel());
+    expect(screen.queryByTitle('Webapp Preview')).toBeNull();
+
+    const frame = await screen.findByTitle('Webapp Preview');
+    expect(frame.getAttribute('src')).toBe(
+      'http://localhost:5700/preview/5173/~ticket/abc/docs/?a=1'
+    );
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = mockFetch.mock.calls[0];
+    expect(url).toBe('http://localhost:5700/api/v2/preview/5173/ticket');
+    expect(init).toMatchObject({ method: 'POST', headers: { Authorization: 'Bearer t' } });
+  });
+
+  it('opens a preview of a self-hosted server on a public address', async () => {
+    mockFetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ path: '/preview/5173/~ticket/abc/' }),
+    });
+    render(panel({ apiBaseUrl: 'https://gptme.example.com' }));
+    expect((await screen.findByTitle('Webapp Preview')).getAttribute('src')).toBe(
+      'https://gptme.example.com/preview/5173/~ticket/abc/docs/?a=1'
+    );
+  });
+
+  it('keeps the sign-in notice on a public server without tickets', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 404 });
+    render(panel({ apiBaseUrl: 'https://gptme.example.com' }));
+    expect(await screen.findByText('Preview needs sign-in')).toBeInTheDocument();
+  });
+
+  it('opens the plain path on a server without tickets', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 404 });
+    render(panel());
+    expect((await screen.findByTitle('Webapp Preview')).getAttribute('src')).toBe(plain);
+  });
+
+  it('says so when the ticket request fails, and tries again', async () => {
+    mockFetch.mockResolvedValueOnce({ ok: false, status: 500 });
+    mockFetch.mockResolvedValueOnce({ ok: false, status: 404 });
+    render(panel());
+    expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 500');
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect((await screen.findByTitle('Webapp Preview')).getAttribute('src')).toBe(plain);
+  });
+
+  it('asks for no ticket without a token, so forms can still POST', () => {
+    render(panel({ bearerAuth: false, authHeader: null }));
+    expect(getIframe().getAttribute('src')).toBe(plain);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['another local server', 'http://localhost:8080', 'http://localhost:5700'],
+    ['a gated remote instance', '/preview/5173/', 'https://fleet.gptme.ai/api/v1/instances/abc'],
+    ['a foreign origin', 'https://evil.example.com/preview/5173/', 'http://localhost:5700'],
+  ])('sends the token nowhere for %s', (_name, src, apiBaseUrl) => {
+    render(panel({ descriptor: { ...baseDescriptor, src }, apiBaseUrl }));
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });

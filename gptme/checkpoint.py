@@ -11,6 +11,7 @@ expected. The implementation is conservative on purpose:
 - ``clean_git`` workspaces are checkpointed and restored without ceremony.
 - ``dirty_git`` workspaces require explicit ``--include-dirty``.
 - ``non_git`` and ``multi_root`` workspaces are refused entirely in this MVP.
+- ``inspection_failed`` is always refused, including with ``--include-dirty``.
 
 Storage lives in ``$XDG_STATE_HOME/gptme/checkpoints/<fingerprint>.jsonl``
 (via :func:`gptme.dirs.get_state_dir`) so user repos stay clean — no
@@ -23,16 +24,20 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import subprocess
+import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
 from .dirs import get_state_dir
-from .util.git_cmd import GIT_CMD
+from .util.git_cmd import GIT_CMD, git_inspect_cmd, git_inspect_env
 
-BackendKind = Literal["clean_git", "dirty_git", "non_git", "multi_root"]
+BackendKind = Literal[
+    "clean_git", "dirty_git", "non_git", "multi_root", "inspection_failed"
+]
 
 CHECKPOINTS_SUBDIR = "checkpoints"
 
@@ -76,34 +81,57 @@ class CheckpointRecord:
 
 
 def _git(repo: Path, *args: str) -> str:
-    """Run ``git`` in ``repo``; return stripped stdout, or ``''`` on non-zero."""
-    try:
-        proc = subprocess.run(
-            [GIT_CMD, *args],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        return ""
-    if proc.returncode != 0:
-        return ""
-    return proc.stdout.strip()
+    """Inspect Git state; unsuccessful queries must never look like empty results."""
+    prefix = git_inspect_cmd(repo if args[0] == "status" else None)
+    proc = subprocess.run(
+        [*prefix, *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        # The output can be a path. Git prints paths in the filesystem encoding,
+        # which on Windows is UTF-8 and not the locale's code page. Decoding stays
+        # strict: classify() refuses a path that cannot be written to the ledger.
+        encoding=sys.getfilesystemencoding(),
+        check=False,
+        timeout=30,
+        # Stable discovery diagnostics; inspection must not refresh the index.
+        env={**git_inspect_env(), "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0"},
+    )
+    proc.check_returncode()
+    return proc.stdout.rstrip("\n")
 
 
 def _find_repo_root(path: Path) -> Path | None:
     if not path.exists():
         return None
-    out = _git(path, "rev-parse", "--show-toplevel")
-    return Path(out) if out else None
+    try:
+        out = _git(path, "rev-parse", "--show-toplevel")
+    except subprocess.CalledProcessError as exc:
+        # Git gives the same discovery error for an ordinary directory and some
+        # damaged repositories. Only the former is positively non-Git.
+        if not exc.stderr.startswith("fatal: not a git repository"):
+            raise
+        if os.environ.get("GIT_DIR"):
+            raise
+        for parent in (path, *path.parents):
+            try:
+                (parent / ".git").lstat()
+            except FileNotFoundError:
+                continue
+            raise exc
+        return None
+    root = Path(out)
+    if not out or not root.is_absolute() or not root.is_dir():
+        raise CheckpointError("git rev-parse returned an invalid repository root")
+    return root
 
 
 def _count_worktrees(repo: Path) -> int:
     out = _git(repo, "worktree", "list", "--porcelain")
-    if not out:
-        return 0
-    return sum(1 for line in out.splitlines() if line.startswith("worktree "))
+    count = sum(1 for line in out.splitlines() if line.startswith("worktree "))
+    if count == 0:
+        raise CheckpointError("git worktree list returned no worktrees")
+    return count
 
 
 def _count_submodules(repo: Path) -> int:
@@ -114,7 +142,8 @@ def _count_submodules(repo: Path) -> int:
 
 
 def _porcelain_counts(repo: Path) -> tuple[int, int]:
-    out = _git(repo, "status", "--porcelain")
+    # Submodules: classify() already counts them, so git need not look inside.
+    out = _git(repo, "status", "--porcelain", "--ignore-submodules=dirty")
     if not out:
         return (0, 0)
     dirty = 0
@@ -139,6 +168,30 @@ def classify(path: str | Path) -> BackendDecision:
     """
     workspace = Path(path).expanduser().resolve()
 
+    try:
+        return _classify(workspace)
+    except (OSError, subprocess.SubprocessError, UnicodeError, CheckpointError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError):
+            detail = f"{' '.join(exc.cmd)}: {exc.stderr.strip() or str(exc)}"
+        else:
+            detail = str(exc)
+        return BackendDecision(
+            kind="inspection_failed",
+            workspace=workspace,
+            repo_root=None,
+            head_sha=None,
+            dirty_tracked=0,
+            untracked=0,
+            worktree_count=0,
+            submodule_count=0,
+            reason=(
+                f"git inspection failed: {detail}. "
+                "Check Git availability and repository metadata before retrying."
+            ),
+        )
+
+
+def _classify(workspace: Path) -> BackendDecision:
     repo = _find_repo_root(workspace)
     if repo is None:
         return BackendDecision(
@@ -153,7 +206,9 @@ def classify(path: str | Path) -> BackendDecision:
             reason="not inside a git repository",
         )
 
-    head = _git(repo, "rev-parse", "HEAD") or None
+    head = _git(repo, "rev-parse", "--verify", "HEAD^{commit}")
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+        raise CheckpointError("git rev-parse returned a missing or malformed HEAD")
     dirty_tracked, untracked = _porcelain_counts(repo)
     worktrees = _count_worktrees(repo)
     submodules = _count_submodules(repo)
@@ -327,18 +382,34 @@ def list_checkpoints(repo_root: str | Path) -> list[CheckpointRecord]:
     return records
 
 
+_MIN_SHA_PREFIX = 4
+
+
 def _resolve_checkpoint(repo_root: Path, identifier: str) -> CheckpointRecord:
     """Resolve a 1-based index or SHA prefix to a :class:`CheckpointRecord`."""
     records = list_checkpoints(repo_root)
     if not records:
         raise CheckpointError("no checkpoints found for this repo")
 
-    # Pure decimal integers are unambiguously 1-based indices (SHA prefixes are hex).
-    if identifier.isdigit():
+    # Pure ASCII decimal integers are unambiguously 1-based indices (SHA prefixes are hex).
+    # isdigit() accepts non-ASCII digits like ² and ३; restrict to [0-9].
+    if identifier.isascii() and identifier.isdecimal():
         idx = int(identifier)
         if 1 <= idx <= len(records):
             return records[idx - 1]
         raise CheckpointError(f"checkpoint index {idx} out of range (1-{len(records)})")
+
+    # Every SHA starts with "", so an empty (e.g. unset ``$ID``) or very short
+    # prefix would silently select a checkpoint and reset HEAD. Require at
+    # least git's minimum abbreviation length for hex prefixes.
+    if len(identifier) < _MIN_SHA_PREFIX and all(
+        c in "0123456789abcdefABCDEF" for c in identifier
+    ):
+        raise CheckpointError(
+            f"checkpoint SHA prefix {identifier!r} is too short "
+            f"(use an index 1-{len(records)} or at least "
+            f"{_MIN_SHA_PREFIX} hex characters)"
+        )
 
     matches = [r for r in records if r.head_sha.startswith(identifier)]
     if len(matches) == 1:
@@ -389,7 +460,7 @@ def restore_checkpoint(
     record = _resolve_checkpoint(decision.repo_root, identifier)
     current_sha = decision.head_sha or "?"
 
-    if record.head_sha == current_sha:
+    if record.head_sha == current_sha and decision.kind == "clean_git":
         return f"Already at checkpoint {record.head_sha[:12]} — nothing to restore."
 
     result = subprocess.run(
@@ -436,11 +507,21 @@ def diff_checkpoint(workspace: str | Path, identifier: str) -> str:
     record = _resolve_checkpoint(decision.repo_root, identifier)
 
     result = subprocess.run(
-        [GIT_CMD, "diff", record.head_sha],
+        [
+            *git_inspect_cmd(decision.repo_root),
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
+            record.head_sha,
+        ],
         check=False,
         cwd=decision.repo_root,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=git_inspect_env(),
     )
     if result.returncode != 0:
         raise CheckpointError(

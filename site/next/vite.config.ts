@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, type Plugin } from "vite";
 
 type Route = { path: string; file: string };
@@ -39,10 +40,11 @@ function ssrDev(): Plugin {
   };
 }
 
-export default defineConfig({
-  appType: "custom",
-  plugins: [ssrDev()],
-  esbuild: {
-    jsx: "automatic",
+export default defineConfig(({ isPreview }) => ({
+  // Resolve directory indexes in the prerendered build. Dev has its own SSR middleware.
+  appType: isPreview ? "mpa" : "custom",
+  plugins: [tailwindcss(), ssrDev()],
+  oxc: {
+    jsx: { runtime: "automatic" },
   },
-});
+}));

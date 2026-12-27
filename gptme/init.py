@@ -1,6 +1,7 @@
 import atexit
 import logging
 import os
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -8,13 +9,12 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from datetime import datetime
 
-from dotenv import load_dotenv
 from rich.console import Console
 from rich.logging import RichHandler
 
 from .cli.setup import ask_for_api_key
 from .commands import init_commands
-from .config import Config, get_config, resolve_model_source
+from .config import ChatConfig, Config, get_config, resolve_model_source
 from .hooks import init_hooks
 from .lessons.skill_commands import register_skill_commands
 from .llm import guess_provider_from_config, init_llm, is_custom_provider
@@ -33,6 +33,9 @@ from .llm.models import (
 from .message import is_output_json
 from .tools import ToolFormat, init_tools, set_tool_format
 from .util import console
+from .util.env_file import load_user_dotenv
+from .util.stdio import allow_unencodable_stdout
+from .util.terminal import set_env_hint
 
 logger = logging.getLogger(__name__)
 _init_done = False
@@ -61,14 +64,28 @@ def init(
             callers (e.g. the server) can still accept per-request models.
     """
     global _init_done
+    # Remember whether this session asks the user before running tools, so
+    # subagents it spawns can fail closed instead of auto-confirming (#6729).
+    # init() is the shared entry for the CLI chat() and the TUI, which calls
+    # init() and step() directly. Recorded on re-entry too, before the
+    # _init_done guard returns.
+    from .hooks.confirm import record_chat_confirmation_mode
+
+    record_chat_confirmation_mode(
+        interactive=interactive, no_confirm=no_confirm, server=server
+    )
     if _init_done:
         logger.warning("init() called twice, ignoring")
         # Always update tool_format even on re-entry, as it may differ
-        # between conversations in the same process (e.g. test suite)
+        # between conversations in the same process (e.g. test suite, nested
+        # subagent chats). Context-local: a subagent thread's format must not
+        # change the parent session's tool-call parsing.
         set_tool_format(tool_format)
         return
 
-    load_dotenv()
+    load_user_dotenv()
+    # Before plugins, model and tools: each reads trust-gated project settings.
+    project_trusted = _check_project_trust(interactive, server)
     _init_plugins()
     try:
         init_model(model, interactive)
@@ -83,7 +100,8 @@ def init(
             "Clients must supply a model per-request, or set an API key and restart.",
             first_line,
         )
-    init_tools(tool_allowlist)
+    init_tools(tool_allowlist, interactive=interactive)
+    _register_core_compaction_hook()
     init_hooks(interactive=interactive, no_confirm=no_confirm, server=server)
 
     config = get_config()
@@ -95,42 +113,93 @@ def init(
     user_hooks = list(config.user.hooks.scripts)
     project_hooks = list(config.project.hooks.scripts) if config.project else []
 
-    if config.project:
-        from .config.trust import check_project_shell_trust, commands_from_project
+    if not project_trusted:
+        project_hooks = []  # denied — skip project-level shell hooks
 
-        context_cmd, hook_commands = commands_from_project(config.project)
-        if (context_cmd or hook_commands) and not check_project_shell_trust(
-            context_cmd,
-            hook_commands,
-            workspace,
-            interactive=interactive,
-        ):
-            project_hooks = []  # denied — skip project-level shell hooks
-
-    all_hooks = user_hooks + project_hooks
-    if all_hooks:
+    if user_hooks or project_hooks:
         from .hooks.script import register_script_hooks
 
-        register_script_hooks(all_hooks, workspace or Path.cwd())
+        register_script_hooks(user_hooks, workspace or Path.cwd(), project_hooks)
 
     init_commands()
     # Expose skills as /skill:<name> commands (after both tools and built-in
     # commands so bare aliases see the full registry). Never raises.
     register_skill_commands()
 
-    set_tool_format(tool_format)
+    set_tool_format(tool_format, process_default=True)
     # Mark initialization done at the end so callers can retry init()
     # after a failure earlier in this function.
     _init_done = True
 
 
+def _check_project_trust(interactive: bool, server: bool = False) -> bool:
+    """Approve (or deny) the project config before anything consumes it.
+
+    One approval covers shell commands, MCP servers, plugin paths, ``[env]``,
+    RAG enablement and the repository's pre-commit config. On approval the
+    withheld surfaces are restored to the active config; on denial they stay
+    withheld (see ``withhold_untrusted``).
+    """
+    from .config.trust import approve_project_config
+
+    return approve_project_config(interactive, server=server)
+
+
+def _register_core_compaction_hook() -> None:
+    """Register the autocompact TURN_POST hook unconditionally.
+
+    Compaction is core behavior (not opt-in) as of Phase 1 of #3812.
+    The hook is registered here rather than relying on the autocompact *tool*
+    being explicitly loaded, so it fires regardless of the tool allowlist.
+    It uses the tool-qualified registry name so either registration replaces the
+    other instead of running the expensive decision twice.
+    """
+    from .hooks import HookType, register_hook  # fmt: skip
+    from .tools.autocompact.hook import autocompact_hook  # fmt: skip
+
+    register_hook(
+        "autocompact.autocompact",
+        HookType.TURN_POST,
+        autocompact_hook,
+        priority=100,
+    )
+
+
 def _init_plugins():
     """Discover and initialize all plugins (folder-based + entry-point)."""
+    from .config._plugins_migration import warn_plugins_kept_out
     from .plugins import discover_all_plugins
+    from .tools import (
+        _get_available_tools_cache,
+        _set_available_tools_cache,
+        get_available_tools,
+    )
 
     config = get_config()
+    warn_plugins_kept_out(config)
     folder_paths, enabled = config.get_plugin_config()
     discover_all_plugins(folder_paths=folder_paths or None, enabled_plugins=enabled)
+    # Refresh a pre-discovery snapshot without reconnecting MCP servers. Their
+    # specs retain the existing clients and dynamically loaded server tools.
+    cached = _get_available_tools_cache()
+    if cached is not None:
+        _set_available_tools_cache(
+            [*get_available_tools(include_mcp=False), *(t for t in cached if t.is_mcp)]
+        )
+
+
+class NoProviderError(ValueError):
+    """No model was requested and no provider is set up to pick one from."""
+
+
+def _can_read_answers() -> bool:
+    """Whether a question asked here can read what the user types.
+
+    After reading a piped prompt, the CLI replaces ``sys.stdin`` with
+    ``sys.stdout``: a terminal, but one that can only be written to.
+    """
+    stdin = sys.stdin
+    return stdin is not None and stdin.isatty() and stdin.readable()
 
 
 def init_model(
@@ -138,6 +207,8 @@ def init_model(
     interactive: bool = False,
 ):
     config = get_config()
+    # Without a readable terminal nobody can answer the setup or sign-in question.
+    interactive = interactive and _can_read_answers()
 
     # Save original input for provenance tracking before precedence resolution.
     _requested_model = model
@@ -154,29 +225,35 @@ def init_model(
             # over re-deriving the source from the config layers.
             config._model_source = (resolution[1], resolution[0])
 
+    detected = not model
     if not model:  # pragma: no cover
         # auto-detect depending on if OPENAI_API_KEY or ANTHROPIC_API_KEY is set
         model = guess_provider_from_config()
-        if not model and not is_output_json():
+        # Non-interactive runs raise NoProviderError below, which says more.
+        if not model and interactive and not is_output_json():
             console.print(
                 "[yellow]No provider configured, no provider available.[/yellow]"
             )
 
     # ask user for API key
     if not model and interactive:
-        model, _ = ask_for_api_key()
+        try:
+            model, _ = ask_for_api_key()
+        except EOFError:
+            # Ctrl-D leaves setup: report it like any start without a provider.
+            console.print()
 
     # fail with actionable guidance
     if not model:
-        raise ValueError(
+        raise NoProviderError(
             "No provider configured, couldn't auto-detect model.\n\n"
             "Sign in with a subscription you already pay for:\n"
             "  gptme-auth openai-subscription    # ChatGPT Plus/Pro\n"
             "  gptme-auth grok-subscription      # SuperGrok (reuses grok CLI login)\n\n"
             "Or set an API key:\n"
-            "  export ANTHROPIC_API_KEY='sk-ant-...'\n"
-            "  export OPENAI_API_KEY='sk-...'\n"
-            "  export OPENROUTER_API_KEY='sk-or-...'\n\n"
+            f"  {set_env_hint('ANTHROPIC_API_KEY', 'sk-ant-...')}\n"
+            f"  {set_env_hint('OPENAI_API_KEY', 'sk-...')}\n"
+            f"  {set_env_hint('OPENROUTER_API_KEY', 'sk-or-...')}\n\n"
             "Or run interactively: gptme\n"
             "Or run the setup wizard: gptme-onboard\n\n"
             "Full guide: https://gptme.org/docs/getting-started.html"
@@ -278,6 +355,8 @@ def init_model(
         try:
             context_length = int(context_length_str)
         except ValueError:
+            context_length = 0
+        if context_length <= 0:
             logger.warning(
                 f"Invalid GPTME_CONTEXT_LENGTH value: {context_length_str!r}, ignoring"
             )
@@ -291,6 +370,28 @@ def init_model(
     )
 
     set_default_model(model_meta)
+    if detected:
+        _save_detected_model(config, model_full)
+
+
+def _save_detected_model(config: Config, model: str) -> None:
+    """Keep a conversation on the model that was auto-detected for it.
+
+    Without this, a resume detects again: adding an API key for another provider
+    would send the existing conversation there (gptme/gptme#5182).
+    """
+    chat = config.chat
+    if chat is None or chat._logdir is None:
+        return
+    chat.model = model
+    try:
+        # Not chat.save(): the live config holds this run's modes, which
+        # setup_config_from_cli keeps out of a resumed conversation's file.
+        saved = ChatConfig.from_logdir(chat._logdir)
+        saved.model = model
+        saved.save()
+    except (OSError, ValueError) as e:
+        logger.warning("Could not save the model with the conversation: %s", e)
 
 
 def _record_selection_trace(
@@ -372,6 +473,10 @@ def _record_selection_trace(
         # Installed, but does not export lookup_model — a version mismatch.
         # A missing *name* raises plain ImportError, not ModuleNotFoundError.
         log_warn_once(f"model_capability_registry import failed: {e}")
+    except Exception as e:
+        # Installed, but its import raises: the registry is optional, so warn
+        # and degrade instead of failing startup.
+        log_warn_once(f"model_capability_registry import failed: {e}")
     else:
         try:
             ref = lookup_model(model_meta.model)
@@ -427,7 +532,25 @@ def _maybe_authenticate_gptme_interactively(
     config: Config,
 ) -> bool:
     """Offer inline gptme.ai device-flow auth and return True if it completed."""
-    if provider != "gptme" or not interactive or is_output_json():
+    if provider != "gptme":
+        return False
+
+    from .llm.llm_gptme import (
+        DEFAULT_SERVICE_URL,
+        device_flow_authenticate,
+        is_supabase_service_url,
+    )
+
+    # Managed login cannot supply credentials for a custom chat or model endpoint.
+    for key in ("GPTME_CLOUD_BASE_URL", "GPTME_CLOUD_MODELS_URL"):
+        url = config.get_env(key)
+        if url and not is_supabase_service_url(url):
+            raise GptmeAuthError(
+                f"{key} selects a custom endpoint. Set GPTME_CLOUD_API_KEY "
+                "with a key for that endpoint instead of signing in to gptme.ai."
+            ) from None
+
+    if not interactive or is_output_json():
         return False
 
     response = console.input(
@@ -436,15 +559,25 @@ def _maybe_authenticate_gptme_interactively(
     if response and response.lower() not in {"y", "yes"}:
         return False
 
-    from .llm.llm_gptme import DEFAULT_SERVICE_URL, device_flow_authenticate
-
-    service_url = config.get_env("GPTME_CLOUD_BASE_URL") or DEFAULT_SERVICE_URL
-    service_url = service_url.rstrip("/").removesuffix("/v1")
-    device_flow_authenticate(server_url=service_url)
+    # The device flow always authenticates against the default gptme.ai
+    # service, and get_api_key() reads the default token path. Keying the
+    # token by GPTME_CLOUD_BASE_URL saved it where the retried init never
+    # looks. Matches `gptme setup`.
+    device_flow_authenticate(server_url=DEFAULT_SERVICE_URL)
     return True
 
 
-class CompactRichHandler(RichHandler):
+class ReplyAwareRichHandler(RichHandler):
+    """RichHandler that never starts a record in the middle of a streamed reply line."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        from .util.terminal import end_reply_line
+
+        end_reply_line(self.console.file)
+        super().emit(record)
+
+
+class CompactRichHandler(ReplyAwareRichHandler):
     """RichHandler variant for user-facing CLIs.
 
     Hides the level label for INFO and below (WARNING/ERROR still shown)
@@ -494,8 +627,9 @@ def init_logging(verbose, *, stderr: bool = True, compact: bool = True):
     conversation output (verbose mode disables it to keep full detail).
     The server passes compact=False to keep conventional log output.
     """
+    allow_unencodable_stdout()
     compact = compact and not verbose
-    handler_cls = CompactRichHandler if compact else RichHandler
+    handler_cls = CompactRichHandler if compact else ReplyAwareRichHandler
     if not stderr:
         # Use the shared Rich Console (same instance rprint uses) so log
         # output is serialized with streaming assistant output through a
@@ -529,6 +663,7 @@ def init_logging(verbose, *, stderr: bool = True, compact: bool = True):
     logging.getLogger("openai").setLevel(logging.INFO)
     # set httpx logging to WARNING
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     # Apply deduplication filter for OpenTelemetry connection errors

@@ -5,11 +5,12 @@ from typing import (
     TYPE_CHECKING,
     Literal,
     TypedDict,
-    cast,
-    get_args,
 )
 
 from typing_extensions import NotRequired
+
+from ..._providers import PROVIDERS as PROVIDERS
+from ..._providers import BuiltinProvider as BuiltinProvider
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -17,8 +18,8 @@ if TYPE_CHECKING:
     from ...config import Config
     from ...tools.base import ToolFormat
 
-# Pattern to match date suffixes like -20250929 or -20250514
-_DATE_SUFFIX_PATTERN = re.compile(r"-\d{8}$")
+# Pattern to match date suffixes: Anthropic-style -20250929, OpenAI-style -2024-11-20
+_DATE_SUFFIX_PATTERN = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$")
 
 # Pattern to extract the model family prefix (letters and hyphens before a version number)
 # e.g. "claude-sonnet-4-6" -> "claude-sonnet", "gpt-5-mini" -> "gpt-", "grok-4-1-fast" -> "grok-"
@@ -47,28 +48,6 @@ MODEL_ALIASES: dict[str, dict[str, str]] = {
     },
 }
 
-# Built-in providers (static list)
-BuiltinProvider = Literal[
-    "openai",
-    "openai-subscription",
-    "anthropic",
-    "azure",
-    "openrouter",
-    "requesty",
-    "gptme",
-    "gemini",
-    "groq",
-    "xai",
-    "grok-subscription",
-    "deepseek",
-    "moonshot",
-    "nvidia",
-    "local",
-    "mock",
-]
-PROVIDERS: list[BuiltinProvider] = cast(
-    list[BuiltinProvider], get_args(BuiltinProvider)
-)
 
 # Provider aliases: maps friendly alias strings to their canonical built-in provider name.
 # Allows users to write e.g. ``gptme.ai/model`` as a synonym for ``gptme/model``.
@@ -101,6 +80,7 @@ Provider = BuiltinProvider | CustomProvider
 
 PROVIDERS_OPENAI: list[BuiltinProvider]
 PROVIDERS_OPENAI = [
+    "opencode-go",
     "openai",
     "azure",
     "openrouter",
@@ -129,6 +109,20 @@ def infer_supports_mid_system(*names: str) -> bool:
         if "qwen3.5" in normalized:
             return False
     return True
+
+
+@dataclass(frozen=True)
+class PriceTier:
+    """Prices (USD per 1M tokens) that apply once a prompt reaches a size.
+
+    Mirrors OpenRouter's ``pricing.overrides[]`` long-context tiers. ``None``
+    for ``price_cache_read`` means the tier does not change the base cache rate.
+    """
+
+    min_prompt_tokens: int
+    price_input: float
+    price_output: float
+    price_cache_read: float | None = None
 
 
 @dataclass(frozen=True)
@@ -172,6 +166,42 @@ class ModelMeta:
     # Subscription models preserve token counts but have zero marginal USD cost.
     pricing_type: Literal["per_token", "subscription"] = "per_token"
 
+    # Explicit default compaction budget for models validated near their full
+    # window. None applies the conservative long-window cap. Kept last to avoid
+    # shifting the existing positional constructor fields.
+    context_budget: float | int | None = None
+
+    # USD per 1M cached input tokens. None means no explicit model rate;
+    # zero is a known free cache read. Keep last for positional compatibility.
+    price_cache_read: float | None = None
+
+    # Long-context price tiers, ascending by min_prompt_tokens. Empty for flat
+    # pricing. Kept last for positional compatibility.
+    price_tiers: tuple[PriceTier, ...] = ()
+
+    def effective_prices(self, prompt_tokens: int) -> tuple[float, float, float | None]:
+        """Return (price_input, price_output, price_cache_read) for a prompt size.
+
+        Picks the largest tier whose ``min_prompt_tokens`` the prompt reaches;
+        falls back to the base prices. A tier without a cache rate keeps the
+        base cache rate.
+        """
+        price_input, price_output, price_cache_read = (
+            self.price_input,
+            self.price_output,
+            self.price_cache_read,
+        )
+        for tier in self.price_tiers:
+            if prompt_tokens < tier.min_prompt_tokens:
+                break
+            price_input, price_output = tier.price_input, tier.price_output
+            price_cache_read = (
+                tier.price_cache_read
+                if tier.price_cache_read is not None
+                else self.price_cache_read
+            )
+        return price_input, price_output, price_cache_read
+
     @property
     def full(self) -> str:
         # For unknown providers (including custom providers), the model field
@@ -211,38 +241,65 @@ class ProviderPlugin:
 
         provider = ProviderPlugin(
             name="minimax",
+            base_url="https://api.minimax.io/v1",
             api_key_env="MINIMAX_API_KEY",
-            base_url="https://api.minimax.chat/v1",
             models=[
+                ModelMeta(
+                    provider="unknown",
+                    model="minimax/MiniMax-M3.1-Flash",
+                    context=1_000_000,
+                    max_output=524_288,
+                    price_input=0.15,
+                    price_output=0.6,
+                    price_cache_read=0.015,
+                    supports_vision=True,
+                    supports_reasoning=True,
+                    default_tool_format="tool",
+                ),
                 ModelMeta(
                     provider="unknown",
                     model="minimax/MiniMax-M3",
                     context=1_000_000,
+                    # Upper standard tier (>512k input tokens); shorter prompts cost less.
                     price_input=0.6,
                     price_output=2.4,
                     supports_vision=True,
                     supports_reasoning=True,
-                ),
-                ModelMeta(
-                    provider="unknown",
-                    model="minimax/MiniMax-M2.7",
-                    context=204_800,
-                    price_input=0.3,
-                    price_output=1.2,
-                    supports_reasoning=True,
+                    default_tool_format="tool",
                 ),
             ],
+        )
+
+    For providers that do not use an API key (e.g. those authenticating via
+    per-request payment or a custom ``init`` function), omit ``api_key_env``::
+
+        provider = ProviderPlugin(
+            name="blockrun",
+            base_url="https://api.blockrun.ai/v1",
+            # api_key_env omitted — BlockRun uses x402 per-request payment
+            models=[...],
         )
     """
 
     name: str
     """Provider name, e.g. ``"minimax"``.  Must be unique across all installed providers."""
 
-    api_key_env: str
-    """Name of the environment variable that holds the API key, e.g. ``"MINIMAX_API_KEY"``."""
+    api_key_env: str | None = None
+    """Name of the environment variable that holds the API key, e.g. ``"MINIMAX_API_KEY"``.
 
-    base_url: str
-    """Base URL for the OpenAI-compatible API endpoint, e.g. ``"https://api.minimax.chat/v1"``."""
+    Set to ``None`` for providers that do not use an API key (e.g. those using
+    per-request payment or a custom :attr:`init` function that handles auth).
+
+    .. note:: Field order is preserved from when this field was required, so
+       existing positional constructions ``ProviderPlugin(name, api_key_env,
+       base_url)`` keep working."""
+
+    base_url: str = ""
+    """Base URL for the OpenAI-compatible API endpoint, e.g. ``"https://api.minimax.io/v1"``."""
+    """Name of the environment variable that holds the API key, e.g. ``"MINIMAX_API_KEY"``.
+
+    Set to ``None`` for providers that do not use an API key (e.g. those using
+    per-request payment or a custom :attr:`init` function that handles auth)."""
 
     models: list["ModelMeta"] = field(default_factory=list)
     """List of :class:`ModelMeta` objects describing the available models.
@@ -266,10 +323,13 @@ class ProviderPlugin:
 class _ModelDictMeta(TypedDict):
     context: int
     max_output: NotRequired[int]
+    context_budget: NotRequired[float | int]
 
     # price in USD per 1M tokens
     price_input: NotRequired[float]
     price_output: NotRequired[float]
+    price_cache_read: NotRequired[float | None]
+    price_tiers: NotRequired[tuple[PriceTier, ...]]
 
     supports_streaming: NotRequired[bool]
     supports_vision: NotRequired[bool]

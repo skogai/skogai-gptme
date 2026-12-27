@@ -77,7 +77,6 @@ from typing import TYPE_CHECKING
 
 import click
 
-from ..tools._allowlist import READ_ONLY_TOOL_PRESET
 from ..util.gh import infer_owner_repo, run_gh_json
 from ..util.git_cmd import GIT_CMD
 from ..util.review import (
@@ -87,6 +86,7 @@ from ..util.review import (
     ReviewFinding,
     ReviewStatus,
 )
+from ..util.tool_presets import READ_ONLY_TOOL_PRESET
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -132,6 +132,8 @@ def _get_pr_diff(owner: str, repo: str, pr_number: int) -> str | None:
             ["gh", "pr", "diff", str(pr_number), "--repo", f"{owner}/{repo}"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
             check=False,
         )
@@ -151,7 +153,8 @@ def _get_pr_diff(owner: str, repo: str, pr_number: int) -> str | None:
 # ---------------------------------------------------------------------------
 
 #: Maximum diff characters to include in the review prompt.  Diffs larger than
-#: this are truncated with a notice.  Kept generous (≈200k chars) so most PRs
+#: this are truncated and the artifact is marked INCOMPLETE (see
+#: :func:`_describe_unreviewed_diff`).  Kept generous (≈200k chars) so most PRs
 #: fit without truncation, while preventing context-window exhaustion on very
 #: large diffs.
 _MAX_DIFF_CHARS = 200_000
@@ -174,6 +177,40 @@ _FINDINGS_JSON_SCHEMA = """\
 }"""
 _REVIEW_OUTPUT_MARKER = "GPTME_REVIEW_FINDINGS_V1"
 _REVIEW_OUTPUT_NONCE_PLACEHOLDER = "__GPTME_REVIEW_OUTPUT_NONCE__"
+
+
+#: Maximum file names listed when a truncated diff is reported.
+_MAX_UNREVIEWED_FILES_LISTED = 20
+
+_DIFF_FILE_HEADER_RE = re.compile(r"^diff --git (.+)$", re.MULTILINE)
+
+
+def _describe_unreviewed_diff(diff: str) -> str | None:
+    """Describe what :func:`_build_review_prompt` cuts from *diff*, or ``None``.
+
+    A review of a truncated diff must not look complete.  Names every file whose
+    section ends beyond the cut, including the one the cut falls in.
+    """
+    if len(diff) <= _MAX_DIFF_CHARS:
+        return None
+    headers = list(_DIFF_FILE_HEADER_RE.finditer(diff))
+    ends = [h.start() for h in headers[1:]] + [len(diff)]
+    files = [
+        header.group(1).rpartition(" b/")[2]
+        for header, end in zip(headers, ends)
+        if end > _MAX_DIFF_CHARS
+    ]
+    message = (
+        f"diff truncated: only the first {_MAX_DIFF_CHARS:,} of {len(diff):,} "
+        "characters were reviewed"
+    )
+    if files:
+        message += "; not fully reviewed: " + ", ".join(
+            files[:_MAX_UNREVIEWED_FILES_LISTED]
+        )
+        if len(files) > _MAX_UNREVIEWED_FILES_LISTED:
+            message += f" and {len(files) - _MAX_UNREVIEWED_FILES_LISTED} more"
+    return message
 
 
 def _build_review_prompt(
@@ -238,7 +275,9 @@ def _build_review_prompt(
         "Focus on:",
         "- Correctness bugs and logic errors",
         "- Security vulnerabilities (injection, unsafe deserialization, secret leakage …)",
-        "- Missing or incorrect test coverage",
+        "- Defects in tests this PR adds or changes: an assertion that passes",
+        "  vacuously, a fixture that stubs the wrong thing, a non-hermetic test",
+        "  that depends on the environment",
         "- API contract violations or breaking changes",
         "- Severe style / readability problems that harm maintainability",
         "",
@@ -246,6 +285,51 @@ def _build_review_prompt(
         "- Nitpicks or pure style preferences",
         "- Issues that are already fixed within the same diff",
         "- Missing features not implied by the PR description",
+        "- Missing test coverage, except under the rule below",
+        "",
+        "## Test-coverage findings — the three-clause rule",
+        "",
+        "Do NOT file a finding whose only remedy is adding a test, unless ALL",
+        "THREE of the following hold.  If you cannot satisfy all three, say",
+        "nothing — an unmet clause is not a lower-severity version of the same",
+        "finding, it is not a finding.",
+        "",
+        "1. **Name the input.**  State a specific input, sequence, or upstream",
+        "   response that you believe produces wrong behaviour, concretely",
+        "   enough to paste into a test.  If you cannot name it, you are asking",
+        "   for coverage, not reporting a defect.",
+        "2. **It must cross a boundary this PR does not own.**  The assertion",
+        "   must pin a contract between the changed code and something that",
+        "   already depends on it or that it already depends on: an output shape",
+        "   or ordering another component parses, a public or plugin import",
+        "   surface, a third-party API response shape, a dependency's behaviour.",
+        "   Coverage of a function this PR just wrote does not qualify, however",
+        "   many branches it has.",
+        "3. **It must be able to fail without anyone editing this PR's code.**",
+        "   Either (a) the test distinguishes current behaviour from the",
+        "   behaviour you claim is correct — say which, so it fails today if you",
+        "   are right; or (b) the contract in (2) belongs to something outside",
+        "   this repository, and you name the upstream artifact (SDK, endpoint,",
+        "   header, plugin host) whose change would break it.  A test written",
+        "   against code this PR owns, asserting what that code already does,",
+        "   can only fail when someone edits that code — it is authored to pass",
+        "   and is not worth a review round.",
+        "",
+        "**Never file** these, in any wording: 'this path is untested', 'the",
+        "tests do not assert X', 'consider adding a test for Y', 'no test covers",
+        "the new branch', 'the PR adds no tests', 'a regression here would go",
+        "undetected'.  Every one of those is clause 1 unmet.",
+        "",
+        "This rule does NOT apply to a defect *in* a test the diff touches — a",
+        "test that passes vacuously, stubs the wrong object, or depends on the",
+        "environment is a bug in the diff and is reported like any other bug.",
+        "Nor does it apply to a defect in non-test code that you happen to",
+        "mention is untested: report the defect, and drop the coverage sentence.",
+        "",
+        "Mocking is not a disqualifier — say what the mock pins, not that it is",
+        "a mock.  Do not ask for a test to be parametrised, and do not object to",
+        "a test being mock-heavy; neither predicts whether a test ever catches",
+        "anything here.",
         "",
     ]
 
@@ -428,7 +512,6 @@ _FORBIDDEN_REVIEW_TOOLS = frozenset(
         "append",
         "patch",
         "patch_many",
-        "patch_anchored",
         "morph",
         "hashline_edit",
         "browser",
@@ -766,7 +849,43 @@ def _spawn_review_session(
         "output_marker": output_marker,
     }
     if completed.returncode != 0 and completed.stderr.strip():
-        summary["error"] = completed.stderr.strip().splitlines()[-1]
+        stderr_lines = completed.stderr.strip().splitlines()
+        # The literal last line is almost always a benign shutdown/cleanup log
+        # (e.g. "Telemetry shutdown successfully" from an atexit handler) that
+        # runs after any fatal error, so picking it unconditionally masks the
+        # real failure entirely. Prefer the last contiguous error-level
+        # ("· ERROR ...") block instead — an earlier recoverable error can
+        # sit above an informational line and then the actual fatal error.
+        # Top-level log messages are prefixed with "·"; wrapped continuation
+        # lines are indented without it, so the block ends at the next
+        # top-level line that isn't itself tagged ERROR (e.g. that same
+        # trailing shutdown message).
+        error_indices = [
+            i
+            for i, line in enumerate(stderr_lines)
+            if line.lstrip().startswith("·") and "ERROR" in line
+        ]
+        if error_indices:
+            last = error_indices[-1]
+            error_start = last
+            for i in range(last - 1, -1, -1):
+                line = stderr_lines[i]
+                if line.lstrip().startswith("·"):
+                    if "ERROR" in line:
+                        error_start = i
+                    else:
+                        break
+            error_end = len(stderr_lines)
+            for i in range(last + 1, len(stderr_lines)):
+                line = stderr_lines[i]
+                if line.lstrip().startswith("·") and "ERROR" not in line:
+                    error_end = i
+                    break
+            summary["error"] = " ".join(
+                line.strip() for line in stderr_lines[error_start:error_end]
+            )
+        else:
+            summary["error"] = stderr_lines[-1]
 
     return completed.stdout, summary
 
@@ -1095,7 +1214,7 @@ def review_pr(
         cat my.diff | gptme-util review pr 1234 --repo owner/repo --diff -
 
     \b
-    Pipeline example (stage 1 → stage 2):
+    Pipeline example (stage 1 -> stage 2):
         gptme-util review pr 1234 --save artifact.json
         gptme-util review watch --artifact artifact.json
 
@@ -1210,6 +1329,10 @@ def review_pr(
         _emit_artifact(artifact, save_path)
         return
 
+    unreviewed = _describe_unreviewed_diff(diff)
+    if unreviewed:
+        click.echo(f"  ⚠️  {unreviewed}", err=True)
+
     # ------------------------------------------------------------------
     # Build prompt and run review session
     # ------------------------------------------------------------------
@@ -1302,12 +1425,16 @@ def review_pr(
     # ------------------------------------------------------------------
     # Build and emit artifact
     # ------------------------------------------------------------------
-    # Determine review_status: COMPLETE only if session succeeded AND no validation errors
+    # COMPLETE only if the session saw the whole diff, succeeded, and produced no
+    # validation errors
     review_status = (
         ReviewStatus.COMPLETE
-        if (not session_failed and validation_errors == 0)
+        if (not session_failed and validation_errors == 0 and not unreviewed)
         else ReviewStatus.INCOMPLETE
     )
+
+    if unreviewed:
+        session_error = "; ".join(filter(None, [session_error, unreviewed]))
 
     artifact = ReviewArtifact(
         pr_owner=owner,

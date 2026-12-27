@@ -9,7 +9,7 @@ import os
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from typing_extensions import Self
 
@@ -20,17 +20,50 @@ from .models import (
     ProjectConfig,
     ScriptHookConfig,
     UserConfig,
+    mcp_server_destination,
+    mcp_servers_by_name,
+    overlay_mcp_secrets,
 )
 from .project import (
     _config_logged_workspaces,
     _get_project_config_cached,
     get_project_config,
 )
-from .user import load_user_config
+from .user import (
+    USER_CONFIG_SOURCE_LOCAL,
+    get_default_model_source,
+    load_user_config,
+    set_config_value,
+)
+
+if TYPE_CHECKING:
+    from ..commands.resume_prompt import ResumePromptArgs
 
 logger = logging.getLogger(__name__)
 
-ModelSourceKind = Literal["cli", "chat_config", "models.default", "MODEL"]
+# False on a server with a ``--tools`` allowlist, see ``allow_conversation_mcp_servers``.
+_conversation_mcp_servers_allowed = True
+
+
+def allow_conversation_mcp_servers(allowed: bool) -> None:
+    """Set process-wide whether a conversation may bring its own MCP servers.
+
+    Starting a server runs its command, whatever the tool allowlist says. When not
+    allowed, a conversation can only switch servers of the user and project config
+    on and off.
+    """
+    global _conversation_mcp_servers_allowed
+    _conversation_mcp_servers_allowed = allowed
+
+
+ModelSourceKind = Literal[
+    "cli",
+    "chat_config",
+    "environment",
+    "project",
+    "models.default",
+    "MODEL",
+]
 
 
 @dataclass()
@@ -45,9 +78,21 @@ class Config:
     user: UserConfig = field(default_factory=load_user_config)
     project: ProjectConfig | None = None
     chat: ChatConfig | None = None
+    # Context-local overrides that beat every other source (including os.environ).
+    # Used to scope a setting to one thread, e.g. a subagent's per-call reasoning_effort.
+    env_overrides: dict[str, str] = field(default_factory=dict, repr=False)
     # Runtime-only provenance for a model already resolved into chat.model.
     # The value guard prevents a later explicit model from inheriting stale provenance.
     _model_source: tuple[ModelSourceKind, str] | None = field(default=None, repr=False)
+    # Runtime-only, set by setup_config_from_cli() when an existing conversation
+    # is resumed with -m: True if it names a different model than the saved one,
+    # False if it names the same one, None when -m was not passed or the
+    # conversation is new. See gptme.commands.resume_prompt.
+    _cli_resume_model_changed: bool | None = field(default=None, repr=False)
+    # Runtime-only, set with it: the tool format saved before this resume.
+    _cli_resume_saved_format: str | None = field(default=None, repr=False)
+    # Runtime-only, set by the CLI/TUI on a resume: the prompt choices of this run.
+    _cli_resume_prompt: "ResumePromptArgs | None" = field(default=None, repr=False)
 
     @classmethod
     def from_workspace(cls, workspace: Path) -> Self:
@@ -78,18 +123,35 @@ class Config:
 
     @property
     def mcp(self) -> MCPConfig:
-        """Get the MCP configuration, merging user and project configurations."""
+        """Get the MCP configuration, merging user, project, and chat layers.
+
+        Chat-layer servers still win on identity (name, command, url, enabled),
+        but secret env/headers for a matching user/project server are taken
+        from that global layer so key rotation applies to leftover snapshots.
+        """
         # Override MCP config from project config and chat config if present, merging mcp servers
         servers: list[MCPServerConfig] = []
 
         enabled = False
         auto_start = False
 
+        global_by_name = mcp_servers_by_name(
+            self.project.mcp if self.project else None,
+            self.user.mcp if self.user else None,
+        )
+
         # merge mcp servers
         if self.chat and self.chat.mcp:
             for server in self.chat.mcp.servers:
+                configured = global_by_name.get(server.name)
+                if not _conversation_mcp_servers_allowed and (
+                    configured is None
+                    or mcp_server_destination(server)
+                    != mcp_server_destination(configured)
+                ):
+                    continue
                 if server.name not in [s.name for s in servers]:
-                    servers.append(server)
+                    servers.append(overlay_mcp_secrets(server, configured))
 
         if self.project and self.project.mcp:
             for server in self.project.mcp.servers:
@@ -101,18 +163,24 @@ class Config:
                 if server.name not in [s.name for s in servers]:
                     servers.append(server)
 
-        # merge mcp config
+        # merge mcp config: the user layer is the base, stronger layers only
+        # override the scalars they actually declare, so a project (or chat)
+        # layer that just adds servers inherits `enabled`/`auto_start`.
         if self.user and self.user.mcp:
             enabled = self.user.mcp.enabled
             auto_start = self.user.mcp.auto_start
 
         if self.project and self.project.mcp:
-            enabled = self.project.mcp.enabled
-            auto_start = self.project.mcp.auto_start
+            if self.project.mcp.enabled_declared:
+                enabled = self.project.mcp.enabled
+            if self.project.mcp.auto_start_declared:
+                auto_start = self.project.mcp.auto_start
 
         if self.chat and self.chat.mcp:
-            enabled = self.chat.mcp.enabled
-            auto_start = self.chat.mcp.auto_start
+            if self.chat.mcp.enabled_declared:
+                enabled = self.chat.mcp.enabled
+            if self.chat.mcp.auto_start_declared:
+                auto_start = self.chat.mcp.auto_start
 
         mcp = MCPConfig(
             enabled=enabled,
@@ -130,19 +198,30 @@ class Config:
         ``~``/absolute (or expanduser-resolved); project paths resolve against
         the workspace when relative. Returns ``(paths, enabled)``.
 
-        The ``enabled`` allowlist is the **union** of the user and project lists
-        (empty => ``None``, meaning all discovered plugins are enabled). The
+        The ``enabled`` allowlist is the **union** of the user and project lists. The
         union is intentionally restrictive: a global allowlist set by the user
         also constrains plugins discovered from project paths, so a project
         cannot silently load plugins the user hasn't opted into. To allow a
         project's plugins under a user allowlist, add them to either list.
+
+        A layer that omits ``enabled`` adds no constraint; if both omit it the
+        allowlist is ``None`` ("all plugins"). ``enabled = []`` is an allowlist
+        with nothing in it, so ``[]`` is returned ("no plugins") unless the
+        other layer names some.
         """
         paths: list[Path] = []
-        enabled: list[str] = []
+        allowlists = [self.user.plugins.enabled]
+
+        def _resolve(path: Path) -> Path:
+            try:
+                return path.resolve()
+            except (OSError, RuntimeError, ValueError):
+                # Unresolvable configured path (symlink loop, over-long name,
+                # NUL byte): dedup on the raw path; discover_plugins skips it.
+                return path
 
         def _add_path(path: Path) -> None:
-            resolved = path.resolve()
-            if resolved not in {p.resolve() for p in paths}:
+            if _resolve(path) not in {_resolve(p) for p in paths}:
                 paths.append(path)
 
         # User-level plugins. Paths are expanduser-resolved; use absolute or
@@ -150,7 +229,6 @@ class Config:
         # location, which may differ from the default in tests/multi-profile).
         for path_str in self.user.plugins.paths:
             _add_path(Path(path_str).expanduser())
-        enabled.extend(self.user.plugins.enabled)
 
         # Project-level plugins (relative paths resolve against the workspace)
         if self.project and self.project.plugins:
@@ -159,23 +237,36 @@ class Config:
                 if not path.is_absolute() and self.project._workspace:
                     path = self.project._workspace / path
                 _add_path(path)
-            enabled.extend(self.project.plugins.enabled)
+            allowlists.append(self.project.plugins.enabled)
 
-        # Dedupe enabled, preserving order. Empty => None (all plugins enabled).
-        deduped_enabled = list(dict.fromkeys(enabled))
-        return paths, (deduped_enabled or None)
+        declared = [names for names in allowlists if names is not None]
+        if not declared:
+            return paths, None
+        # Union, deduped, preserving order.
+        return paths, list(dict.fromkeys(name for names in declared for name in names))
+
+    def plugins_disabled(self) -> bool:
+        """True if the effective allowlist is empty (``[plugins] enabled = []``)."""
+        return self.get_plugin_config()[1] == []
 
     def get_env(self, key: str, default: str | None = None) -> str | None:
         """Gets an environment variable, checks the config file if it's not set in the environment.
 
         Checks both ``GPTME_<KEY>`` and ``<KEY>`` forms for environment variables,
         with the prefixed form taking precedence. Config file lookups always use
-        the bare (unprefixed) key.
+        the bare (unprefixed) key. An explicit chat.reasoning_effort beats the
+        process default for THINKING_EFFORT, below runtime env_overrides only.
         """
         prefixed = f"GPTME_{key}" if not key.startswith("GPTME_") else key
         bare = key.removeprefix("GPTME_") if key.startswith("GPTME_") else key
         return (
-            os.environ.get(prefixed)
+            self.env_overrides.get(bare)
+            or (
+                self.chat and self.chat.reasoning_effort
+                if bare == "THINKING_EFFORT"
+                else None
+            )
+            or os.environ.get(prefixed)
             or os.environ.get(bare)
             or (self.chat and self.chat.env.get(bare))
             or (self.project and self.project.env.get(bare))
@@ -234,6 +325,10 @@ def reload_config() -> Config:
     # Model provenance is runtime-only state: reloading the config files must not
     # erase which layer the session's already-resolved model came from.
     model_source = config._model_source if config is not None else None
+    # The conversation's ChatConfig and runtime env overrides are not stored
+    # in the files being reloaded, so carry them over as well.
+    chat = config.chat if config is not None else None
+    env_overrides = dict(config.env_overrides) if config is not None else {}
     if config is None:
         config = Config()
         _config_var.set(config)
@@ -244,6 +339,8 @@ def reload_config() -> Config:
         config = Config()
         _config_var.set(config)
     config._model_source = model_source
+    config.chat = chat
+    config.env_overrides = env_overrides
 
     # Clear tools cache so MCP tools are recreated with new config
     from gptme.tools import clear_tools  # fmt: skip
@@ -298,18 +395,18 @@ def resolve_model_source(
     env_model = config.get_env("MODEL")
     if env_model:
         user_env_model = config.user.env.get("MODEL")
-        if env_model != user_env_model:
-            return env_model, "MODEL"
-        # Same string as the user config's [env].MODEL. A more specific layer
-        # may hold that string too, and those still outrank [models].default.
         if env_model in (
             os.environ.get("GPTME_MODEL"),
             os.environ.get("MODEL"),
         ):
-            return env_model, "MODEL"
+            return env_model, "environment"
         if config.chat and config.chat.env.get("MODEL") == env_model:
-            return env_model, "MODEL"
+            return env_model, "chat_config"
         if config.project and config.project.env.get("MODEL") == env_model:
+            return env_model, "project"
+        if env_model != user_env_model:
+            # Defensive fallback for a future Config.get_env layer that has not
+            # yet been represented structurally above.
             return env_model, "MODEL"
 
     if default := config.user.models.default:
@@ -319,3 +416,14 @@ def resolve_model_source(
     if env_model:
         return env_model, "MODEL"
     return None
+
+
+def save_default_model(model: str, reload: bool = True) -> None:
+    """Make ``model`` the user's default, so that the next start uses it.
+
+    Writes ``[models].default``, which outranks ``[env].MODEL``, and writes it to
+    ``config.local.toml`` when that file sets the default: it overrides
+    ``config.toml``, so a write there would change nothing.
+    """
+    local = get_default_model_source() == USER_CONFIG_SOURCE_LOCAL
+    set_config_value("models.default", model, reload=reload, local=local)

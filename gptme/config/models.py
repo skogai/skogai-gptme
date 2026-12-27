@@ -5,13 +5,16 @@ including their serialization helpers (from_dict, to_dict, merge).
 """
 
 import logging
+import math
 import re
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from typing_extensions import Self
 
+from ..constants import valid_color
 from ..context.config import ContextConfig
 from ..context.selector.config import ContextSelectorConfig
 from ..util import path_with_tilde
@@ -24,6 +27,15 @@ logger = logging.getLogger(__name__)
 VALID_PROJECT_SYSTEM_PROMPTS = {"full", "short"}
 MAX_SCRIPT_HOOK_TIMEOUT = 300
 
+# env/header keys whose values are secrets in MCP server configs.
+# Keep in sync with conversation-config API redaction.
+MCP_SECRET_KEY_RE = re.compile(r"(?i)(api[_-]?key|secret|password|token|auth)")
+
+
+def is_mcp_secret_key(key: object) -> bool:
+    """Whether an MCP env/header key looks like a credential."""
+    return bool(MCP_SECRET_KEY_RE.search(str(key)))
+
 
 def _pop_object_section(config_data: dict, key: str) -> dict:
     """Pop a nested config section and require it to be an object."""
@@ -33,6 +45,132 @@ def _pop_object_section(config_data: dict, key: str) -> dict:
     if not isinstance(value, dict):
         raise ValueError(f"{key} must be an object")
     return value
+
+
+def _pop_table_or_default(config_data: dict, key: str) -> dict:
+    """Pop a user config section, warning and using ``{}`` if it isn't a table."""
+    value = config_data.pop(key, {})
+    if not isinstance(value, dict):
+        logger.warning(f"[{key}] should be a table, got {type(value).__name__}")
+        return {}
+    return value
+
+
+def _drop_malformed_plugin_tables(plugin: dict) -> dict:
+    """Drop non-table ``[plugin]`` entries from a project config with a warning.
+
+    Plugins read their entry as a table. One stray value must not discard the
+    rest of the project config.
+    """
+    for name, section in list(plugin.items()):
+        if not isinstance(section, dict):
+            logger.warning(
+                "plugin.%s in the project config must be a table, got %s (skipped)",
+                name,
+                type(section).__name__,
+            )
+            del plugin[name]
+    return plugin
+
+
+def _drop_malformed_env_entries(env: dict, source: str | Path) -> dict:
+    """Drop non-scalar ``[env]`` values from a config file before normalising.
+
+    A hand-edited config file is not a runtime default: a stray compound value
+    must not prevent startup, resuming a conversation, or listing conversations.
+    Runtime defaults stay strict (``_stringify_env`` raises on them).
+    """
+    for key, value in list(env.items()):
+        if isinstance(value, (dict, list)):
+            logger.warning(
+                "env.%s in %s must be a scalar value (skipped)",
+                key,
+                source,
+            )
+            del env[key]
+    return env
+
+
+def _stringify_env(env: dict) -> dict[str, str]:
+    """Normalise ``[env]`` values to the strings a process env would hold.
+
+    TOML lets users write ``KEY = true``/``false``/``0``. Left as bool/int,
+    ``Config.get_env``'s ``or`` chain skips falsy values (so an explicit
+    ``false`` is ignored) and ``get_env_bool`` crashes calling ``.lower()``.
+    """
+    result: dict[str, str] = {}
+    for key, value in env.items():
+        # JSON chat configs can contain null: keep treating that as unset.
+        if value is None:
+            continue
+        if isinstance(value, (dict, list)):
+            raise ValueError(f"env.{key} must be a scalar value")
+        result[key] = str(value).lower() if isinstance(value, bool) else str(value)
+    return result
+
+
+def _require_str_list(key: str, value):
+    """Require a config value to be a list of strings (None passes through)."""
+    if value is not None and (
+        not isinstance(value, list) or not all(isinstance(v, str) for v in value)
+    ):
+        raise ValueError(f"{key} must be a list of strings")
+    return value
+
+
+def _require_str(key: str, value):
+    """Require a config value to be a string (None passes through)."""
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{key} must be a string, got {type(value).__name__}")
+    return value
+
+
+def _require_bool(key: str, value):
+    """Require a config value to be a TOML boolean (None passes through).
+
+    A quoted ``"false"`` is a non-empty string, so it would read as true.
+    """
+    if value is not None and not isinstance(value, bool):
+        raise ValueError(f"{key} must be true or false, got {type(value).__name__}")
+    return value
+
+
+_MCP_NULLABLE_KEYS = ("enabled", "auto_start", "servers")
+
+
+def _drop_null_keys(table: Any, keys: tuple[str, ...]) -> bool:
+    """Remove ``keys`` whose value is null, so a null reads as omitted.
+
+    A partial config that sets a key to null declares nothing; the key then
+    inherits from the lower layer instead of overriding it or failing.
+    Returns whether any key was dropped.
+    """
+    dropped = False
+    if isinstance(table, dict):
+        for key in keys:
+            if key in table and table[key] is None:
+                del table[key]
+                dropped = True
+    return dropped
+
+
+def _disable_malformed_mcp_flags(mcp: Any, source: str | Path) -> None:
+    """Set non-boolean ``[mcp]`` activation flags from a config file to ``false``.
+
+    Dropping the key instead would inherit it from a lower layer, so a quoted
+    ``"false"`` could leave MCP enabled.
+    """
+    if not isinstance(mcp, dict):
+        return
+    for key in ("enabled", "auto_start"):
+        if key in mcp and not isinstance(mcp[key], bool):
+            logger.warning(
+                "mcp.%s in %s must be true or false, got %s (using false)",
+                key,
+                source,
+                type(mcp[key]).__name__,
+            )
+            mcp[key] = False
 
 
 def _build_section(section_name: str, section_cls, section_data: dict):
@@ -50,8 +188,9 @@ class PluginsConfig:
     # Plugin search paths (relative to config directory or absolute)
     paths: list[str] = field(default_factory=list)
 
-    # Optional: plugin allowlist (empty = all discovered plugins enabled)
-    enabled: list[str] = field(default_factory=list)
+    # Optional: plugin allowlist. None (key omitted) = all discovered plugins,
+    # [] = no plugins.
+    enabled: list[str] | None = None
 
 
 @dataclass
@@ -64,10 +203,13 @@ class ScriptHookConfig:
     priority: int = 0
 
     def __post_init__(self) -> None:
-        if self.event not in {"session.start", "session.end"}:
+        for key in ("event", "command"):
+            if not isinstance(getattr(self, key), str):
+                raise ValueError(f"hooks.scripts {key} must be a string")
+        if self.event not in {"session.start", "session.end", "turn.blocked"}:
             raise ValueError(
                 f"unsupported hooks.scripts event {self.event!r}; "
-                "expected session.start or session.end"
+                "expected session.start, session.end or turn.blocked"
             )
         if not self.command.strip():
             raise ValueError("hooks.scripts command must not be empty")
@@ -100,11 +242,71 @@ class MCPServerConfig:
     env: dict = field(default_factory=dict)
     url: str = ""
     headers: dict = field(default_factory=dict)
+    transport: str = ""
+    # A pre-registered OAuth client, for servers without dynamic client
+    # registration. The redirect URI to register is
+    # http://127.0.0.1:<oauth_redirect_port>/callback. The secret is read from
+    # the named environment variable, so it never sits in the config file.
+    oauth_client_id: str = ""
+    oauth_client_secret_env: str = ""
+    oauth_redirect_port: int = 0
+
+    def __post_init__(self) -> None:
+        # Dataclasses do not type-check fields, and API payloads can carry
+        # JSON nulls. A quoted ``"false"`` is truthy, so it would start a
+        # server the user meant to disable; a null cannot be saved to TOML;
+        # a non-string url or transport crashes is_http/is_sse later.
+        if not isinstance(self.name, str):
+            raise ValueError(
+                f"mcp.servers name must be a string, got {type(self.name).__name__}"
+            )
+        where = f"mcp.servers[{self.name!r}]"
+        if not isinstance(self.enabled, bool):
+            raise ValueError(
+                f"{where}.enabled must be true or false, "
+                f"got {type(self.enabled).__name__}"
+            )
+        for key in (
+            "command",
+            "url",
+            "transport",
+            "oauth_client_id",
+            "oauth_client_secret_env",
+        ):
+            if not isinstance(getattr(self, key), str):
+                raise ValueError(f"{where}.{key} must be a string")
+        if not isinstance(self.args, list) or not all(
+            isinstance(arg, str) for arg in self.args
+        ):
+            raise ValueError(f"{where}.args must be a list of strings")
+        for key in ("env", "headers"):
+            table = getattr(self, key)
+            if not isinstance(table, dict) or not all(
+                isinstance(k, str) and v is not None and not isinstance(v, (dict, list))
+                for k, v in table.items()
+            ):
+                raise ValueError(f"{where}.{key} must map strings to strings")
+            # Hand-written `env = { PORT = 8080 }` means "8080", as in `[env]`.
+            setattr(self, key, _stringify_env(table))
+        port = self.oauth_redirect_port
+        if not isinstance(port, int) or isinstance(port, bool):
+            raise ValueError(f"{where}.oauth_redirect_port must be an integer")
 
     @property
     def is_http(self) -> bool:
         """Check if this is an HTTP MCP server."""
         return bool(self.url and self.url.startswith(("http://", "https://")))
+
+    @property
+    def is_sse(self) -> bool:
+        """Check if this server uses the legacy SSE transport.
+
+        True when ``transport = "sse"`` is set explicitly, or when the URL path
+        ends with ``/sse`` (the conventional FastMCP SSE endpoint suffix).
+        """
+        if self.transport:
+            return self.transport.strip().lower() == "sse"
+        return self.is_http and urlparse(self.url).path.rstrip("/").endswith("/sse")
 
 
 @dataclass
@@ -117,17 +319,29 @@ class ProviderConfig:
     api_key_env: str | None = None
     default_model: str | None = None
 
+    def __post_init__(self) -> None:
+        # Callers already turn TypeError into "skip this provider" (or a
+        # strict ValueError); an int name used to crash `providers list`.
+        for key in ("name", "base_url"):
+            if not isinstance(getattr(self, key), str):
+                raise TypeError(f"provider {key} must be a string")
+        for key in ("api_key", "api_key_env", "default_model"):
+            val = getattr(self, key)
+            if val is not None and not isinstance(val, str):
+                raise TypeError(f"provider {key} must be a string")
+
     def get_api_key(self, config: "Config") -> str:
         """Get the API key from direct value or environment variable."""
         if self.api_key:
             return self.api_key
         if self.api_key_env:
             return config.get_env_required(self.api_key_env)
-        # Default to provider name in uppercase
-        return (
-            config.get_env(f"{self.name.upper().replace('-', '_')}_API_KEY")
-            or "default-key"
-        )
+        return config.get_env(self.default_api_key_env) or "default-key"
+
+    @property
+    def default_api_key_env(self) -> str:
+        """The variable read when neither key setting is given."""
+        return f"{self.name.upper().replace('-', '_')}_API_KEY"
 
 
 @dataclass
@@ -137,12 +351,42 @@ class MCPConfig:
     enabled: bool = False
     auto_start: bool = False
     servers: list[MCPServerConfig] = field(default_factory=list)
+    # from_dict() records which keys the layer declares, so merging and saving
+    # distinguish inheritance from explicit ``false`` overrides. Programmatic
+    # configs are explicit, including merged configs returned by Config.mcp.
+    enabled_declared: bool = field(default=True, repr=False, compare=False)
+    auto_start_declared: bool = field(default=True, repr=False, compare=False)
+    servers_declared: bool = field(default=True, repr=False, compare=False)
+
+    def to_dict(self) -> dict:
+        """Serialize only the on-disk ``[mcp]`` schema.
+
+        The ``*_declared`` fields are merge bookkeeping, not configuration, so
+        they must not reach a written config file (where they would come back
+        as unknown keys).
+        """
+        result: dict = {"servers": [asdict(server) for server in self.servers]}
+        if self.enabled_declared:
+            result["enabled"] = self.enabled
+        if self.auto_start_declared:
+            result["auto_start"] = self.auto_start
+        return result
 
     @classmethod
     def from_dict(cls, doc: dict) -> Self:
         """Create a MCPConfig instance from a dictionary. Warns about unknown keys."""
+        enabled_declared = "enabled" in doc
+        auto_start_declared = "auto_start" in doc
+        servers_declared = "servers" in doc
         enabled = doc.pop("enabled", False)
         auto_start = doc.pop("auto_start", False)
+        # Not _require_bool: it passes None, and a JSON null here would override
+        # a lower layer and then fail to serialize to TOML.
+        for key, flag in (("enabled", enabled), ("auto_start", auto_start)):
+            if not isinstance(flag, bool):
+                raise ValueError(
+                    f"mcp.{key} must be true or false, got {type(flag).__name__}"
+                )
         raw_servers = doc.pop("servers", [])
         if not isinstance(raw_servers, list):
             raise ValueError("mcp.servers must be a list")
@@ -160,7 +404,268 @@ class MCPConfig:
             enabled=enabled,
             auto_start=auto_start,
             servers=servers,
+            enabled_declared=enabled_declared,
+            auto_start_declared=auto_start_declared,
+            servers_declared=servers_declared,
         )
+
+
+def _mcp_server_entry_constructs(server: dict[str, Any]) -> bool:
+    """Return True if ``server`` can construct an ``MCPServerConfig``."""
+    try:
+        MCPServerConfig(**server)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _parse_mcp_config(mcp_data: Any, *, strict: bool) -> MCPConfig:
+    """Parse the ``[mcp]`` section.
+
+    ``strict=True`` is for admin-managed ``config.runtime.toml``: schema
+    errors must fail loudly so ``load_user_config`` can attribute them to the
+    runtime path. ``strict=False`` skips malformed user/local entries with
+    a warning. Activation flags are an exception: ``load_user_config``
+    rejects non-booleans before calling this parser (per-server flags before
+    merging), since ignoring a disable override can leave a server enabled.
+    The stricter ``MCPConfig.from_dict``
+    (used for per-chat/project config validated over the HTTP API) always
+    raises, so that path can turn client input into a clean 4xx.
+    """
+    if not isinstance(mcp_data, dict):
+        msg = f"[mcp] should be a table, got {type(mcp_data).__name__}"
+        if strict:
+            raise ValueError(msg)
+        logger.warning(msg)
+        return MCPConfig()
+    mcp_data = dict(mcp_data)
+    enabled = mcp_data.pop("enabled", False)
+    auto_start = mcp_data.pop("auto_start", False)
+    if strict:
+        _require_bool("mcp.enabled", enabled)
+        _require_bool("mcp.auto_start", auto_start)
+    raw_servers = mcp_data.pop("servers", [])
+    if not isinstance(raw_servers, list):
+        msg = f"mcp.servers should be a list, got {type(raw_servers).__name__}"
+        if strict:
+            raise ValueError(msg)
+        logger.warning(msg)
+        raw_servers = []
+    servers: list[MCPServerConfig] = []
+    for server in raw_servers:
+        if not isinstance(server, dict):
+            msg = f"mcp.servers entries must be objects, got {type(server).__name__}"
+            if strict:
+                raise ValueError(msg)
+            logger.warning(f"{msg} (skipped)")
+            continue
+        try:
+            servers.append(MCPServerConfig(**server))
+        except (TypeError, ValueError) as e:
+            name = server.get("name", "<unnamed>")
+            if strict:
+                raise ValueError(f"mcp.servers entry invalid: {e}") from e
+            logger.warning(f"Skipping invalid mcp.servers entry {name!r}: {e}")
+    if mcp_data:
+        logger.warning(f"Unknown keys in MCP config: {sorted(mcp_data.keys())}")
+    return MCPConfig(enabled=enabled, auto_start=auto_start, servers=servers)
+
+
+def mcp_servers_by_name(*layers: MCPConfig | None) -> dict[str, MCPServerConfig]:
+    """First-wins map of server name → config across MCP layers.
+
+    Callers pass layers strongest-first (project, user).
+    """
+    result: dict[str, MCPServerConfig] = {}
+    for layer in layers:
+        if layer is None:
+            continue
+        for server in layer.servers:
+            if server.name not in result:
+                result[server.name] = server
+    return result
+
+
+def _mcp_public_env(values: dict | None) -> tuple[tuple[str, str], ...]:
+    """Non-secret env/header values, which can redirect a server's traffic.
+
+    Mirrors ``_mcp_server_signature`` in ``gptme/server/api_v2.py``: a stdio
+    server's env can point it at another endpoint just as an HTTP url can, so
+    these values define the destination a credential would be sent to.
+    Secret values are omitted; they are what the overlay binds.
+    """
+    if not isinstance(values, dict):
+        return ()
+    return tuple(
+        sorted(
+            (str(key), str(value))
+            for key, value in values.items()
+            if not is_mcp_secret_key(str(key))
+        )
+    )
+
+
+def mcp_server_destination(server: MCPServerConfig | dict) -> tuple:
+    """Public endpoint identity used before inheriting global MCP secrets.
+
+    Command, args, url, transport, and non-secret env/header values decide
+    where credentials are sent. Enabled is omitted so toggling a leftover
+    snapshot does not detach it from the global server. Secret values are
+    omitted; they are what we bind.
+    """
+    if isinstance(server, dict):
+        command = server.get("command") or ""
+        args = server.get("args") or []
+        url = server.get("url") or ""
+        transport = server.get("transport") or ""
+        env = server.get("env")
+        headers = server.get("headers")
+        oauth = (
+            server.get("oauth_client_id") or "",
+            server.get("oauth_client_secret_env") or "",
+            server.get("oauth_redirect_port") or 0,
+        )
+    else:
+        command = server.command or ""
+        args = server.args or []
+        url = server.url or ""
+        transport = server.transport or ""
+        env = server.env
+        headers = server.headers
+        oauth = (
+            server.oauth_client_id,
+            server.oauth_client_secret_env,
+            server.oauth_redirect_port,
+        )
+    return (
+        command,
+        tuple(args) if isinstance(args, list) else (),
+        url,
+        transport,
+        _mcp_public_env(env),
+        _mcp_public_env(headers),
+        oauth,
+    )
+
+
+def _replace_inherited_secret_values(values: dict, source_values: dict) -> dict:
+    """Keep non-secret keys; take secret keys exclusively from ``source_values``."""
+    return {
+        **{k: v for k, v in values.items() if not is_mcp_secret_key(k)},
+        **{k: v for k, v in source_values.items() if is_mcp_secret_key(k)},
+    }
+
+
+def overlay_mcp_secrets(
+    server: MCPServerConfig, source: MCPServerConfig | None
+) -> MCPServerConfig:
+    """Copy secret env/headers from ``source`` onto ``server``.
+
+    Only when name *and* destination match: otherwise a leftover snapshot
+    that later pointed at a different URL would inherit the global
+    ``Authorization`` header. Matching destinations also drop secret keys
+    the global server no longer has, so rotation/removal takes effect.
+    Conversation-only servers (no matching global name or destination)
+    keep the values they stored.
+    """
+    if source is None or mcp_server_destination(server) != mcp_server_destination(
+        source
+    ):
+        return server
+    env = _replace_inherited_secret_values(dict(server.env), source.env)
+    headers = _replace_inherited_secret_values(dict(server.headers), source.headers)
+    if env == dict(server.env) and headers == dict(server.headers):
+        return server
+    return replace(server, env=env, headers=headers)
+
+
+def mcp_dict_has_secret_values(mcp_dict: dict) -> bool:
+    """Whether a raw ``[mcp]`` dict stores any secret env/header value.
+
+    ``ChatConfig.save()`` strips inherited secrets by loading the user and
+    project config. Skip that work, and its failure modes, when there is
+    nothing that could be stripped.
+    """
+    servers = mcp_dict.get("servers")
+    if not isinstance(servers, list):
+        return False
+    for srv in servers:
+        if not isinstance(srv, dict):
+            continue
+        for field_name in ("env", "headers"):
+            values = srv.get(field_name)
+            if isinstance(values, dict) and any(
+                is_mcp_secret_key(str(key)) for key in values
+            ):
+                return True
+    return False
+
+
+def strip_inherited_mcp_secrets_dict(
+    mcp_dict: dict, global_by_name: dict[str, MCPServerConfig]
+) -> dict:
+    """Drop secret env/headers that a matching global MCP server owns.
+
+    Used when persisting a conversation ``config.toml`` so leftover snapshots
+    stop retaining rotated or removed API keys. Servers with a different
+    destination keep their own secrets.
+
+    A row that only repeats the global server (same destination and
+    ``enabled``) is removed instead of emptied. ``Config.mcp`` merges the
+    global server in its place, and later edits to it apply. An emptied row
+    would shadow the edited server by name while no longer matching its
+    destination, leaving the conversation without a credential. This applies
+    whether or not the row still holds a secret, so a snapshot stripped by an
+    earlier save is cleaned up too. A row sharing its name with another one is
+    kept: removing it would expose the next.
+
+    Because a stored secret cannot be
+    told apart from an inherited copy, a conversation that wants its own
+    credential for a global server uses a different server name; a PATCH that
+    tries to set one on the matching server is refused (see
+    ``_mcp_secret_override_error`` in ``gptme/server/api_v2.py``).
+    """
+    servers = mcp_dict.get("servers")
+    if not isinstance(servers, list):
+        return mcp_dict
+    new_servers: list = []
+    changed = False
+    names = [srv.get("name") for srv in servers if isinstance(srv, dict)]
+    for srv in servers:
+        if not isinstance(srv, dict):
+            new_servers.append(srv)
+            continue
+        name = srv.get("name")
+        source = global_by_name.get(name) if isinstance(name, str) else None
+        if source is None or mcp_server_destination(srv) != mcp_server_destination(
+            source
+        ):
+            new_servers.append(srv)
+            continue
+        stripped_srv = dict(srv)
+        for field_name in ("env", "headers"):
+            values = srv.get(field_name)
+            if isinstance(values, dict):
+                stripped_srv[field_name] = {
+                    k: v for k, v in values.items() if not is_mcp_secret_key(k)
+                }
+        # The destination already matches, so a unique row that agrees on
+        # ``enabled`` only repeats the global server. Drop it even when it
+        # holds no secret any more: a snapshot stripped by an earlier save
+        # would otherwise keep shadowing later edits to the global definition.
+        if names.count(name) == 1 and srv.get("enabled", True) == source.enabled:
+            changed = True
+            continue
+        if stripped_srv != srv:
+            changed = True
+            new_servers.append(stripped_srv)
+        else:
+            new_servers.append(srv)
+    if not changed:
+        return mcp_dict
+    result = dict(mcp_dict)
+    result["servers"] = new_servers
+    return result
 
 
 @dataclass
@@ -201,6 +706,11 @@ class UserIdentityConfig:
     about: str | None = None
     response_preference: str | None = None
     avatar: str | None = None
+    color: str | None = None
+    """Display color for the user's name (hex, ``rgb(...)`` or a color name)."""
+
+    def __post_init__(self) -> None:
+        self.color = valid_color(self.color, "user")
 
 
 @dataclass
@@ -216,17 +726,40 @@ class ModelsConfig:
     # Default chat model (fully-qualified id). Formal alternative to the MODEL
     # env var; takes precedence over MODEL but below an explicit per-chat model.
     default: str | None = None
+    summary: str | None = None
 
     # User-curated favorite models (fully-qualified ids, e.g.
     # "anthropic/claude-opus-4-8"). Surfaced prominently in model pickers.
     favorites: list[str] = field(default_factory=list)
+
+    # Per-model overrides from ``[models."provider/model"]`` tables.
+    overrides: dict[str, "ModelConfig"] = field(default_factory=dict)
+
+    def get_context_budget(self, model_id: str) -> float | int | None:
+        override = self.overrides.get(model_id)
+        return override.context_budget if override is not None else None
+
+
+@dataclass
+class ModelConfig:
+    """Configuration overrides for one fully-qualified model ID."""
+
+    context_budget: float | int | None = None
 
 
 @dataclass
 class SettingsConfig:
     """Project/user settings that affect CLI defaults."""
 
-    gear: int | None = None
+
+@dataclass
+class TuiConfig:
+    """Settings for the Textual TUI (``gptme-tui``)."""
+
+    # Shell command rendering the status bar: gets a JSON payload on stdin
+    # (Claude Code statusline-compatible fields plus a "gptme" block) and
+    # prints one or more lines, ANSI colors allowed. Unset: built-in status.
+    statusline: str | None = None
 
 
 @dataclass
@@ -241,6 +774,9 @@ class UserConfig:
     providers: list[ProviderConfig] = field(default_factory=list)
     lessons: "LessonsConfig | None" = None
 
+    # Context management defaults, layered below project configuration.
+    context: ContextConfig = field(default_factory=ContextConfig)
+
     # Model-related preferences (favorites, ...), under a [models] section.
     models: "ModelsConfig" = field(default_factory=lambda: ModelsConfig())
 
@@ -253,6 +789,9 @@ class UserConfig:
 
     # Lifecycle hooks that apply across projects.
     hooks: HooksConfig = field(default_factory=HooksConfig)
+
+    # TUI settings, under a [tui] section.
+    tui: TuiConfig = field(default_factory=TuiConfig)
 
     # Plugin-specific configuration namespace (user-level)
     # Allows plugins to have their own config sections like [plugin.retrieval]
@@ -272,6 +811,40 @@ class RagConfig:
     workspace_only: bool = True
     paths: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        # TOML does not type-check hand-edited values: a quoted "false" is
+        # truthy (it would enable RAG), and paths = "src" would reach
+        # gptme-rag one character per argument.
+        for key in ("enabled", "post_process", "workspace_only"):
+            _require_bool(f"rag.{key}", getattr(self, key))
+        for key, types in (("max_tokens", int), ("min_relevance", (int, float))):
+            value = getattr(self, key)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, types)
+            ):
+                expected = "an integer" if types is int else "a number"
+                raise ValueError(
+                    f"rag.{key} must be {expected}, got {type(value).__name__}"
+                )
+        # 0 means no limit, as it always has.
+        if self.max_tokens is not None and self.max_tokens < 0:
+            raise ValueError(
+                "rag.max_tokens must be a positive integer, or 0 for no limit, "
+                f"got {self.max_tokens}"
+            )
+        if self.min_relevance is not None:
+            try:
+                finite = math.isfinite(self.min_relevance)
+            except OverflowError:  # int too large for a float
+                finite = False
+            if not finite:
+                raise ValueError(
+                    f"rag.min_relevance must be a finite number, got {self.min_relevance}"
+                )
+        for key in ("post_process_model", "post_process_prompt"):
+            _require_str(f"rag.{key}", getattr(self, key))
+        _require_str_list("rag.paths", self.paths)
+
 
 @dataclass
 class AgentConfig:
@@ -288,6 +861,25 @@ class AgentConfig:
         dashboard = "https://myagent.github.io/dashboard/"
         repo      = "https://github.com/myorg/myagent"
     """
+    color: str | None = None
+    """Display color for the agent's name (hex, ``rgb(...)`` or a color name)."""
+
+    def __post_init__(self) -> None:
+        # Required: None would pass the shared helper, then to_dict() drops
+        # it and the next load of the written [agent] table fails.
+        if not isinstance(self.name, str):
+            raise ValueError(
+                f"agent.name must be a string, got {type(self.name).__name__}"
+            )
+        _require_str("agent.avatar", self.avatar)
+        if self.urls is not None and not (
+            isinstance(self.urls, dict)
+            and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in self.urls.items()
+            )
+        ):
+            raise ValueError("agent.urls must be a table of strings")
+        self.color = valid_color(self.color, "agent")
 
 
 @dataclass
@@ -298,25 +890,17 @@ class LessonsConfig:
 
 
 @dataclass
-class ArchitectConfig:
-    """Configuration for architect/editor coder split.
+class ShellConfig:
+    """Configuration for the shell tool."""
 
-    When enabled, planning (architect model) and editing (editor model) are
-    split into separate turns. The architect model produces a natural-language
-    plan without tools, then the editor model executes against the plan.
+    spool_quota_mb: int = 32
+    """Per-job output byte cap in MiB (default 32).
+
+    Raise this in workspaces that run verbose commands such as ``cargo build``
+    or large test suites.  The env var ``GPTME_SHELL_MAX_OUTPUT_BYTES`` and the
+    ``[env] SHELL_MAX_OUTPUT_BYTES`` key still take precedence, so existing
+    overrides continue to work unchanged.
     """
-
-    enabled: bool = False
-    """Enable architect/editor split mode."""
-
-    architect_model: str | None = None
-    """Model to use for the planning turn. Falls back to the primary model."""
-
-    editor_model: str | None = None
-    """Model to use for the editing turn. Falls back to a cheaper fast model."""
-
-    auto_accept: bool = False
-    """Skip user confirmation between architect and editor turns."""
 
 
 @dataclass
@@ -335,6 +919,97 @@ class SubagentConfig:
         [subagent]
         max_concurrent = 4
     """
+
+    drain_timeout: float | None = None
+    """Seconds a non-interactive parent waits for its running subagents.
+
+    When the prompt queue is exhausted (ordinary final text) while owned
+    subagents are still running, the session waits event-driven, without
+    LLM polling, for at most this many seconds in total, continuing once per
+    terminal result. ``0`` (default) ends immediately and cancels them with a
+    warning. Explicit ``complete`` never waits. Resolution order:
+    ``GPTME_SUBAGENT_DRAIN_TIMEOUT`` env var > this field > ``0``.
+    """
+
+
+# Raw project-config keys (top level, or inside a [prompt] table) and the
+# ProjectConfig field each one sets.
+_PROJECT_KEY_FIELDS = {
+    "base_prompt": "base_prompt",
+    "files": "files",
+    "exclude": "exclude",
+    "context_cmd": "context_cmd",
+    "hooks": "hooks",
+    "rag": "rag",
+    "agent": "agent",
+    "lessons": "lessons",
+    "context": "context",
+    "context_selector": "context",
+    "plugins": "plugins",
+    "plugin": "plugin",
+    "env": "env",
+    "mcp": "mcp",
+    "subagent": "subagent",
+    "shell": "shell",
+    "settings": "settings",
+}
+_PROMPT_SECTION_FIELDS = (
+    "prompt",
+    "system",
+    "base_prompt",
+    "files",
+    "exclude",
+    "context_cmd",
+)
+
+
+def _explicit_project_fields(config_data: dict) -> frozenset[str]:
+    """ProjectConfig fields that ``config_data`` sets, mirroring ``from_dict``."""
+    explicit: set[str] = set()
+    prompt_data = config_data.get("prompt")
+    if isinstance(prompt_data, dict):
+        # A [prompt] table owns these keys; from_dict ignores top-level copies.
+        explicit.update(
+            k for k in _PROMPT_SECTION_FIELDS if prompt_data.get(k) is not None
+        )
+        flat_prompt_keys = set(_PROMPT_SECTION_FIELDS)
+    else:
+        if prompt_data is not None:
+            explicit.add("prompt")
+        flat_prompt_keys = set()
+    explicit.update(
+        name
+        for key, name in _PROJECT_KEY_FIELDS.items()
+        if config_data.get(key) is not None and key not in flat_prompt_keys
+    )
+    # from_dict only builds an MCPConfig for a non-empty table, so an empty
+    # ``mcp = {}`` declares nothing and must not clear inherited servers.
+    if not config_data.get("mcp"):
+        explicit.discard("mcp")
+    return frozenset(explicit)
+
+
+def _merge_mcp(base: MCPConfig | None, override: MCPConfig | None) -> MCPConfig | None:
+    """Layer ``override`` over ``base`` per key, honouring the declared flags.
+
+    A key the override did not declare (``enabled``, ``auto_start``) inherits
+    from ``base``; replacing the whole object would leave it undeclared, so the
+    written ``gptme.toml`` would omit it and read back as ``False``. Servers
+    come from the override when it declares ``servers`` (even an empty list,
+    which clears them), else from ``base``.
+    """
+    if base is None or override is None:
+        return override
+    return MCPConfig(
+        enabled=override.enabled if override.enabled_declared else base.enabled,
+        auto_start=(
+            override.auto_start if override.auto_start_declared else base.auto_start
+        ),
+        servers=override.servers if override.servers_declared else base.servers,
+        enabled_declared=base.enabled_declared or override.enabled_declared,
+        auto_start_declared=base.auto_start_declared or override.auto_start_declared,
+        servers_declared=base.servers_declared or override.servers_declared,
+    )
 
 
 @dataclass
@@ -364,9 +1039,9 @@ class ProjectConfig:
 
     plugins: PluginsConfig = field(default_factory=PluginsConfig)
 
-    architect: ArchitectConfig = field(default_factory=ArchitectConfig)
-
     subagent: SubagentConfig = field(default_factory=SubagentConfig)
+
+    shell: ShellConfig = field(default_factory=ShellConfig)
 
     settings: SettingsConfig = field(default_factory=SettingsConfig)
 
@@ -377,16 +1052,41 @@ class ProjectConfig:
 
     env: dict[str, str] = field(default_factory=dict)
     mcp: MCPConfig | None = None
+    # Set by trust.withhold_untrusted() on the copy whose sensitive surfaces were
+    # removed; points at the full config so the trust prompt can show them.
+    _untrusted_original: "ProjectConfig | None" = field(
+        default=None, repr=False, compare=False
+    )
+    # Fields the source dict set explicitly (from_dict only). merge() uses it to
+    # tell an explicit reset (``hooks.scripts = []``) from an omitted section.
+    _explicit_fields: frozenset[str] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @classmethod
     def from_dict(cls, config_data: dict, workspace: Path | None = None) -> Self:
         """Create a ProjectConfig instance from a dictionary. Warns about unknown keys."""
+        # Before the presence record: a null declares nothing (it is omitted).
+        # Work on copies of the nested tables: the caller's dict keeps its nulls.
+        for section in ("mcp", "hooks"):
+            if isinstance(config_data.get(section), dict):
+                config_data[section] = dict(config_data[section])
+        _drop_null_keys(config_data.get("mcp"), _MCP_NULLABLE_KEYS)
+        # ``scripts`` is the only recognised ``hooks`` key, so a null there
+        # declares nothing and keeps the inherited hooks, whatever unknown keys
+        # sit beside it. A bare ``[hooks]`` (empty from the start) stays
+        # explicit and still clears them.
+        hooks_scripts_null = _drop_null_keys(config_data.get("hooks"), ("scripts",))
+        explicit_fields = _explicit_project_fields(config_data)
+        if hooks_scripts_null:
+            explicit_fields = explicit_fields - {"hooks"}
         # Support new "prompt" section or old-style base_prompt + files + context_cmd
         prompt_data = config_data.pop("prompt", None)
         system: str | None = None
         if isinstance(prompt_data, dict):
             # New format: [prompt] section with nested values
-            prompt = prompt_data.pop("prompt", None)
+            prompt_data = dict(prompt_data)
+            prompt = _require_str("prompt.prompt", prompt_data.pop("prompt", None))
             system = prompt_data.pop("system", None)
             if system is not None and (
                 not isinstance(system, str)
@@ -394,17 +1094,28 @@ class ProjectConfig:
             ):
                 valid = ", ".join(sorted(VALID_PROJECT_SYSTEM_PROMPTS))
                 raise ValueError(f"prompt.system must be one of: {valid}")
-            base_prompt = prompt_data.pop("base_prompt", None)
-            files = prompt_data.pop("files", None)
-            exclude = prompt_data.pop("exclude", [])
-            context_cmd = prompt_data.pop("context_cmd", None)
+            base_prompt = _require_str(
+                "prompt.base_prompt", prompt_data.pop("base_prompt", None)
+            )
+            files = _require_str_list("prompt.files", prompt_data.pop("files", None))
+            exclude = _require_str_list(
+                "prompt.exclude", prompt_data.pop("exclude", [])
+            )
+            context_cmd = _require_str(
+                "prompt.context_cmd", prompt_data.pop("context_cmd", None)
+            )
         else:
             # Old format: flat structure, prompt_data contains the prompt string
-            prompt = prompt_data
-            base_prompt = config_data.pop("base_prompt", None)
-            files = config_data.pop("files", None)
-            exclude = []
-            context_cmd = config_data.pop("context_cmd", None)
+            prompt = _require_str("prompt", prompt_data)
+            base_prompt = _require_str(
+                "base_prompt", config_data.pop("base_prompt", None)
+            )
+            files = _require_str_list("files", config_data.pop("files", None))
+            # to_dict() writes exclude at the top level, so read it back here
+            exclude = _require_str_list("exclude", config_data.pop("exclude", []))
+            context_cmd = _require_str(
+                "context_cmd", config_data.pop("context_cmd", None)
+            )
 
         hooks_data = _pop_object_section(config_data, "hooks")
         script_hooks_data = hooks_data.pop("scripts", [])
@@ -435,7 +1146,9 @@ class ProjectConfig:
         )
 
         lessons_data = _pop_object_section(config_data, "lessons")
-        lessons = LessonsConfig(dirs=lessons_data.get("dirs", []))
+        lessons = LessonsConfig(
+            dirs=_require_str_list("lessons.dirs", lessons_data.get("dirs", []))
+        )
 
         # Handle unified context config (replaces GPTME_FRESH + context_selector)
         # Support both old and new config formats for backward compatibility
@@ -449,61 +1162,60 @@ class ProjectConfig:
         elif context_selector_data:
             # Create ContextConfig with selector from old config
             selector = ContextSelectorConfig.from_dict(context_selector_data)
-            context = ContextConfig(enabled=False, selector=selector)
+            context = ContextConfig(selector=selector)
         else:
             # No config, use defaults
             context = ContextConfig()
 
         plugins_data = _pop_object_section(config_data, "plugins")
         plugins = PluginsConfig(
-            paths=plugins_data.get("paths", []),
-            enabled=plugins_data.get("enabled", []),
+            paths=_require_str_list("plugins.paths", plugins_data.get("paths", [])),
+            enabled=(
+                _require_str_list("plugins.enabled", plugins_data["enabled"])
+                if "enabled" in plugins_data
+                else None
+            ),
         )
-        env = _pop_object_section(config_data, "env")
+        env_source = (
+            path_with_tilde(workspace / "gptme.toml")
+            if workspace is not None
+            else "project config"
+        )
+        env = _stringify_env(
+            _drop_malformed_env_entries(
+                _pop_object_section(config_data, "env"), env_source
+            )
+        )
         mcp: MCPConfig | None = None
         mcp_data = config_data.pop("mcp", None)
         if mcp_data is not None and not isinstance(mcp_data, dict):
             raise ValueError("mcp must be an object")
         if mcp_data:
+            _disable_malformed_mcp_flags(mcp_data, "the project config")
             mcp = MCPConfig.from_dict(mcp_data)
 
         # Extract plugin-prefixed keys (e.g., [plugin.retrieval] -> plugin["retrieval"])
         # This allows plugins to have their own config sections without triggering warnings
         plugin_config: dict[str, dict] = {}
-        if plugin_data := config_data.pop("plugin", None):
+        plugin_data = config_data.pop("plugin", None)
+        if plugin_data is not None:
             # Handle [plugin] section with nested subsections
             if not isinstance(plugin_data, dict):
                 raise ValueError("plugin must be an object")
-            plugin_config = plugin_data
-
-        # Parse architect config from TOML dict
-        architect = ArchitectConfig()
-        if architect_data := config_data.pop("architect", None):
-            if not isinstance(architect_data, dict):
-                raise ValueError("architect must be an object")
-            known_keys = set(ArchitectConfig.__dataclass_fields__)
-            unknown = {k for k in architect_data if k not in known_keys}
-            if unknown:
-                logger.warning(f"Unknown keys in architect config: {unknown} (ignored)")
-            architect = ArchitectConfig(
-                **{k: v for k, v in architect_data.items() if k in known_keys}
-            )
+            plugin_config = _drop_malformed_plugin_tables(plugin_data)
 
         subagent = _build_section(
             "subagent", SubagentConfig, _pop_object_section(config_data, "subagent")
         )
 
-        settings = _build_section(
-            "settings", SettingsConfig, _pop_object_section(config_data, "settings")
+        shell = _build_section(
+            "shell", ShellConfig, _pop_object_section(config_data, "shell")
         )
-        if settings.gear is not None:
-            from ..gears import parse_gear
 
-            try:
-                settings.gear = parse_gear(settings.gear)
-            except ValueError as exc:
-                raise ValueError(f"settings.gear {exc}") from exc
-
+        settings_data = _pop_object_section(config_data, "settings")
+        # `gear` was removed; discard it from older project configs.
+        settings_data.pop("gear", None)
+        settings = _build_section("settings", SettingsConfig, settings_data)
         # Warn about unknown keys and drop them instead of passing them through
         # as kwargs (which would crash with "unexpected keyword argument").
         if config_data:
@@ -524,18 +1236,67 @@ class ProjectConfig:
             agent=agent,
             lessons=lessons,
             context=context,
-            architect=architect,
             plugins=plugins,
             plugin=plugin_config,
             env=env,
             mcp=mcp,
             subagent=subagent,
+            shell=shell,
             settings=settings,
+            _explicit_fields=explicit_fields,
         )
 
     def merge(self, other: Self) -> Self:
-        """Merge another ProjectConfig into this one."""
-        return replace(self, **dict(other.to_dict().items()))
+        """Merge another ProjectConfig into this one.
+
+        Fields ``other`` sets override this config's value; the rest are kept.
+        For a config parsed by ``from_dict`` "sets" means the source dict named
+        the field with a non-null value. An explicit empty or default value
+        (``hooks.scripts = []``) clears the inherited one. For a config built
+        in code, which carries no
+        presence record, it means the value differs from the default. Values stay
+        typed: merging through ``to_dict()`` turned nested configs such as
+        ``agent`` into plain dicts and replaced every field of ``self`` with
+        ``other``'s defaults.
+        """
+        explicit = other._explicit_fields
+        overrides: dict[str, Any] = {}
+        for f in fields(other):
+            if not f.init or f.name.startswith("_"):
+                continue
+            value = getattr(other, f.name)
+            if explicit is not None:
+                if f.name in explicit:
+                    overrides[f.name] = (
+                        _merge_mcp(self.mcp, value) if f.name == "mcp" else value
+                    )
+                continue
+            default = (
+                f.default_factory() if f.default_factory is not MISSING else f.default
+            )
+            if value != default:
+                overrides[f.name] = value
+        merged = replace(self, **overrides)
+        # Keep the base's presence record through a merge with a code-built
+        # config, adding the fields that merge overrode, so a later merge still
+        # sees an explicit clear (``exclude = []``) as an override.
+        merged._explicit_fields = (
+            self._explicit_fields
+            | (explicit if explicit is not None else overrides.keys())
+            if self._explicit_fields is not None
+            else None
+        )
+        # ``to_dict`` skips private fields, so the withheld source pointer would
+        # be dropped and a withheld config would look like its own full config
+        # (the trust prompt would then disclose only the shell surfaces).
+        if (
+            self._untrusted_original is not None
+            or other._untrusted_original is not None
+        ):
+            merged._untrusted_original = (self._untrusted_original or self).merge(
+                other._untrusted_original or other
+            )
+        return merged
 
     def to_dict(self) -> dict:
         """Convert ProjectConfig to a dictionary. Returns a dict with non-'mcp' and non-'env' keys nested under a 'project' key, and 'env' and 'mcp' as top-level keys."""
@@ -563,5 +1324,7 @@ class ProjectConfig:
                 if not k.startswith("_")
             }
         )
+        if self.mcp is not None:
+            config_dict["mcp"] = self.mcp.to_dict()
 
         return config_dict

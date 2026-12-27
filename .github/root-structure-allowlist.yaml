@@ -20,8 +20,10 @@ allowed_entries:
   - docker-compose.yml
   - gptme.toml
   - mypy.ini
-  - poetry.lock
+  - uv.lock
   - pyproject.toml
+  # file-size-ratchet hook ceilings (ErikBjare/bob#1615).
+  - file-size-baseline.json
 
   # Directories
   - docs

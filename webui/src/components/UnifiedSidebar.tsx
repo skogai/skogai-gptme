@@ -1,21 +1,17 @@
-import {
-  PenSquare,
-  Plus,
-  Filter,
-  Upload,
-  Clock,
-  CheckCircle,
-  XCircle,
-  RefreshCw,
-  GitBranch,
-} from 'lucide-react';
+import { PenSquare, Plus, Filter, Upload, GitBranch, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ConversationList } from './ConversationList';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { TaskStateIcon } from './TaskState';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { folderName, matchesAgent } from '@/utils/workspaceUtils';
+
 import type { ConversationSummary } from '@/types/conversation';
 import type { Task } from '@/types/task';
+import type { ExternalSessionCatalogItem } from '@/types/api';
+import { serverRegistry$ } from '@/stores/servers';
+import { useWorkspaceSelection } from '@/hooks/useWorkspaceSelection';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
-import { selectedWorkspace$, selectedAgent$ } from '@/stores/sidebar';
+import { selectedAgent$ } from '@/stores/sidebar';
 import { Card, CardContent } from '@/components/ui/card';
 import { useApi } from '@/contexts/ApiContext';
 import { initConversation } from '@/stores/conversations';
@@ -28,8 +24,12 @@ import { toast } from 'sonner';
 import type { ChangeEvent, FC } from 'react';
 import { use$ } from '@legendapp/state/react';
 import { type Observable } from '@legendapp/state';
-import { useState, useMemo, useRef, useCallback } from 'react';
-import { conversationsQueryKey } from '@/hooks/useConversationsInfiniteQuery';
+import { useState, useMemo, useRef, useCallback, useEffect } from 'react';
+import {
+  conversationsQueryKey,
+  conversationsCredentialsScope,
+} from '@/hooks/useConversationsInfiniteQuery';
+import { displayNameFromId, generateConversationId } from '@/utils/conversationId';
 
 // Simplified task display component for sidebar
 const TaskListItem: FC<{ task: Task; isSelected: boolean; onClick: () => void }> = ({
@@ -37,19 +37,6 @@ const TaskListItem: FC<{ task: Task; isSelected: boolean; onClick: () => void }>
   isSelected,
   onClick,
 }) => {
-  const getStatusIcon = (status: Task['status']) => {
-    switch (status) {
-      case 'pending':
-        return <Clock className="h-3 w-3 text-yellow-500" />;
-      case 'active':
-        return <RefreshCw className="h-3 w-3 animate-spin text-blue-500" />;
-      case 'completed':
-        return <CheckCircle className="h-3 w-3 text-green-700 dark:text-green-400" />;
-      case 'failed':
-        return <XCircle className="h-3 w-3 text-red-500" />;
-    }
-  };
-
   return (
     <div
       role="button"
@@ -67,7 +54,7 @@ const TaskListItem: FC<{ task: Task; isSelected: boolean; onClick: () => void }>
       }}
     >
       <div className="flex items-start gap-2">
-        {getStatusIcon(task.status)}
+        <TaskStateIcon task={task} className="mt-0.5 h-3 w-3" />
         <div className="flex-1 overflow-hidden">
           <p className="line-clamp-2 text-xs font-medium">{task.content}</p>
           <p className="text-xs text-muted-foreground">
@@ -133,28 +120,103 @@ export const UnifiedSidebar: FC<Props> = ({
   onOpenInSplitView,
   selectedExternalId,
 }) => {
-  const selectedWorkspace = use$(selectedWorkspace$);
+  const activeServerId = use$(serverRegistry$.activeServerId);
+  const { workspace: selectedWorkspace, setWorkspace: setCatalogWorkspace } =
+    useWorkspaceSelection();
   const selectedAgent = use$(selectedAgent$);
   const location = useLocation();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const routeAgentPath = searchParams.get('agentPath');
+  const routeAgentServer = searchParams.get('server') || undefined;
+  const hasSessionFilters =
+    location.pathname.startsWith('/external-sessions') &&
+    ['workspace', 'agent', 'harness', 'kind'].some((key) => !!searchParams.get(key));
+
   const { api, connectionConfig, isConnected$ } = useApi();
   const isConnected = use$(isConnected$);
   const queryClient = useQueryClient();
   const importInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchButtonRef = useRef<HTMLButtonElement>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  useEffect(() => {
+    if (searchOpen) searchInputRef.current?.focus();
+  }, [searchOpen]);
+  const handleSearchOpenChange = useCallback((open: boolean) => {
+    setSearchOpen(open);
+    if (!open) searchButtonRef.current?.focus();
+  }, []);
   const demoMode = isDemoMode();
 
   // Navigation state - agents/workspaces show chat sidebar content
   const currentSection = location.pathname.startsWith('/tasks') ? 'tasks' : 'chat';
 
-  // Fetch external sessions for the chat sidebar (capability-gated, best-effort)
-  // Key includes the day window to avoid colliding with ExternalSessionsView's full-range query
-  const { data: externalSessions } = useQuery({
-    queryKey: ['external-sessions', 7],
-    queryFn: () => api.getExternalSessions(7),
-    enabled: isConnected && currentSection === 'chat',
+  // Servers without a session provider answer /api/v2/external-sessions with 503
+  // on every chat load (gptme/gptme#4112). Read the capability flag from
+  // GET /api/v2 and only ask for the catalog when it is on. Default retries
+  // cover a transient lookup failure; the short staleTime means a reconnect
+  // (the query is re-enabled when isConnected flips back) re-reads the flag,
+  // so a server restarted with a different provider is picked up.
+  const { data: serverInfo } = useQuery({
+    queryKey: [
+      'server-info',
+      connectionConfig.baseUrl,
+      conversationsCredentialsScope(connectionConfig),
+    ],
+    queryFn: () => api.getServerInfo(),
+    enabled: isConnected && !demoMode,
+    staleTime: 60 * 1000,
+  });
+  const hasExternalSessionCatalog = serverInfo?.capabilities?.external_session_catalog === true;
+
+  // Use the same projection as Sessions; adapt only the legacy row-renderer
+  // shape. Native sessions already come from the conversation list. The inline
+  // list is deliberately capped at 50 (ConversationList's rendering budget);
+  // the Sessions page exposes the full inventory and pagination.
+  const { data: sidebarCatalog } = useQuery({
+    queryKey: [
+      'sidebar-session-catalog',
+      api.baseUrl,
+      conversationsCredentialsScope(connectionConfig),
+      selectedWorkspace,
+      routeAgentPath,
+      routeAgentServer,
+      selectedAgent?.path,
+      selectedAgent?.serverId,
+    ],
+    queryFn: () =>
+      api.getSessionCatalog({
+        days: 30,
+        kind: 'external',
+        limit: 50,
+        workspace: !routeAgentPath && selectedWorkspace ? selectedWorkspace : undefined,
+        agent: routeAgentPath || selectedAgent?.path || undefined,
+      }),
+    enabled:
+      isConnected &&
+      currentSection === 'chat' &&
+      hasExternalSessionCatalog &&
+      (!routeAgentServer || routeAgentServer === activeServerId) &&
+      (!selectedAgent?.serverId || selectedAgent.serverId === activeServerId),
     staleTime: 60 * 1000,
     retry: false,
   });
+
+  const externalSessions: ExternalSessionCatalogItem[] | undefined = sidebarCatalog?.sessions
+    .filter((session) => session.route.kind === 'external')
+    .map((session) => ({
+      id: session.route.id,
+      session_id: session.source.session_id,
+      harness: session.harness,
+      session_name: session.name,
+      project: session.workspace.path,
+      model: session.model,
+      started_at: session.started_at,
+      last_activity: session.last_activity,
+      capabilities: [],
+      trajectory_path: '',
+    }));
 
   const handleSelectExternal = useCallback(
     (id: string) => {
@@ -171,16 +233,30 @@ export const UnifiedSidebar: FC<Props> = ({
   const filteredConversations = useMemo(() => {
     let filtered = conversations;
 
+    // A deep-linked agent filter is authoritative; stale workspace/store filters
+    // must not hide that agent's conversations or merge same-named agents.
+    if (routeAgentPath) {
+      return filtered.filter((conv) =>
+        matchesAgent(conv, { path: routeAgentPath, serverId: routeAgentServer })
+      );
+    }
     if (selectedWorkspace) {
-      filtered = filtered.filter((conv) => conv.workspace === selectedWorkspace);
+      filtered = filtered.filter((conv) =>
+        selectedWorkspace === 'unknown' ? !conv.workspace : conv.workspace === selectedWorkspace
+      );
     }
 
     if (selectedAgent) {
-      filtered = filtered.filter((conv) => conv.agent_name === selectedAgent.name);
+      filtered = filtered.filter((conv) =>
+        matchesAgent(conv, {
+          path: selectedAgent.path,
+          serverId: selectedAgent.serverId,
+        })
+      );
     }
 
     return filtered;
-  }, [conversations, selectedWorkspace, selectedAgent]);
+  }, [conversations, selectedWorkspace, selectedAgent, routeAgentPath, routeAgentServer]);
 
   // Filter and sort tasks
   const sortedTasks = useMemo(() => {
@@ -210,8 +286,7 @@ export const UnifiedSidebar: FC<Props> = ({
 
       try {
         const imported = parseConversationImportJSON(await file.text());
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const conversationId = `chat-${timestamp}`;
+        const conversationId = generateConversationId();
         let restoredName = !imported.name;
 
         await api.createConversation(conversationId, imported.messages);
@@ -239,7 +314,7 @@ export const UnifiedSidebar: FC<Props> = ({
 
         initConversation(conversationId, {
           id: conversationId,
-          name: imported.name || conversationId,
+          name: imported.name || displayNameFromId(conversationId),
           log: imported.messages,
           logfile: conversationId,
           branches: {},
@@ -286,9 +361,9 @@ export const UnifiedSidebar: FC<Props> = ({
       />
       {/* Chats Section Header */}
       {currentSection === 'chat' && (
-        <div className="flex items-center gap-2 bg-background p-2">
-          <span className="ml-1 font-medium">Chats</span>
-          {(selectedWorkspace || selectedAgent) && (
+        <div className="flex items-center gap-2 bg-background px-2 py-1.5">
+          <span className="ml-1 text-[13px] font-medium">Chats</span>
+          {(selectedWorkspace || selectedAgent || routeAgentPath || hasSessionFilters) && (
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -297,8 +372,16 @@ export const UnifiedSidebar: FC<Props> = ({
                     size="icon"
                     className="h-5 w-5 text-muted-foreground"
                     onClick={() => {
-                      selectedWorkspace$.set('');
+                      setCatalogWorkspace('');
                       selectedAgent$.set(null);
+                      const params = new URLSearchParams(searchParams);
+                      params.delete('agentPath');
+                      if (location.pathname.startsWith('/external-sessions')) {
+                        for (const key of ['workspace', 'agent', 'harness', 'kind']) {
+                          params.delete(key);
+                        }
+                      }
+                      setSearchParams(params);
                     }}
                     aria-label="Clear filters"
                   >
@@ -308,8 +391,10 @@ export const UnifiedSidebar: FC<Props> = ({
                 <TooltipContent>
                   Filtered by{' '}
                   {[
-                    selectedAgent && `agent: ${selectedAgent.name}`,
-                    selectedWorkspace && `workspace: ${selectedWorkspace.split('/').pop()}`,
+                    routeAgentPath
+                      ? `agent: ${routeAgentPath}`
+                      : selectedAgent && `agent: ${selectedAgent.name}`,
+                    selectedWorkspace && `workspace: ${folderName(selectedWorkspace)}`,
                   ]
                     .filter(Boolean)
                     .join(', ')}{' '}
@@ -319,32 +404,70 @@ export const UnifiedSidebar: FC<Props> = ({
             </TooltipProvider>
           )}
           <div className="flex-1" />
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-6 w-6"
-            onClick={() => importInputRef.current?.click()}
-            aria-label="Import conversation JSON"
-            disabled={!isConnected}
-          >
-            <Upload className="h-4 w-4" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-6 w-6"
-            onClick={handleNewConversation}
-            aria-label="New conversation"
-          >
-            <PenSquare className="h-4 w-4" />
-          </Button>
+          <TooltipProvider>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  ref={searchButtonRef}
+                  variant="ghost"
+                  size="icon"
+                  className="h-6 w-6"
+                  onClick={() => {
+                    setSearchOpen(true);
+                    searchInputRef.current?.focus();
+                  }}
+                  aria-label="Search conversations"
+                >
+                  <Search className="h-4 w-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="right" className="pointer-events-none max-w-64">
+                Search conversations (/ or Alt+F); command palette: Cmd+K / Ctrl+K
+              </TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-6 w-6 aria-disabled:opacity-50"
+                  onClick={() => {
+                    if (isConnected) importInputRef.current?.click();
+                  }}
+                  aria-label="Import conversation JSON"
+                  aria-disabled={!isConnected}
+                >
+                  <Upload className="h-4 w-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="right" className="pointer-events-none">
+                {isConnected ? 'Import conversation JSON' : 'Connect to import conversation JSON'}
+              </TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-6 w-6"
+                  onClick={handleNewConversation}
+                  aria-label="New conversation"
+                >
+                  <PenSquare className="h-4 w-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="right" className="pointer-events-none">
+                New conversation
+              </TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
         </div>
       )}
       {/* Tasks Section Header */}
       {currentSection === 'tasks' && (
         <>
-          <div className="flex items-center gap-2 bg-background p-2">
-            <span className="ml-1 font-medium">Tasks</span>
+          <div className="flex items-center gap-2 bg-background px-2 py-1.5">
+            <span className="ml-1 text-[13px] font-medium">Tasks</span>
             <div className="flex-1" />
             <Button
               variant="ghost"
@@ -427,6 +550,9 @@ export const UnifiedSidebar: FC<Props> = ({
           {currentSection === 'chat' && (
             <ConversationList
               conversations={filteredConversations}
+              searchOpen={searchOpen}
+              onSearchOpenChange={handleSearchOpenChange}
+              searchInputRef={searchInputRef}
               selectedId$={selectedConversationId$}
               onSelect={onSelectConversation}
               isLoading={conversationsLoading}
@@ -444,11 +570,30 @@ export const UnifiedSidebar: FC<Props> = ({
             />
           )}
 
+          {currentSection === 'chat' && sidebarCatalog && sidebarCatalog.total > 50 && (
+            <Button
+              variant="link"
+              size="sm"
+              className="w-full"
+              onClick={() => {
+                const params = new URLSearchParams({
+                  kind: 'external',
+                  workspace: routeAgentPath ? '' : selectedWorkspace,
+                });
+                const agent = routeAgentPath || selectedAgent?.path;
+                if (agent) params.set('agent', agent);
+                navigate(`/external-sessions?${params}`);
+              }}
+            >
+              View all {sidebarCatalog.total} external sessions
+            </Button>
+          )}
+
           {/* Tasks Section */}
           {currentSection === 'tasks' && (
             <div>
               <div className="p-2">
-                {tasksError && onTasksRetry && (
+                {isConnected && tasksError && onTasksRetry && (
                   <Card className="mb-4 border-red-200 bg-red-50">
                     <CardContent className="p-3">
                       <p className="text-sm text-red-700">Failed to load tasks</p>
@@ -459,21 +604,26 @@ export const UnifiedSidebar: FC<Props> = ({
                   </Card>
                 )}
 
-                {!tasksLoading && !tasksError && tasks.length === 0 && (
+                {(!isConnected || (!tasksLoading && !tasksError && tasks.length === 0)) && (
                   <div className="py-8 text-center">
                     <GitBranch className="mx-auto mb-2 h-8 w-8 text-muted-foreground opacity-50" />
-                    <p className="text-sm text-muted-foreground">No tasks yet</p>
+                    <p className="text-sm text-muted-foreground">
+                      {isConnected ? 'No tasks yet' : 'Connect to a gptme server to view tasks.'}
+                    </p>
                   </div>
                 )}
 
-                {sortedTasks.slice(0, 20).map((task) => (
-                  <TaskListItem
-                    key={task.id}
-                    task={task}
-                    isSelected={selectedTaskId === task.id}
-                    onClick={() => onSelectTask(task)}
-                  />
-                ))}
+                {isConnected &&
+                  sortedTasks
+                    .slice(0, 20)
+                    .map((task) => (
+                      <TaskListItem
+                        key={task.id}
+                        task={task}
+                        isSelected={selectedTaskId === task.id}
+                        onClick={() => onSelectTask(task)}
+                      />
+                    ))}
               </div>
             </div>
           )}

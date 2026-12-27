@@ -13,6 +13,8 @@ import socket
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
+from .install import get_extras_install_command
+
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
 
@@ -151,6 +153,7 @@ _tool_counter = None
 _tool_duration_histogram = None
 _active_conversations_gauge = None
 _llm_request_counter = None
+_llm_cost_counter = None
 _skill_invocation_counter = None
 _skill_completion_counter = None
 _skill_duration_histogram = None
@@ -166,7 +169,11 @@ _skill_cost_counter = None
 # package is on sys.path, not whether all required extras (exporter.otlp,
 # instrumentation.flask, etc.) are present. Use is_telemetry_enabled() to gate
 # on both availability and the GPTME_TELEMETRY_ENABLED env var.
-TELEMETRY_AVAILABLE = _importlib_util.find_spec("opentelemetry") is not None
+try:
+    TELEMETRY_AVAILABLE = _importlib_util.find_spec("opentelemetry") is not None
+except ModuleNotFoundError:
+    # Import hooks can reject optional dependencies rather than returning no spec.
+    TELEMETRY_AVAILABLE = False
 TELEMETRY_IMPORT_ERROR: str | None = None
 if not TELEMETRY_AVAILABLE:
     TELEMETRY_IMPORT_ERROR = "opentelemetry packages not installed"
@@ -188,6 +195,7 @@ def get_telemetry_objects():
         "tool_duration_histogram": _tool_duration_histogram,
         "active_conversations_gauge": _active_conversations_gauge,
         "llm_request_counter": _llm_request_counter,
+        "llm_cost_counter": _llm_cost_counter,
         "skill_invocation_counter": _skill_invocation_counter,
         "skill_completion_counter": _skill_completion_counter,
         "skill_duration_histogram": _skill_duration_histogram,
@@ -346,7 +354,8 @@ def init_telemetry(
         _tool_counter, \
         _tool_duration_histogram, \
         _active_conversations_gauge, \
-        _llm_request_counter
+        _llm_request_counter, \
+        _llm_cost_counter
     global \
         _skill_invocation_counter, \
         _skill_completion_counter, \
@@ -362,7 +371,10 @@ def init_telemetry(
         return
 
     if not TELEMETRY_AVAILABLE:
-        error_msg = "OpenTelemetry dependencies not available. Install with: pip install gptme[telemetry]"
+        error_msg = (
+            "OpenTelemetry dependencies not available. Install with: "
+            + get_extras_install_command("telemetry")
+        )
         if TELEMETRY_IMPORT_ERROR:
             error_msg += f" (Import error: {TELEMETRY_IMPORT_ERROR})"
         logger.warning(error_msg)
@@ -374,9 +386,6 @@ def init_telemetry(
         from opentelemetry import metrics, trace  # fmt: skip
         from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
             OTLPMetricExporter,  # fmt: skip
-        )
-        from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-            OTLPSpanExporter,  # fmt: skip
         )
         from opentelemetry.instrumentation.anthropic import (
             AnthropicInstrumentor,  # fmt: skip
@@ -400,10 +409,13 @@ def init_telemetry(
         from opentelemetry.sdk.resources import Resource  # fmt: skip
         from opentelemetry.sdk.trace import TracerProvider  # fmt: skip
         from opentelemetry.sdk.trace.export import BatchSpanProcessor  # fmt: skip
+
+        from ._telemetry_privacy import ErrorSafeOTLPSpanExporter
     except ImportError as e:
         logger.warning(
-            "OpenTelemetry dependencies not fully available (install with: "
-            "pip install gptme[telemetry]). Import error: %s",
+            "OpenTelemetry dependencies not fully available (install with: %s). "
+            "Import error: %s",
+            get_extras_install_command("telemetry"),
             e,
         )
         return
@@ -458,7 +470,7 @@ def init_telemetry(
         # OTEL_EXPORTER_OTLP_TIMEOUT so operators can fast-fail a wedged collector.
         export_timeout = _otlp_timeout_seconds(default=10.0)
 
-        otlp_exporter = OTLPSpanExporter(
+        otlp_exporter = ErrorSafeOTLPSpanExporter(
             endpoint=trace_endpoint,
             # round() returns int (SDK requires int); max(1, ...) avoids truncating
             # sub-second values to 0 (which causes immediate timeout).
@@ -576,6 +588,12 @@ def init_telemetry(
             unit="requests",
         )
 
+        _llm_cost_counter = _meter.create_counter(
+            name="gptme_llm_cost_usd",
+            description="Cost of LLM API requests",
+            unit="USD",
+        )
+
         _skill_invocation_counter = _meter.create_counter(
             name="gptme_skill_invocations",
             description="Persisted explicit skill invocations",
@@ -608,6 +626,12 @@ def init_telemetry(
 
         if enable_requests_instrumentation:
             RequestsInstrumentor().instrument()
+
+        # SDK instrumentation otherwise defaults to recording prompts and outputs.
+        # Preserve explicit settings and the SDK's per-context content opt-in.
+        if enable_openai_instrumentation or enable_anthropic_instrumentation:
+            if not os.getenv("TRACELOOP_TRACE_CONTENT"):
+                os.environ["TRACELOOP_TRACE_CONTENT"] = "false"
 
         if enable_openai_instrumentation:
             OpenAIInstrumentor().instrument()

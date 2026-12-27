@@ -7,12 +7,7 @@ from pathlib import Path
 try:
     import yaml
 
-    try:
-        # libyaml-backed loader is ~10x faster; matters when indexing hundreds
-        # of lesson files at startup.
-        from yaml import CSafeLoader as _YamlSafeLoader
-    except ImportError:
-        from yaml import SafeLoader as _YamlSafeLoader
+    from ..util.frontmatter_yaml import FrontmatterLoader as _YamlSafeLoader
 
     HAS_YAML = True
 except ImportError:
@@ -80,6 +75,11 @@ class Lesson:
     category: str
     body: str
     is_stub: bool = False
+    # A frontmatter block is unclosed or is not a mapping (e.g. a YAML list):
+    # the body is kept, but the metadata is defaults, not what the file meant.
+    malformed_frontmatter: bool = False
+    # An unclosed fence or string-valued block is ambiguous with Markdown prose.
+    ambiguous_frontmatter: bool = False
 
 
 def _extract_title(content: str) -> str:
@@ -106,6 +106,22 @@ def _extract_description(content: str) -> str:
     return ""
 
 
+def _split_globs(value: str) -> list[str]:
+    """Split Cursor's comma-separated ``globs`` value, keeping ``{a,{b,c}}`` whole."""
+    parts = [""]
+    depth = 0
+    for char in value:
+        if char == "," and depth == 0:
+            parts.append("")
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth = max(depth - 1, 0)
+        parts[-1] += char
+    return [part.strip() for part in parts if part.strip()]
+
+
 def _glob_to_keywords(glob_pattern: str) -> list[str]:
     """Convert a file glob pattern to likely keywords.
 
@@ -119,6 +135,7 @@ def _glob_to_keywords(glob_pattern: str) -> list[str]:
         '**/*.py' -> ['python', 'python code']
         '**/*.ts' -> ['typescript', 'typescript code']
         'src/api/**/*.js' -> ['javascript', 'api', 'backend']
+        '**/*.{ts,tsx}' -> ['typescript', 'typescript code', 'react', 'frontend']
     """
     keywords = []
 
@@ -153,15 +170,23 @@ def _glob_to_keywords(glob_pattern: str) -> list[str]:
         ".sh": ["shell", "bash", "script"],
     }
 
-    # Extract file extension
-    ext_match = re.search(r"\*\.(\w+)", glob_pattern)
-    if ext_match:
-        ext = f".{ext_match.group(1)}"
-        keywords.extend(ext_map.get(ext, [ext_match.group(1)]))
+    # A nested list means the same as a flat one: '{ts,{tsx,jsx}}' -> '{ts,tsx,jsx}'
+    flat_pattern, nested = glob_pattern, 1
+    while nested:
+        flat_pattern, nested = re.subn(
+            r"(?<=[{,])\{([^{}]*)\}(?=[,}])", r"\1", flat_pattern
+        )
+
+    # Extract file extensions, more than one in '{*.py,*.sql}'
+    for ext_match in re.finditer(r"\*\.(?:(\w+)|\{([^{}]*)\})", flat_pattern):
+        # Either one extension or a brace list: "*.py" / "*.{ts,tsx}"
+        for name in (ext_match.group(1) or ext_match.group(2)).split(","):
+            if name := name.strip():
+                keywords.extend(ext_map.get(f".{name}", [name]))
 
     # Extract directory names for context
-    # e.g., 'src/api/**/*.js' -> add 'api'
-    parts = glob_pattern.split("/")
+    # e.g., 'src/api/**/*.js' or '{src,api}/**' -> add 'src', 'api'
+    parts = re.split(r"[/{},]", glob_pattern)
     for part in parts:
         if part and part not in ("*", "**", ".", ".."):
             # Common directory names that indicate context
@@ -182,6 +207,17 @@ def _glob_to_keywords(glob_pattern: str) -> list[str]:
     return list(dict.fromkeys(keywords))  # Remove duplicates while preserving order
 
 
+def _frontmatter_name(frontmatter: dict) -> str | None:
+    """Return a scalar frontmatter ``name`` as a string.
+
+    YAML parses ``name: 2024`` or ``name: true`` as int/bool; downstream
+    code (skill indexing) assumes a string. Collection values are malformed
+    names, so leave them unset rather than exposing their Python repr.
+    """
+    name = frontmatter.get("name")
+    return None if name is None or isinstance(name, (list, dict)) else str(name)
+
+
 def _translate_cursor_metadata(frontmatter: dict) -> LessonMetadata:
     """Translate Cursor .mdc frontmatter to gptme LessonMetadata.
 
@@ -192,15 +228,15 @@ def _translate_cursor_metadata(frontmatter: dict) -> LessonMetadata:
         Translated LessonMetadata
     """
     # Start with basic fields
-    name = frontmatter.get("name")
+    name = _frontmatter_name(frontmatter)
     description = frontmatter.get("description")
 
     # Translate globs to keywords
     # Note: YAML parses empty values (e.g., "globs:") as None, not missing
-    # Validate: bare string "globs: *.py" must become ["*.py"], not char iteration
+    # Cursor itself writes a bare string: "globs: *.py" or "globs: *.py,*.sql"
     globs = frontmatter.get("globs") or []
     if isinstance(globs, str):
-        globs = [globs]
+        globs = _split_globs(globs)
     elif not isinstance(globs, list):
         globs = []
     keywords = []
@@ -241,12 +277,35 @@ def _translate_cursor_metadata(frontmatter: dict) -> LessonMetadata:
     )
 
 
-def _fix_unquoted_globs(frontmatter_str: str) -> str:
-    """Fix unquoted glob patterns that would be interpreted as YAML aliases.
+# Frontmatter: an opening "---" line, then everything up to the first line that
+# is exactly "---" (trailing whitespace or a YAML "# comment" allowed). Group 1
+# is the YAML, group 2 the body. Line-anchored so "---" inside a YAML value does
+# not end the block, and "----" (a Markdown divider) is not a fence.
+_FENCE = r"---(?:[ \t]+#[^\r\n]*)?[ \t]*"
+_FRONTMATTER_RE = re.compile(
+    rf"\A{_FENCE}\r?\n(.*?)^{_FENCE}(?:\r?\n|\Z)(.*)", re.DOTALL | re.MULTILINE
+)
+_OPENING_FENCE_RE = re.compile(rf"\A{_FENCE}(?:\r?\n|\Z)")
 
-    Cursor .mdc files often have globs like `globs: *,**/*` which YAML
-    interprets as an alias reference (starting with *). This function
-    quotes such values.
+
+def has_frontmatter_fence(content: str) -> bool:
+    """Whether ``content`` opens with a frontmatter fence line (BOM ignored)."""
+    return _OPENING_FENCE_RE.match(content.removeprefix("\ufeff")) is not None
+
+
+# An unquoted glob YAML cannot read: `globs: *.py`, `- {src,tests}/**  # note`.
+# A trailing YAML comment is not part of the pattern.
+_UNQUOTED_GLOB_RE = re.compile(r"^(\s*(?:globs:|-)\s+)([*{].*?)(\s+#.*\s*|\s*)\Z")
+
+
+def _fix_unquoted_globs(frontmatter_str: str) -> str:
+    """Quote glob patterns that YAML cannot read without quotes.
+
+    Cursor .mdc files often have globs like `globs: *,**/*` (YAML reads a leading
+    * as an alias) or `globs: {src,tests}/**` (a leading { opens a mapping).
+    Only a line the YAML parser rejects is changed, or a bare `{a.py,b.py}` that
+    it reads as a mapping, so quoted values, declared aliases and examples inside
+    a description stay as they are.
 
     Args:
         frontmatter_str: Raw YAML frontmatter string
@@ -254,20 +313,78 @@ def _fix_unquoted_globs(frontmatter_str: str) -> str:
     Returns:
         Fixed frontmatter string with problematic values quoted
     """
-    lines = frontmatter_str.split("\n")
-    fixed_lines = []
+    # The line breaks YAML counts in its marks, which include U+2028
+    lines = frontmatter_str.splitlines(keepends=True)
+    root = None
+    while True:
+        try:
+            root = yaml.compose("".join(lines), Loader=_YamlSafeLoader)
+            break
+        except yaml.MarkedYAMLError as e:
+            mark = e.problem_mark
+            index = mark.line if mark else len(lines)
+        except yaml.YAMLError:
+            break
+        match = _UNQUOTED_GLOB_RE.match(lines[index]) if index < len(lines) else None
+        if match is None:
+            break
+        prefix, value, comment = match.groups()
+        if prefix.lstrip().startswith("-"):
+            # Only list items directly under `globs:` are globs.
+            # Deeper lines belong to an earlier item.
+            indent = len(prefix) - len(prefix.lstrip())
+            above = (
+                line
+                for line in reversed(lines[:index])
+                if not re.match(rf"\s*(?:-\s|#|$)|\s{{{indent + 1}}}", line)
+            )
+            if not next(above, "").lstrip().startswith("globs:"):
+                break
+        # Single quotes: YAML keeps a backslash in them as it is.
+        escaped = value.replace("'", "''")
+        lines[index] = f"{prefix}'{escaped}'{comment}"
 
-    for line in lines:
-        # Match lines like "globs: *,**/*" or "globs: **/*.py"
-        # where the value starts with * but isn't already quoted
-        match = re.match(r"^(\s*globs:\s*)(\*[^\"']+)$", line)
-        if match:
-            prefix, value = match.groups()
-            # Quote the value
-            line = f'{prefix}"{value}"'
-        fixed_lines.append(line)
+    # By identity, because aliases can name the same node more than once
+    globs: dict[int, yaml.Node] = {}
+    for key, value in root.value if isinstance(root, yaml.MappingNode) else ():
+        if key.value == "globs":
+            nodes = value.value if isinstance(value, yaml.SequenceNode) else [value]
+            globs.update((id(node), node) for node in nodes)
+    # From the right, so columns stay valid
+    for node in sorted(
+        globs.values(), key=lambda node: node.start_mark.column, reverse=True
+    ):
+        start, end = node.start_mark, node.end_mark
+        if (
+            isinstance(node, yaml.MappingNode)
+            and start.line == end.line
+            and node.value
+            and all(v.value == "" and not v.style for _, v in node.value)
+        ):
+            line = lines[start.line]
+            left = line.index("{", start.column)  # after an &anchor
+            text = line[left : end.column].replace("'", "''")
+            lines[start.line] = f"{line[:left]}'{text}'{line[end.column :]}"
 
-    return "\n".join(fixed_lines)
+    return "".join(lines)
+
+
+def _outside_code_fences(content: str) -> str:
+    """Keep only lines outside Markdown backtick/tilde code examples."""
+    lines = []
+    fence = ""
+    for line in content.splitlines():
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if marker:
+            mark, info = marker.groups()
+            if not fence:
+                fence = mark
+            elif mark[0] == fence[0] and len(mark) >= len(fence) and not info.strip():
+                fence = ""
+            continue
+        if not fence:
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def parse_lesson(path: Path) -> Lesson:
@@ -312,12 +429,15 @@ def parse_lesson(path: Path) -> Lesson:
     if not path.exists():
         raise FileNotFoundError(f"Lesson file not found: {path}")
 
-    content = path.read_text(encoding="utf-8")
+    # Drop a UTF-8 BOM: it would otherwise hide the opening fence.
+    content = path.read_text(encoding="utf-8").removeprefix("\ufeff")
     is_mdc = path.suffix == ".mdc"
 
     # Parse frontmatter if present
     metadata = LessonMetadata()
     body = content
+    malformed_frontmatter = False
+    ambiguous_frontmatter = False
 
     if content.startswith("---"):
         if not HAS_YAML:
@@ -326,17 +446,105 @@ def parse_lesson(path: Path) -> Lesson:
                 "Install with: pip install pyyaml"
             )
 
-        parts = content.split("---", 2)
-        if len(parts) >= 3:
-            frontmatter_str = parts[1]
-            body = parts[2].strip()
+        # Fences must be whole lines: a "---" inside a YAML value is not a fence.
+        fence = _FRONTMATTER_RE.match(content)
+        # A blank line followed by a Markdown heading suggests a thematic break,
+        # unless the block declares lesson/skill/Cursor metadata. Generic YAML
+        # such as "key: value" can still be ordinary Markdown body content.
+        thematic_break = (
+            fence is not None
+            and "#" not in content.splitlines()[0]
+            and re.match(r"\A[ \t]*\r?\n\s*#{1,6}[ \t]+", fence.group(1)) is not None
+            and re.search(
+                r"^(?:name|description|id|match|status|depends|globs|priority|"
+                r"triggers|alwaysApply|version)[ \t]*:",
+                _outside_code_fences(fence.group(1)),
+                re.MULTILINE,
+            )
+            is None
+        )
+        if thematic_break and fence is not None:
+            # Empty/comment-only headers, explicit nulls and block scalars
+            # remain YAML. Quoted prose after a heading can still be a motto.
+            try:
+                node = yaml.compose(
+                    _fix_unquoted_globs(fence.group(1)), Loader=_YamlSafeLoader
+                )
+            except yaml.YAMLError:
+                pass  # Markdown code examples and prose need not be valid YAML.
+            else:
+                if isinstance(node, yaml.MappingNode):
+                    # Inspect the same effective keys as the final YAML load,
+                    # including declarations inherited through merge aliases.
+                    loader = _YamlSafeLoader("")
+                    try:
+                        loader.flatten_mapping(node)
+                    except yaml.YAMLError:
+                        # A merge is YAML, even if flattening fails before its
+                        # metadata is copied. Let the final load report it.
+                        thematic_break = False
+                    finally:
+                        loader.dispose()
+                declared_mapping = isinstance(node, yaml.MappingNode) and any(
+                    isinstance(key, yaml.ScalarNode)
+                    and key.value
+                    in {
+                        "name",
+                        "description",
+                        "id",
+                        "match",
+                        "status",
+                        "depends",
+                        "globs",
+                        "priority",
+                        "triggers",
+                        "alwaysApply",
+                        "version",
+                    }
+                    for key, _ in node.value
+                )
+                if (
+                    node is None
+                    or declared_mapping
+                    or (
+                        isinstance(node, yaml.ScalarNode)
+                        and (
+                            node.style in {"|", ">"}
+                            or node.tag == "tag:yaml.org,2002:null"
+                        )
+                    )
+                ):
+                    thematic_break = False
+        if thematic_break:
+            fence = None
+        ambiguous_frontmatter = (
+            fence is None and not thematic_break and has_frontmatter_fence(content)
+        )
+        malformed_frontmatter = ambiguous_frontmatter
+        if fence:
+            frontmatter_str = fence.group(1)
+            body = fence.group(2).strip()
 
             try:
                 # Pre-process frontmatter to handle unquoted glob patterns
                 # that look like YAML aliases (e.g., "globs: *,**/*")
                 frontmatter_str = _fix_unquoted_globs(frontmatter_str)
                 frontmatter = yaml.load(frontmatter_str, Loader=_YamlSafeLoader)
-                if frontmatter:
+                if frontmatter is None:
+                    # An empty document has no YAML node; an explicit null does.
+                    malformed_frontmatter = (
+                        yaml.compose(frontmatter_str, Loader=_YamlSafeLoader)
+                        is not None
+                    )
+                else:
+                    malformed_frontmatter = not isinstance(frontmatter, dict)
+                    if isinstance(frontmatter, str):
+                        node = yaml.compose(frontmatter_str, Loader=_YamlSafeLoader)
+                        ambiguous_frontmatter = node is not None and node.style in {
+                            None,
+                            "",
+                        }
+                if frontmatter and isinstance(frontmatter, dict):
                     # Detect format based on file extension and frontmatter structure
                     has_globs = "globs" in frontmatter
 
@@ -346,18 +554,23 @@ def parse_lesson(path: Path) -> Lesson:
                     else:
                         # Standard gptme lesson or Anthropic skill format
                         # Extract Anthropic skill format fields
-                        name = frontmatter.get("name")
+                        name = _frontmatter_name(frontmatter)
                         description = frontmatter.get("description")
                         lesson_id = frontmatter.get("id")
 
                         # Extract lesson format fields
-                        match_data = frontmatter.get("match", {})
+                        # YAML null (``match:`` with no value) or a scalar → no match block
+                        match_data = frontmatter.get("match") or {}
+                        if not isinstance(match_data, dict):
+                            match_data = {}
                         status = frontmatter.get("status", "active")
 
                         # Validate and filter patterns (must be non-empty strings)
                         raw_patterns = match_data.get("patterns", [])
                         if isinstance(raw_patterns, str):
                             raw_patterns = [raw_patterns]
+                        elif not isinstance(raw_patterns, list):
+                            raw_patterns = []
                         patterns = [
                             p for p in raw_patterns if isinstance(p, str) and p.strip()
                         ]
@@ -366,6 +579,8 @@ def parse_lesson(path: Path) -> Lesson:
                         raw_keywords = match_data.get("keywords", [])
                         if isinstance(raw_keywords, str):
                             raw_keywords = [raw_keywords]
+                        elif not isinstance(raw_keywords, list):
+                            raw_keywords = []
                         keywords = [
                             k for k in raw_keywords if isinstance(k, str) and k.strip()
                         ]
@@ -404,9 +619,17 @@ def parse_lesson(path: Path) -> Lesson:
             except yaml.YAMLError as e:
                 raise ValueError(f"Invalid YAML frontmatter in {path}: {e}") from e
 
+    metadata_body = body
+    if malformed_frontmatter:
+        # Keep all content, including prose between Markdown thematic breaks.
+        # Definite structured YAML headers must not supply the lesson's title.
+        body = content
+        if ambiguous_frontmatter:
+            metadata_body = content
+
     # Infer metadata from content and path
-    title = _extract_title(body)
-    description = _extract_description(body)
+    title = _extract_title(metadata_body)
+    description = _extract_description(metadata_body)
     category = path.parent.name  # e.g., "tools", "patterns"
 
     return Lesson(
@@ -416,4 +639,6 @@ def parse_lesson(path: Path) -> Lesson:
         description=description,
         category=category,
         body=body,
+        malformed_frontmatter=malformed_frontmatter,
+        ambiguous_frontmatter=ambiguous_frontmatter,
     )

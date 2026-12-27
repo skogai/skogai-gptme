@@ -9,6 +9,11 @@ jest.mock('@/stores/conversations', () => ({
   setMaxTokens: jest.fn(),
   setTemperature: jest.fn(),
   setTopP: jest.fn(),
+  clearInitialStepState: jest.fn(),
+  replaceLog: jest.fn(),
+  removeMessage: jest.fn(),
+  addMessage: jest.fn(),
+  conversations$: { get: jest.fn() },
 }));
 jest.mock('@/stores/servers', () => ({
   serverRegistry$: { get: jest.fn(() => ({ servers: [], activeServerId: null })) },
@@ -25,7 +30,9 @@ import {
   CLIENT_MIN_CONTRACT_REVISION,
   getApiErrorPresentation,
   isLikelyChromeCorsPna,
+  isRetryableConnectionFailure,
 } from '../api';
+import { setLocation } from '@/test-utils/location';
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -33,7 +40,10 @@ class MockEventSource {
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
-  close = jest.fn();
+  readyState = 0;
+  close = jest.fn(() => {
+    this.readyState = 2;
+  });
 
   constructor(
     public url: string,
@@ -67,14 +77,48 @@ const createSseCallbacks = () => ({
   onConnectionState: jest.fn(),
 });
 
+describe('isRetryableConnectionFailure', () => {
+  it('retries network and timeout probes, not CORS or HTTP failures', () => {
+    expect(isRetryableConnectionFailure(null)).toBe(false);
+    expect(isRetryableConnectionFailure({ ok: true, url: 'http://127.0.0.1:5700' })).toBe(false);
+    expect(
+      isRetryableConnectionFailure({
+        ok: false,
+        url: 'http://127.0.0.1:5700',
+        reason: 'timeout',
+        message: 'Request timed out after 3s — server may be slow or unreachable',
+      })
+    ).toBe(true);
+    expect(
+      isRetryableConnectionFailure({
+        ok: false,
+        url: 'http://127.0.0.1:5700',
+        reason: 'network',
+        message: 'Could not reach server (connection refused or no DNS)',
+      })
+    ).toBe(true);
+    expect(
+      isRetryableConnectionFailure({
+        ok: false,
+        url: 'http://127.0.0.1:5700',
+        reason: 'cors',
+        message: 'Network or CORS error — server may not allow requests from this origin',
+      })
+    ).toBe(false);
+    expect(
+      isRetryableConnectionFailure({
+        ok: false,
+        url: 'http://127.0.0.1:5700',
+        reason: 'http_error',
+        status: 401,
+        message: 'Server is running but requires a bearer token.',
+      })
+    ).toBe(false);
+  });
+});
+
 describe('isLikelyChromeCorsPna', () => {
-  const setHostname = (hostname: string) => {
-    Object.defineProperty(window, 'location', {
-      value: { ...window.location, hostname },
-      writable: true,
-      configurable: true,
-    });
-  };
+  const setHostname = (hostname: string) => setLocation(`https://${hostname}/`);
 
   it('returns true when public origin connects to localhost', () => {
     setHostname('chat.gptme.org');
@@ -145,10 +189,10 @@ describe('ApiClient API compatibility', () => {
     expect(client.compatibilityWarning$.get()).toBeNull();
   });
 
-  it('does not report connected when /api/v2 is open but conversations return 401', async () => {
+  it('does not report connected when /api/v2 is open but protected routes return 401', async () => {
     global.fetch = jest.fn().mockImplementation(async (input: RequestInfo) => {
       const url = String(input);
-      if (url.includes('/api/v2/conversations')) {
+      if (url.endsWith('/api/v2/user')) {
         return {
           ok: false,
           status: 401,
@@ -311,11 +355,207 @@ describe('ApiClient API compatibility', () => {
     expect(client.compatibilityWarning$.get()).toBeNull();
   });
 
+  it.each(['before', 'after'] as const)(
+    'explicit connect joins a successful newer probe when its response arrives %s the winner',
+    async (order) => {
+      let resolveExplicit!: (response: Response) => void;
+      let resolveAuto!: (response: Response) => void;
+      const explicitResponse = new Promise<Response>((resolve) => {
+        resolveExplicit = resolve;
+      });
+      const autoResponse = new Promise<Response>((resolve) => {
+        resolveAuto = resolve;
+      });
+      const success = {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          api_version: CLIENT_API_VERSION,
+          contract_revision: CLIENT_MIN_CONTRACT_REVISION,
+        }),
+      } as Response;
+      global.fetch = jest
+        .fn()
+        .mockReturnValueOnce(explicitResponse)
+        .mockReturnValueOnce(autoResponse)
+        .mockResolvedValue(success);
+      const client = new ApiClient('https://instance.example.com');
+
+      // ApiContext.connect() treats false as failure and disconnects the client.
+      const explicitConnect = client.checkConnection().then((connected) => {
+        if (!connected) client.setConnected(false);
+        return connected;
+      });
+      const autoConnect = client.checkConnection();
+      if (order === 'before') resolveExplicit(success);
+      resolveAuto(success);
+      await expect(autoConnect).resolves.toBe(true);
+      if (order === 'after') resolveExplicit(success);
+
+      await expect(explicitConnect).resolves.toBe(true);
+      expect(client.isConnected$.get()).toBe(true);
+      expect(client.lastConnectionResult$.get()).toEqual({
+        ok: true,
+        url: 'https://instance.example.com/api/v2',
+      });
+    }
+  );
+
+  it.each(
+    (['root', 'json', 'parse-error', 'auth', 'network-error'] as const).flatMap((stage) =>
+      [true, false].map((connected) => ({ stage, connected }))
+    )
+  )(
+    'defers a superseded $stage result to the newest probe (connected=$connected)',
+    async ({ stage, connected }) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      // Resolves once the older probe has actually reached the gated stage, so
+      // the newer probe starts only while the older one is genuinely suspended.
+      // Without this the first mockImplementationOnce could be consumed by the
+      // newer probe and the older one would resolve immediately — passing
+      // without ever exercising the superseded branch.
+      let reachedGate!: () => void;
+      const olderReachedGate = new Promise<void>((resolve) => {
+        reachedGate = resolve;
+      });
+      const root = {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          api_version: CLIENT_API_VERSION,
+          contract_revision: CLIENT_MIN_CONTRACT_REVISION,
+        }),
+      } as Response;
+      const client = new ApiClient('https://instance.example.com');
+      const fetch = jest.fn().mockImplementationOnce(async () => {
+        if (stage === 'root' || stage === 'network-error') {
+          reachedGate();
+          await gate;
+          if (stage === 'network-error') throw new TypeError('Failed to fetch');
+        }
+        return {
+          ...root,
+          json: async () => {
+            if (stage === 'json' || stage === 'parse-error') {
+              reachedGate();
+              await gate;
+            }
+            if (stage === 'parse-error') throw new SyntaxError('invalid JSON');
+            return root.json();
+          },
+        } as Response;
+      });
+      if (stage === 'auth') {
+        fetch.mockImplementationOnce(async () => {
+          reachedGate();
+          await gate;
+          return root;
+        });
+      }
+      fetch
+        .mockResolvedValueOnce(root)
+        .mockResolvedValueOnce(connected ? root : { ok: false, status: 401 });
+      global.fetch = fetch;
+
+      const older = client.checkConnection();
+      await olderReachedGate;
+      // The older probe is suspended at the intended stage before the newer
+      // probe starts, so the mock implementations are consumed in order.
+      const newer = client.checkConnection();
+      await expect(newer).resolves.toBe(connected);
+      const winningResult = client.lastConnectionResult$.get();
+      release();
+      await expect(older).resolves.toBe(connected);
+      expect(client.isConnected$.get()).toBe(connected);
+      expect(winningResult).toMatchObject(connected ? { ok: true } : { ok: false, status: 401 });
+      expect(client.lastConnectionResult$.get()).toEqual(winningResult);
+    }
+  );
+
+  it('follows a chain of overlapping probes to the final winner', async () => {
+    const resolvers: Array<(response: Response) => void> = [];
+    const pending = Array.from(
+      { length: 3 },
+      () => new Promise<Response>((resolve) => resolvers.push(resolve))
+    );
+    const success = {
+      ok: true,
+      status: 200,
+      json: async () => ({}),
+    } as Response;
+    global.fetch = jest
+      .fn()
+      .mockReturnValueOnce(pending[0])
+      .mockReturnValueOnce(pending[1])
+      .mockReturnValueOnce(pending[2])
+      .mockResolvedValue(success);
+    const client = new ApiClient('https://instance.example.com');
+    const first = client.checkConnection();
+    const second = client.checkConnection();
+    resolvers[0](success);
+    // Let the first probe adopt the still-pending second probe.
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    const third = client.checkConnection();
+    resolvers[1](success);
+    resolvers[2](success);
+
+    await expect(Promise.all([first, second, third])).resolves.toEqual([true, true, true]);
+    expect(client.isConnected$.get()).toBe(true);
+  });
+
+  it('adopts the probe that superseded it, not a later unrelated probe', async () => {
+    const deferred = () => {
+      let resolve!: (response: Response) => void;
+      const promise = new Promise<Response>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const rootA = deferred();
+    const rootB = deferred();
+    const authB = deferred();
+    const rootC = deferred();
+    const success = {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        api_version: CLIENT_API_VERSION,
+        contract_revision: CLIENT_MIN_CONTRACT_REVISION,
+      }),
+    } as Response;
+    global.fetch = jest
+      .fn()
+      .mockReturnValueOnce(rootA.promise)
+      .mockReturnValueOnce(rootB.promise)
+      .mockReturnValueOnce(authB.promise)
+      .mockReturnValueOnce(rootC.promise);
+    const client = new ApiClient('https://instance.example.com');
+
+    const probeA = client.checkConnection();
+    const probeB = client.checkConnection();
+    // B wins and finishes before C starts.
+    rootB.resolve(success);
+    authB.resolve(success);
+    await expect(probeB).resolves.toBe(true);
+
+    // A later, unrelated probe C starts and fails.
+    const probeC = client.checkConnection();
+    rootC.resolve({ ok: false, status: 401 } as Response);
+    await expect(probeC).resolves.toBe(false);
+
+    // A was superseded by B, so it adopts B's success — not C's later failure.
+    rootA.resolve(success);
+    await expect(probeA).resolves.toBe(true);
+  });
+
   it('discards stale probe results when a newer probe finishes first', async () => {
     // Simulate: probe A (older, incompatible) starts first; probe B (newer, compatible) starts
     // second and would finish next. Without a generation guard, probe A's catch-path
     // `compatibilityWarning$.set(null)` or success-path write would overwrite probe B's warning.
-    // With the guard: probe A sees _probeNonce !== nonceA and silently returns false.
+    // With the guard: probe A adopts probe B's result without publishing stale state.
     let resolveOldProbe!: (r: Response) => void;
     let resolveNewProbe!: (r: Response) => void;
 
@@ -718,6 +958,87 @@ describe('ApiClient event stream reconnection', () => {
     jest.restoreAllMocks();
   });
 
+  it('sends the reconnect cursor for the last delivered event across EventSource instances', async () => {
+    const client = new ApiClient('http://127.0.0.1:5700');
+    const callbacks = { ...createSseCallbacks(), onReconnectState: jest.fn() };
+    await client.subscribeToEvents('conv-1', callbacks);
+    const first = MockEventSource.instances[0];
+    first.emitMessage({
+      type: 'connected',
+      session_id: 'session-1',
+      event_cursor: 'session-1:0',
+      resumed: false,
+    });
+    first.emitMessage({ type: 'generation_progress', token: 'Hel', event_cursor: 'session-1:1' });
+    first.emitMessage({ type: 'ping' });
+    first.emitError();
+    await jest.advanceTimersByTimeAsync(1000);
+
+    const second = MockEventSource.instances[1];
+    expect(new URL(second.url).searchParams.get('cursor')).toBe('session-1:1');
+    second.emitMessage({
+      type: 'generation_progress',
+      token: 'lo',
+      event_cursor: 'session-1:2',
+    });
+    second.emitMessage({
+      type: 'connected',
+      session_id: 'session-1',
+      event_cursor: 'session-1:2',
+      resumed: true,
+      generating: true,
+    });
+    expect(callbacks.onToken.mock.calls.flat().join('')).toBe('Hello');
+    expect(callbacks.onReconnectState).toHaveBeenLastCalledWith(
+      expect.objectContaining({ resumed: true, generating: true })
+    );
+    client.closeEventStream('conv-1');
+    await client.subscribeToEvents('conv-1', callbacks);
+    expect(new URL(MockEventSource.instances[2].url).searchParams.get('cursor')).toBe('');
+    client.closeEventStream('conv-1');
+  });
+
+  it('delivers an empty idle reconnect snapshot to clear stale approvals', async () => {
+    const client = new ApiClient('http://127.0.0.1:5700');
+    const callbacks = { ...createSseCallbacks(), onReconnectState: jest.fn() };
+    await client.subscribeToEvents('conv-1', callbacks);
+    MockEventSource.instances[0].emitMessage({
+      type: 'connected',
+      session_id: 'session-1',
+      generating: false,
+      pending_tools: [],
+    });
+    expect(callbacks.onReconnectState).toHaveBeenCalledWith({
+      generating: false,
+      pendingTools: [],
+      reconnectAttempt: 0,
+    });
+  });
+
+  it('applies the connection snapshot before a callback starts new local work', async () => {
+    const client = new ApiClient('http://127.0.0.1:5700');
+    let generating = true;
+    const callbacks = {
+      ...createSseCallbacks(),
+      onReconnectState: jest.fn((state: { generating: boolean }) => {
+        generating = state.generating;
+      }),
+      onConnected: jest.fn(() => {
+        generating = true;
+      }),
+    };
+    await client.subscribeToEvents('conv-1', callbacks);
+    MockEventSource.instances[0].emitMessage({
+      type: 'connected',
+      session_id: 'session-1',
+      generating: false,
+      pending_tools: [],
+    });
+    expect(callbacks.onReconnectState).toHaveBeenCalledTimes(1);
+    expect(callbacks.onConnected).toHaveBeenCalledTimes(1);
+    expect(generating).toBe(true);
+  });
+
   it('reports reconnect state and reuses the session id after a transient drop', async () => {
     const client = new ApiClient('http://127.0.0.1:5700');
     const callbacks = createSseCallbacks();
@@ -750,6 +1071,383 @@ describe('ApiClient event stream reconnection', () => {
     expect(callbacks.onError).not.toHaveBeenCalled();
   });
 
+  it('reports an idle handshake so reconnect recovery can discard stale ownership', async () => {
+    const client = new ApiClient('http://127.0.0.1:5700');
+    const onReconnectState = jest.fn();
+    await client.subscribeToEvents('conv-1', { ...createSseCallbacks(), onReconnectState });
+    MockEventSource.instances[0].emitMessage({ type: 'connected', session_id: 'session-1' });
+    expect(onReconnectState).toHaveBeenCalledWith({
+      generating: false,
+      pendingTools: [],
+      reconnectAttempt: 0,
+    });
+    client.closeEventStream('conv-1');
+  });
+
+  it('forwards the authoritative reconnect prompt identity', async () => {
+    const client = new ApiClient('http://127.0.0.1:5700');
+    const onReconnectState = jest.fn();
+    await client.subscribeToEvents('conv-1', { ...createSseCallbacks(), onReconnectState });
+    MockEventSource.instances[0].emitMessage({
+      type: 'connected',
+      session_id: 'session-1',
+      generating: true,
+      latest_user_timestamp: '2026-11-19T23:00:00+00:00',
+    });
+    expect(onReconnectState).toHaveBeenCalledWith({
+      generating: true,
+      latestUserTimestamp: '2026-11-19T23:00:00+00:00',
+      pendingTools: [],
+      reconnectAttempt: 0,
+    });
+    client.closeEventStream('conv-1');
+  });
+
+  // gptme-cloud#1063 follow-up: a tab left open through an outage exhausted its
+  // reconnect budget, never got a session id, and every later send failed with
+  // "Session ID not found for conversation" until a manual reload.
+  const exhaustReconnectBudget = async (instance: () => MockEventSource) => {
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      instance().emitError();
+      jest.advanceTimersByTime(Math.pow(2, attempt - 1) * 1000);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    instance().emitError(); // sixth failure: fast budget exhausted
+  };
+
+  it('keeps retrying slowly after the reconnect budget is exhausted', async () => {
+    const client = new ApiClient('http://127.0.0.1:5700');
+    const callbacks = createSseCallbacks();
+    await client.subscribeToEvents('conv-1', callbacks);
+    await exhaustReconnectBudget(() => MockEventSource.instances.at(-1)!);
+
+    expect(callbacks.onConnectionState).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'disconnected' })
+    );
+    const before = MockEventSource.instances.length;
+    jest.advanceTimersByTime(30_000);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(MockEventSource.instances.length).toBe(before + 1);
+
+    MockEventSource.instances.at(-1)!.emitMessage({ type: 'connected', session_id: 'fresh' });
+    expect(client.sessions$.get('conv-1').get()).toBe('fresh');
+  });
+
+  it('restarts the fast retry budget when a dead stream is revived', async () => {
+    const client = new ApiClient('http://127.0.0.1:5700');
+    const callbacks = createSseCallbacks();
+    await client.subscribeToEvents('conv-1', callbacks);
+    await exhaustReconnectBudget(() => MockEventSource.instances.at(-1)!);
+    (callbacks.onConnectionState as jest.Mock).mockClear();
+
+    window.dispatchEvent(new Event('focus'));
+    await Promise.resolve();
+
+    // The slow counter that gave up says how long the outage lasted, not how
+    // many fast attempts the new connection gets: the first failure waits 1s
+    // instead of inheriting the multi-minute slow back-off.
+    MockEventSource.instances.at(-1)!.emitError();
+    jest.advanceTimersByTime(1000);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(callbacks.onConnectionState).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'reconnecting', retryInMs: 1000 })
+    );
+    client.dispose();
+  });
+
+  it('reports the outage length on the first handshake of a revived stream', async () => {
+    const client = new ApiClient('http://127.0.0.1:5700');
+    const onReconnectState = jest.fn();
+    const callbacks = { ...createSseCallbacks(), onReconnectState };
+    await client.subscribeToEvents('conv-1', callbacks);
+    await exhaustReconnectBudget(() => MockEventSource.instances.at(-1)!);
+    onReconnectState.mockClear();
+
+    window.dispatchEvent(new Event('focus'));
+    await Promise.resolve();
+    MockEventSource.instances.at(-1)!.emitMessage({ type: 'connected', session_id: 'fresh' });
+
+    expect(onReconnectState).toHaveBeenCalledTimes(1);
+    // Zero would skip history recovery on this first revived handshake.
+    expect(onReconnectState.mock.calls[0][0].reconnectAttempt).toBeGreaterThan(0);
+    client.dispose();
+  });
+
+  // The pool swaps in a fresh client whenever the auth header changes (gptme.ai
+  // rotates its session token hourly), so a dropped client must release its
+  // wake listeners and reconnect timers instead of leaving them attached for
+  // the life of the page.
+  it('dispose() detaches wake listeners and clears retry timers', async () => {
+    const addSpy = jest.spyOn(window, 'addEventListener');
+    const removeSpy = jest.spyOn(window, 'removeEventListener');
+    const docAddSpy = jest.spyOn(document, 'addEventListener');
+    const docRemoveSpy = jest.spyOn(document, 'removeEventListener');
+    const client = new ApiClient('http://127.0.0.1:5700');
+    const callbacks = createSseCallbacks();
+    await client.subscribeToEvents('conv-1', callbacks);
+    await exhaustReconnectBudget(() => MockEventSource.instances.at(-1)!);
+
+    expect(addSpy.mock.calls.map(([type]) => type)).toEqual(
+      expect.arrayContaining(['online', 'focus'])
+    );
+    expect(docAddSpy.mock.calls.map(([type]) => type)).toEqual(
+      expect.arrayContaining(['visibilitychange'])
+    );
+
+    const before = MockEventSource.instances.length;
+    client.dispose();
+
+    expect(removeSpy.mock.calls.map(([type]) => type)).toEqual(
+      expect.arrayContaining(['online', 'focus'])
+    );
+    expect(docRemoveSpy.mock.calls.map(([type]) => type)).toEqual(
+      expect.arrayContaining(['visibilitychange'])
+    );
+
+    // Neither the slow retry timer nor a focus/online event may re-open a stream.
+    jest.advanceTimersByTime(300_000);
+    window.dispatchEvent(new Event('focus'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(MockEventSource.instances.length).toBe(before);
+
+    addSpy.mockRestore();
+    removeSpy.mockRestore();
+    docAddSpy.mockRestore();
+    docRemoveSpy.mockRestore();
+  });
+
+  it('step() re-opens a dead stream and sends instead of failing on a missing session', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'ok', message: 'Step started', session_id: 'fresh' }),
+    }) as unknown as typeof fetch;
+    const client = new ApiClient('http://127.0.0.1:5700');
+    client.setConnected(true);
+    const callbacks = createSseCallbacks();
+    await client.subscribeToEvents('conv-1', callbacks);
+    await exhaustReconnectBudget(() => MockEventSource.instances.at(-1)!);
+    const before = MockEventSource.instances.length;
+
+    const step = client.step('conv-1');
+    await Promise.resolve();
+    await Promise.resolve();
+    // The send re-opened the stream immediately (no waiting for the slow retry).
+    expect(MockEventSource.instances.length).toBe(before + 1);
+    MockEventSource.instances.at(-1)!.emitMessage({ type: 'connected', session_id: 'fresh' });
+    jest.advanceTimersByTime(200);
+    await step;
+
+    const [url, init] = (global.fetch as jest.Mock).mock.calls.at(-1)!;
+    expect(url).toContain('/api/v2/conversations/conv-1/step');
+    expect(JSON.parse(init.body).session_id).toBe('fresh');
+  });
+
+  it('step() renews a session the server no longer knows and retries once', async () => {
+    const sessionGone = {
+      ok: false,
+      status: 404,
+      statusText: 'Not Found',
+      json: async () => ({ error: 'Session not found: old' }),
+      text: async () => JSON.stringify({ error: 'Session not found: old' }),
+      headers: new Headers({ 'content-type': 'application/json' }),
+    };
+    const ok = {
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'ok', message: 'Step started', session_id: 'new' }),
+    };
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(sessionGone)
+      .mockResolvedValueOnce(ok) as unknown as typeof fetch;
+    const client = new ApiClient('http://127.0.0.1:5700');
+    client.setConnected(true);
+    const callbacks = createSseCallbacks();
+    await client.subscribeToEvents('conv-1', callbacks);
+    MockEventSource.instances[0].emitMessage({ type: 'connected', session_id: 'old' });
+
+    const step = client.step('conv-1');
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    MockEventSource.instances.at(-1)!.emitMessage({ type: 'connected', session_id: 'new' });
+    jest.advanceTimersByTime(200);
+    await step;
+
+    const bodies = (global.fetch as jest.Mock).mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(bodies.map((b) => b.session_id)).toEqual(['old', 'new']);
+  });
+
+  it('step() returns silently when superseded by a newer step', async () => {
+    // The first step's request is in flight when a newer step aborts it. The
+    // first step must return silently, not leak its AbortError to the caller
+    // (the outer catch used to check this.controller — the newer step's live
+    // controller — instead of the first step's own captured controller).
+    let rejectFirst: (e: unknown) => void = () => {};
+    const firstPending = new Promise((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    global.fetch = jest
+      .fn()
+      .mockReturnValueOnce(firstPending)
+      .mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ status: 'ok', message: 'Step started', session_id: 's2' }),
+      }) as unknown as typeof fetch;
+    const client = new ApiClient('http://127.0.0.1:5700');
+    client.setConnected(true);
+    await client.subscribeToEvents('conv-1', createSseCallbacks());
+    MockEventSource.instances[0].emitMessage({ type: 'connected', session_id: 's1' });
+
+    const first = client.step('conv-1');
+    // Let the first step reach its in-flight fetch before the newer step aborts it.
+    await Promise.resolve();
+    await Promise.resolve();
+    const second = client.step('conv-1'); // aborts the first step's in-flight request
+    await second;
+    rejectFirst(new DOMException('The operation was aborted.', 'AbortError'));
+
+    await expect(first).resolves.toBeUndefined();
+  });
+
+  it('confirmTool() renews a session the server no longer knows and retries once', async () => {
+    const sessionGone = {
+      ok: false,
+      status: 404,
+      statusText: 'Not Found',
+      json: async () => ({ error: 'Session not found: old' }),
+      text: async () => JSON.stringify({ error: 'Session not found: old' }),
+      headers: new Headers({ 'content-type': 'application/json' }),
+    };
+    const ok = { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(sessionGone)
+      .mockResolvedValueOnce(ok) as unknown as typeof fetch;
+    const client = new ApiClient('http://127.0.0.1:5700');
+    client.setConnected(true);
+    await client.subscribeToEvents('conv-1', createSseCallbacks());
+    MockEventSource.instances[0].emitMessage({ type: 'connected', session_id: 'old' });
+
+    const confirm = client.confirmTool('conv-1', 'tool-1', 'confirm');
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    MockEventSource.instances.at(-1)!.emitMessage({ type: 'connected', session_id: 'new' });
+    jest.advanceTimersByTime(200);
+    await confirm;
+
+    const sessions = (global.fetch as jest.Mock).mock.calls.map(
+      ([, init]) => JSON.parse(init.body).session_id
+    );
+    expect(sessions).toEqual(['old', 'new']);
+  });
+
+  it('maps elicit_pending events and posts elicitation answers', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'ok' }),
+    }) as unknown as typeof fetch;
+    const client = new ApiClient('http://127.0.0.1:5700');
+    client.setConnected(true);
+    const onElicitPending = jest.fn();
+    await client.subscribeToEvents('conv-1', { ...createSseCallbacks(), onElicitPending });
+    MockEventSource.instances[0].emitMessage({ type: 'connected', session_id: 's1' });
+    MockEventSource.instances[0].emitMessage({
+      type: 'elicit_pending',
+      elicit_id: 'el-1',
+      elicit_type: 'choice',
+      prompt: 'Pick',
+      options: ['a', 'b'],
+    });
+    expect(onElicitPending).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'el-1', type: 'choice', prompt: 'Pick', options: ['a', 'b'] })
+    );
+
+    await client.respondToElicitation('conv-1', 'el-1', { action: 'accept', value: 'a' });
+    const [url, init] = (global.fetch as jest.Mock).mock.calls.at(-1)!;
+    expect(url).toBe('http://127.0.0.1:5700/api/v2/conversations/conv-1/elicit/respond');
+    expect(JSON.parse(init.body)).toEqual({ elicit_id: 'el-1', action: 'accept', value: 'a' });
+  });
+
+  it('maps pending elicitations from the connected snapshot', async () => {
+    const client = new ApiClient('http://127.0.0.1:5700');
+    client.setConnected(true);
+    const onReconnectState = jest.fn();
+    await client.subscribeToEvents('conv-1', { ...createSseCallbacks(), onReconnectState });
+    MockEventSource.instances[0].emitMessage({
+      type: 'connected',
+      session_id: 's1',
+      pending_elicitations: [
+        {
+          type: 'elicit_pending',
+          elicit_id: 'el-1',
+          elicit_type: 'choice',
+          prompt: 'Pick',
+          options: ['a', 'b'],
+        },
+      ],
+    });
+    expect(onReconnectState).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pendingElicitations: [
+          expect.objectContaining({
+            id: 'el-1',
+            type: 'choice',
+            prompt: 'Pick',
+            options: ['a', 'b'],
+          }),
+        ],
+      })
+    );
+
+    // Older servers omit the field: no snapshot rather than "nothing pending".
+    MockEventSource.instances[0].emitMessage({ type: 'connected', session_id: 's1' });
+    expect(onReconnectState.mock.calls.at(-1)![0].pendingElicitations).toBeUndefined();
+  });
+
+  it('refreshes approvals without losing live messages or replacing the stream', async () => {
+    const client = new ApiClient('http://127.0.0.1:5700');
+    client.setConnected(true);
+    const onToolState = jest.fn();
+    const callbacks = createSseCallbacks();
+    await client.subscribeToEvents('conv-1', { ...callbacks, onToolState });
+    const stream = MockEventSource.instances[0];
+    stream.emitMessage({ type: 'connected', session_id: 's1' });
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ status: 'queued' }),
+    });
+    const refresh = client.refreshEventState('conv-1');
+    stream.emitMessage({ type: 'message_added', message: { content: 'result' }, client_id: 'x' });
+    await refresh;
+    expect(global.fetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:5700/api/v2/conversations/conv-1/events/refresh',
+      expect.objectContaining({ method: 'POST' })
+    );
+    expect(stream.close).not.toHaveBeenCalled();
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(callbacks.onMessageAdded).toHaveBeenCalledWith({ content: 'result' }, 'x');
+    stream.emitMessage({
+      type: 'tool_state',
+      generating: false,
+      pending_tools: [
+        { tool_id: 'third', tooluse: { tool: 'shell', content: 'pwd' }, auto_confirm: false },
+      ],
+    });
+    expect(onToolState).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        generating: false,
+        pendingTools: [expect.objectContaining({ tool_id: 'third' })],
+      })
+    );
+    client.closeEventStream('conv-1');
+  });
+
   it('cancels pending reconnect timers when the stream is closed manually', async () => {
     const client = new ApiClient('http://127.0.0.1:5700');
     const callbacks = createSseCallbacks();
@@ -766,6 +1464,193 @@ describe('ApiClient event stream reconnection', () => {
     await Promise.resolve();
 
     expect(MockEventSource.instances).toHaveLength(1);
+  });
+
+  it('handles watch_event without warning and surfaces it as a system message', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const client = new ApiClient('http://127.0.0.1:5700');
+    const callbacks = createSseCallbacks();
+
+    await client.subscribeToEvents('conv-1', callbacks);
+
+    const first = MockEventSource.instances[0];
+    first.emitOpen();
+    first.emitMessage({
+      type: 'watch_event',
+      kind: 'subagent',
+      status: 'running',
+      ref: 'worker-1',
+      message: 'halfway',
+    });
+
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.stringContaining('Unknown event type'),
+      expect.anything()
+    );
+    expect(callbacks.onMessageAdded).toHaveBeenCalledWith(
+      expect.objectContaining({
+        role: 'system',
+        content: "⏳ Subagent 'worker-1' progress: halfway",
+      })
+    );
+  });
+
+  it('keeps sseToken on reconnect after initial failure when no cookie fallback exists', async () => {
+    // Cross-origin in jsdom (127.0.0.1 vs localhost origin) → authCookieSet stays false.
+    // Bypassing the sseToken here would leave the retry with no credentials at all, so a
+    // transient network failure (onerror carries no status code) must not strip the token.
+    const client = new ApiClient('http://127.0.0.1:5700', null, 'my-sse-token');
+    const callbacks = createSseCallbacks();
+
+    await client.subscribeToEvents('conv-1', callbacks);
+
+    const first = MockEventSource.instances[0];
+    // First attempt uses the sseToken in the URL query param
+    expect(first.url).toContain('token=my-sse-token');
+    // withCredentials is always true
+    expect(first.init).toMatchObject({ withCredentials: true });
+
+    // Fail before connecting (wasConnected=false, reconnectCount=0)
+    first.emitError();
+    jest.advanceTimersByTime(1000);
+    await Promise.resolve();
+
+    expect(MockEventSource.instances).toHaveLength(2);
+    const second = MockEventSource.instances[1];
+    // No cookie fallback exists, so the retry keeps the sseToken
+    expect(second.url).toContain('token=my-sse-token');
+    expect(second.init).toMatchObject({ withCredentials: true });
+  });
+
+  it('keeps sseToken and never exposes the JWT on reconnect when both are set and initial attempt fails', async () => {
+    // Cross-origin in jsdom (127.0.0.1 vs localhost origin) so authCookieSet stays false.
+    const client = new ApiClient('http://127.0.0.1:5700', 'Bearer jwt-token', 'my-sse-token');
+    const callbacks = createSseCallbacks();
+
+    await client.subscribeToEvents('conv-1', callbacks);
+
+    const first = MockEventSource.instances[0];
+    // First attempt uses the sseToken (preferred over JWT)
+    expect(first.url).toContain('token=my-sse-token');
+    expect(first.url).not.toContain('jwt-token');
+
+    // Fail before connecting (wasConnected=false, reconnectCount=0)
+    first.emitError();
+    jest.advanceTimersByTime(1000);
+    await Promise.resolve();
+
+    expect(MockEventSource.instances).toHaveLength(2);
+    const second = MockEventSource.instances[1];
+    // The retry keeps the sseToken (credential isolation: the JWT is still never in the URL)
+    expect(second.url).toContain('token=my-sse-token');
+    expect(second.url).not.toContain('jwt-token');
+    expect(second.init).toMatchObject({ withCredentials: true });
+  });
+
+  it('bypasses sseToken on reconnect after initial failure when cookie auth is available', async () => {
+    // Same-origin (jsdom origin) + authHeader → the cookie endpoint succeeds, so the retry
+    // can safely fall back to cookie auth instead of re-sending a possibly-bad sseToken.
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200 } as Response);
+    try {
+      const client = new ApiClient(window.location.origin, 'Bearer jwt-token', 'my-sse-token');
+      const callbacks = createSseCallbacks();
+
+      await client.subscribeToEvents('conv-1', callbacks);
+
+      const first = MockEventSource.instances[0];
+      expect(first.url).toContain('token=my-sse-token');
+
+      // Fail before connecting (wasConnected=false, reconnectCount=0) with cookie available
+      first.emitError();
+      jest.advanceTimersByTime(1000);
+      await Promise.resolve();
+
+      expect(MockEventSource.instances).toHaveLength(2);
+      const second = MockEventSource.instances[1];
+      // Cookie auth is available, so the sseToken is bypassed (and the JWT is never in the URL)
+      expect(second.url).not.toContain('token=');
+      expect(second.init).toMatchObject({ withCredentials: true });
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('re-uses sseToken when skipSseToken is set but no cookie is available at retry time', async () => {
+    // Unit check of the effective-skip guard: skipSseToken=true must NOT strip the sseToken
+    // when authCookieSet is false (no cookie auth to fall back to). This is the branch that
+    // matters after resetAuthCookie clears an expired cookie on reconnect while skipSseToken
+    // is still carried forward — honoring the skip then would leave the retry with no
+    // credentials (no cookie, and the JWT fallback is suppressed by the same flag).
+    // Cross-origin in jsdom → authCookieSet is false.
+    const client = new ApiClient('http://127.0.0.1:5700', 'Bearer jwt-token', 'my-sse-token');
+    const callbacks = createSseCallbacks();
+
+    await client.subscribeToEvents('conv-1', callbacks, 1, true);
+
+    const first = MockEventSource.instances[0];
+    expect(first.url).toContain('token=my-sse-token');
+    expect(first.url).not.toContain('jwt-token');
+    expect(first.init).toMatchObject({ withCredentials: true });
+  });
+
+  it('preserves sseToken on session-ID timeout for cross-origin server', async () => {
+    // Cross-origin in jsdom (127.0.0.1 vs localhost origin) → authCookieSet stays false.
+    // Without the authCookieSet guard, a 5s session-ID timeout would set skipSseOnTimeout=true,
+    // leaving the retry with no credentials (no cookie, no sseToken, no JWT).
+    const client = new ApiClient('http://127.0.0.1:5700', null, 'my-sse-token');
+    const callbacks = createSseCallbacks();
+
+    await client.subscribeToEvents('conv-1', callbacks);
+
+    const first = MockEventSource.instances[0];
+    // First attempt uses the sseToken
+    expect(first.url).toContain('token=my-sse-token');
+
+    // Open the EventSource but never emit the session_id — simulates a slow initial handshake
+    first.emitOpen();
+    // Advance past the 5-second session-ID timeout
+    jest.advanceTimersByTime(6000);
+    await Promise.resolve();
+
+    expect(MockEventSource.instances).toHaveLength(2);
+    const second = MockEventSource.instances[1];
+    // For cross-origin servers, sseToken must be preserved on the retry (authCookieSet=false,
+    // no cookie fallback available — dropping sseToken leaves the stream unauthenticated)
+    expect(second.url).toContain('token=my-sse-token');
+  });
+
+  it('preserves sseToken on session-ID timeout for a same-origin server (timeout is not an auth failure)', async () => {
+    // Same-origin (jsdom origin) with an authHeader → the cookie endpoint succeeds and
+    // authCookieSet=true. A session-ID timeout must still keep the valid instance-scoped
+    // sseToken on the retry: the timeout means the stream connected but no session_id
+    // arrived (or is still connecting), NOT that the token was rejected. Downgrading to
+    // cookie auth here is a credential swap with no evidence of failure.
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200 } as Response);
+    try {
+      const client = new ApiClient(window.location.origin, 'Bearer jwt-token', 'my-sse-token');
+      const callbacks = createSseCallbacks();
+
+      await client.subscribeToEvents('conv-1', callbacks);
+
+      const first = MockEventSource.instances[0];
+      expect(first.url).toContain('token=my-sse-token');
+      expect(first.url).not.toContain('jwt-token');
+
+      // Open but never emit the session_id — a slow handshake, not an auth failure.
+      first.emitOpen();
+      jest.advanceTimersByTime(6000);
+      await Promise.resolve();
+
+      expect(MockEventSource.instances).toHaveLength(2);
+      const second = MockEventSource.instances[1];
+      // The sseToken must still be used on the retry, even though cookie auth is available.
+      expect(second.url).toContain('token=my-sse-token');
+      expect(second.url).not.toContain('jwt-token');
+    } finally {
+      global.fetch = originalFetch;
+    }
   });
 });
 
@@ -784,6 +1669,46 @@ describe('getApiErrorPresentation', () => {
     ).toEqual({
       title: 'Payment required',
       description: 'Insufficient credits. Visit gptme.ai to add more.',
+    });
+  });
+
+  it.each([
+    [401, 'Authentication failed'],
+    [402, 'Payment required'],
+  ])('classifies provider %s consistently across SSE and HTTP wrappers', (status, title) => {
+    const message = `Error code: ${status} - Provider refused`;
+    for (const error of [message, new Error(message), new ApiClientError(message, 500)]) {
+      expect(getApiErrorPresentation(error)).toEqual({ title, description: message });
+    }
+  });
+
+  it.each([
+    'Error: subprocess exited with code 402',
+    'Error: python exited with error code 402 - Payment required',
+    'Build failed, subprocess returned error code 402',
+    'Tool stderr mentioned HTTP status 401 - invalid token',
+    'Error: port 401 in use',
+    'Tool output: unauthorized file access',
+    'The log mentioned payment required yesterday',
+  ])('does not classify unrelated diagnostic text as a refusal: %s', (message) => {
+    for (const error of [message, new Error(message), new ApiClientError(message, 500)]) {
+      expect(getApiErrorPresentation(error)).toEqual({ title: 'Error', description: message });
+    }
+  });
+
+  it.each([
+    ['Error: Payment required', 'Payment required'],
+    ['Unauthorized', 'Authentication failed'],
+    ['HTTP 402: credit balance exhausted', 'Payment required'],
+    ['HTTP status 401 - invalid token', 'Authentication failed'],
+  ])('recognizes explicit refusal text: %s', (message, title) => {
+    expect(getApiErrorPresentation(message)).toEqual({ title, description: message });
+  });
+
+  it('keeps an explicit auth status ahead of provider-like message text', () => {
+    expect(getApiErrorPresentation(new ApiClientError('Unauthorized request 402', 401))).toEqual({
+      title: 'Authentication failed',
+      description: 'Unauthorized request 402',
     });
   });
 
@@ -822,7 +1747,7 @@ describe('createConversationWithPlaceholder workspace defaults', () => {
 
   beforeEach(() => {
     Object.defineProperty(global, 'crypto', {
-      value: { ...originalCrypto, randomUUID: jest.fn(() => 'test-client-id') },
+      value: { ...originalCrypto, randomUUID: jest.fn(() => '00000000400080000000000000000000') },
       configurable: true,
     });
     (conversationsStore.initConversation as jest.Mock).mockClear();
@@ -976,7 +1901,9 @@ describe('createConversationWithPlaceholder workspace defaults', () => {
     // Flush microtasks — idPromise should be resolved by now.
     await Promise.resolve();
     expect(idResolved).toBe(true);
-    expect(conversationId).toMatch(/^chat-/);
+    expect(conversationId).toMatch(/^\d{4}-\d{2}-\d{2}-[a-z]+-[a-z]+-[a-z]+/);
+    const [, placeholder] = (conversationsStore.initConversation as jest.Mock).mock.lastCall!;
+    expect(placeholder.name).toMatch(/^[A-Z][a-z]+ [A-Z][a-z]+ [A-Z][a-z]+( \d+)?$/);
     expect(fetchWasCalled).toBe(true); // fetch started in background
 
     // Now let the server respond and verify the pending creation settles.
@@ -1048,5 +1975,24 @@ describe('ApiClient interruptGeneration', () => {
 
     await expect(client.interruptGeneration('conv-1')).resolves.toBeUndefined();
     expect(global.fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('ApiClient.steerConversation', () => {
+  const originalFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  it('keeps the status of a non-JSON refusal, so older servers fall back to the queue', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 405,
+      json: async () => {
+        throw new SyntaxError('Unexpected token <');
+      },
+    });
+    const client = new ApiClient('http://127.0.0.1:5700');
+    await expect(client.steerConversation('conv', 'hi')).rejects.toMatchObject({ status: 405 });
   });
 });

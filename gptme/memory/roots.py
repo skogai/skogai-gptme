@@ -5,9 +5,10 @@ Order (see gptme/gptme#3734, "layers, not a third store"):
 1. ``explicit`` — ``GPTME_MEMORY_DIRS`` (colon-separated); when set it replaces
    every other layer.
 2. ``project`` — ``<workspace>/memory/`` when it exists.
-3. ``cc`` — Claude Code's ``~/.claude/projects/<hash>/memory/``. Always
-   present so CC-native memories are never invisible; written only when it is
-   the only writable layer.
+3. ``cc`` — Claude Code's ``~/.claude/projects/<hash>/memory/``. Present
+   so CC-native memories are never invisible (omitted only when
+   ``CLAUDE_CONFIG_DIR`` is set but rejected); written only when it is the only
+   writable layer.
 4. ``agent`` — ``$GPTME_AGENT_WORKSPACE/memory/`` when set: an agent's brain
    while it works in another repository.
 5. ``user`` — ``<config dir>/memory/``, shared across every workspace.
@@ -27,11 +28,23 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-from ..dirs import get_cc_memory_dir, get_config_dir, get_workspace
+from ..dirs import (
+    claude_config_dir_rejected,
+    get_cc_memory_dir,
+    get_config_dir,
+    get_workspace,
+)
 
 ENV_DIRS = "GPTME_MEMORY_DIRS"
 ENV_AGENT_WORKSPACE = "GPTME_AGENT_WORKSPACE"
 SCOPES = ("explicit", "project", "cc", "agent", "user")
+
+
+class MemoryLookupError(KeyError):
+    """A missing root or entry. Unlike ``KeyError``, ``str()`` adds no quotes."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
 
 
 @dataclass(frozen=True)
@@ -51,23 +64,30 @@ def resolve_roots(
     config_dir: Path | None = None,
 ) -> list[MemoryRoot]:
     env = os.environ if env is None else env
+    ws = (workspace or get_workspace()).resolve()
+    # Resolve configured paths against the workspace before availability checks
+    # and deduplication; server process cwd may belong to another conversation.
     explicit = env.get(ENV_DIRS, "").strip()
     if explicit:
         return _dedupe(
-            MemoryRoot("explicit", Path(p).expanduser())
+            MemoryRoot("explicit", (ws / Path(p).expanduser()).resolve())
             for p in explicit.split(os.pathsep)
             if p.strip()
         )
 
-    ws = (workspace or get_workspace()).resolve()
     candidates: list[MemoryRoot] = []
     project = ws / "memory"
-    if project.is_dir():
+    # A checked-in ``memory/`` symlink must not pull a directory from outside
+    # the workspace (e.g. the user's own memory) into the prompt.
+    if project.is_dir() and project.resolve().is_relative_to(ws):
         candidates.append(MemoryRoot("project", project))
-    candidates.append(MemoryRoot("cc", get_cc_memory_dir(ws)))
+    # A rejected CLAUDE_CONFIG_DIR means the user pointed away from ~/.claude;
+    # reading that profile's memory anyway would cross profiles.
+    if not claude_config_dir_rejected(env.get("CLAUDE_CONFIG_DIR")):
+        candidates.append(MemoryRoot("cc", get_cc_memory_dir(ws, env=env)))
     agent_ws = env.get(ENV_AGENT_WORKSPACE, "").strip()
     if agent_ws:
-        agent = Path(agent_ws).expanduser() / "memory"
+        agent = (ws / Path(agent_ws).expanduser() / "memory").resolve()
         if agent.is_dir():
             candidates.append(MemoryRoot("agent", agent))
     candidates.append(MemoryRoot("user", (config_dir or get_config_dir()) / "memory"))
@@ -80,9 +100,13 @@ def default_write_root(roots: list[MemoryRoot]) -> MemoryRoot:
         for r in roots:
             if r.scope == scope:
                 return r
-    if roots:
-        return roots[0]
-    raise KeyError("no memory roots resolved")
+    # No explicit/project/cc root (a rejected CLAUDE_CONFIG_DIR drops cc): fail
+    # rather than silently saving workspace-specific memory to a user-wide root.
+    available = ", ".join(r.scope for r in roots) or "none"
+    raise MemoryLookupError(
+        f"no default memory root: set GPTME_MEMORY_DIRS, create memory/, or fix "
+        f"CLAUDE_CONFIG_DIR, or pass a scope (available: {available})"
+    )
 
 
 def _dedupe(roots) -> list[MemoryRoot]:

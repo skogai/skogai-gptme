@@ -1,3 +1,9 @@
+import os
+import time
+from pathlib import Path
+
+import pytest
+
 from gptme.tools.patch import Patch, apply, execute_patch
 
 example_patch = """
@@ -9,14 +15,13 @@ modified lines
 """
 
 
-def test_execute_patch(temp_file):
-    with temp_file("""original lines""") as f:
-        result = next(execute_patch(example_patch, [f], None)).content
+def test_execute_patch(tmp_path):
+    target = tmp_path / "target.txt"
+    target.write_text("original lines")
+    result = next(execute_patch(example_patch, [str(target)], None)).content
 
-        assert "successfully" in result
-
-        with open(f, encoding="utf-8") as f:
-            assert f.read() == """modified lines"""
+    assert "successfully" in result
+    assert target.read_text() == "modified lines"
 
 
 def test_apply_simple():
@@ -140,9 +145,8 @@ def hello_world():
     assert "    hello_world()" in result
 
 
-def test_apply_with_placeholders():
-    # tests multiple patches in a single codeblock, with placeholders in patches
-    # checks that whitespace is preserved
+def test_apply_with_placeholders_rejected():
+    # Omitted source is not literal ORIGINAL context; use separate hunks instead.
     content = """
 def hello():
     print("hello")
@@ -156,8 +160,8 @@ def hello_world():
     # ...
 >>>>>>> UPDATED
 """
-    result = apply(codeblock, content)
-    assert "hello_world()" in result
+    with pytest.raises(ValueError, match="not found"):
+        apply(codeblock, content)
 
 
 def test_patch_minimal():
@@ -288,6 +292,80 @@ def test_apply_with_differing_whitespace_reverse():
 """
     result2 = apply(codeblock, content_without_spaces)
     assert result2 == content_without_spaces.replace("world", "world3")
+
+
+def test_relaxed_match_edits_the_matched_lines_not_an_earlier_substring():
+    """The relaxed match must be applied where it matched.
+
+    ``    return 1\\n\\n`` only matches g() under relaxed whitespace (its blank
+    line holds spaces). The same text also occurs earlier as the tail of f()'s
+    more-indented line, which a plain ``str.replace`` would hit instead.
+    """
+    content = (
+        "def f():\n"
+        "    if c:\n"
+        "        return 1\n"
+        "    \n"
+        "def g():\n"
+        "    return 1\n"
+        "    \n"
+        "h()\n"
+    )
+    result = Patch("    return 1\n\n", "    return 2\n\n").apply(content)
+    assert result == (
+        "def f():\n    if c:\n        return 1\n    \ndef g():\n    return 2\n\nh()\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("content", "original", "expected"),
+    [
+        # Text follows the match: the line end after the match stays.
+        ("a\n  \nb\nc\n", "a\n\nb", "X\nc\n"),
+        ("a\n  \nb\n", "a\n\nb", "X\n"),
+        # The other way round: the spaces are in ORIGINAL.
+        ("a\n\nb\nc\n", "a\n  \nb", "X\nc\n"),
+        # The match ends the file, without a final newline.
+        ("a\n  \nb", "a\n\nb", "X"),
+        # ORIGINAL ends in a whitespace-only line.
+        ("a\n\nc\n", "a\n  ", "X\nc\n"),
+    ],
+)
+def test_relaxed_match_keeps_the_text_after_it(content, original, expected):
+    """ORIGINAL's last line has no line end, but the file's line usually does."""
+    assert Patch(original, "X").apply(content) == expected
+
+
+@pytest.mark.parametrize("content", ["a\n  \nbc\n", "a\n  \n  b\n"])
+def test_relaxed_match_needs_the_whole_last_line(content):
+    with pytest.raises(ValueError, match="original chunk not found"):
+        Patch("a\n\nb", "X").apply(content)
+
+
+def test_relaxed_match_in_two_places_is_refused_when_text_follows():
+    with pytest.raises(ValueError, match="2 matches with relaxed whitespace"):
+        Patch("a\n\nb", "X").apply("a\n  \nb\nc\na\n\t\nb\nd\n")
+
+
+def test_relaxed_ambiguous_match_does_not_rescan_character_offsets(monkeypatch):
+    """Count offset work rather than relying on a machine-dependent time limit."""
+    import gptme.tools.patch as patch_module
+
+    measured_characters = 0
+
+    def counted_len(value):
+        nonlocal measured_characters
+        if isinstance(value, str):
+            measured_characters += len(value)
+        return len(value)
+
+    monkeypatch.setattr(patch_module, "len", counted_len, raising=False)
+    content = "    \n" * 1000
+    with pytest.raises(ValueError, match="999 matches with relaxed whitespace"):
+        Patch("\n\n", "replacement\n").apply(content)
+
+    # Computing offsets at most once is linear; per-match prefix sums are not.
+    assert measured_characters <= len(content)
 
 
 def test_patch_path_traversal_relative(tmp_path):
@@ -444,7 +522,7 @@ def nonexistent():
         )
 
 
-def test_execute_patch_size_warning(temp_file):
+def test_execute_patch_size_warning(tmp_path):
     """Test that a warning fires when the patch is large (>1000 chars) and bigger than the result.
 
     Regression test: old condition was `1000 < full_file_len < patch_len`, which missed the case
@@ -470,7 +548,172 @@ short
         "result must be <1000 chars to exercise the fixed condition"
     )
 
-    with temp_file(long_original) as f:
-        result = next(execute_patch(patch, [f], None)).content
+    target = tmp_path / "target.txt"
+    target.write_text(long_original)
+    result = next(execute_patch(patch, [str(target)], None)).content
 
     assert "Note: The patch was big" in result
+    assert target.read_text() == "short"
+
+
+def test_execute_patch_non_utf8_file_mentions_encoding(tmp_path):
+    f = tmp_path / "latin1.txt"
+    f.write_bytes(b"caf\xe9\noriginal lines\n")
+
+    msg = next(execute_patch(example_patch, [str(f)], None)).content
+
+    assert "not valid UTF-8" in msg
+    assert "0xe9" in msg
+    assert f.read_bytes() == b"caf\xe9\noriginal lines\n"
+
+
+def test_execute_patch_multi_hunk_failure_says_nothing_written(tmp_path):
+    f = tmp_path / "two.txt"
+    f.write_text("first\nsecond\n")
+    two_hunks = """
+<<<<<<< ORIGINAL
+first
+=======
+FIRST
+>>>>>>> UPDATED
+<<<<<<< ORIGINAL
+missing
+=======
+MISSING
+>>>>>>> UPDATED
+"""
+
+    msg = next(execute_patch(two_hunks, [str(f)], None)).content
+
+    assert "Hunk 2/2 failed" in msg
+    assert "applied successfully" not in msg
+    assert "no changes were written" in msg
+    assert f.read_text() == "first\nsecond\n"
+
+
+def test_execute_patch_preserves_crlf(tmp_path):
+    f = tmp_path / "crlf.txt"
+    f.write_bytes(b"first\r\noriginal lines\r\nlast\r\n")
+
+    result = next(execute_patch(example_patch, [str(f)], None)).content
+
+    assert "successfully" in result
+    assert f.read_bytes() == b"first\r\nmodified lines\r\nlast\r\n"
+
+
+def test_execute_patch_keeps_lf(tmp_path):
+    f = tmp_path / "lf.txt"
+    f.write_bytes(b"first\noriginal lines\nlast\n")
+
+    next(execute_patch(example_patch, [str(f)], None))
+
+    assert f.read_bytes() == b"first\nmodified lines\nlast\n"
+
+
+def test_execute_patch_crlf_in_updated_block_not_doubled(tmp_path):
+    f = tmp_path / "crlf.txt"
+    f.write_bytes(b"first\r\noriginal lines\r\nlast\r\n")
+    crlf_patch = "<<<<<<< ORIGINAL\noriginal lines\n=======\nnew one\r\nnew two\n>>>>>>> UPDATED\n"
+
+    next(execute_patch(crlf_patch, [str(f)], None))
+
+    assert f.read_bytes() == b"first\r\nnew one\r\nnew two\r\nlast\r\n"
+
+
+def test_execute_patch_crlf_in_updated_block_normalized_for_lf(tmp_path):
+    """CRLF in UPDATED block is normalized for an LF file (no mixed endings)."""
+    f = tmp_path / "lf.txt"
+    f.write_bytes(b"first\noriginal lines\nlast\n")
+    crlf_patch = "<<<<<<< ORIGINAL\noriginal lines\n=======\nnew one\r\nnew two\n>>>>>>> UPDATED\n"
+
+    next(execute_patch(crlf_patch, [str(f)], None))
+
+    assert f.read_bytes() == b"first\nnew one\nnew two\nlast\n"
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs not supported on Windows")
+def test_patch_refuse_fifo(tmp_path):
+    """Patching a FIFO blocks forever at open(); the tool must refuse it."""
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    messages = list(execute_patch(example_patch, [str(fifo)], None))
+    assert any("non-regular file" in m.content for m in messages)
+    assert all("successfully" not in m.content for m in messages)
+
+
+def test_execute_patch_keeps_lone_carriage_return(tmp_path):
+    """Patching one line must not turn a lone CR elsewhere into a newline."""
+    f = tmp_path / "progress.py"
+    f.write_bytes(b'one\nbar = "a\rb"\ntwo\n')
+    patch = "<<<<<<< ORIGINAL\ntwo\n=======\nTWO\n>>>>>>> UPDATED\n"
+
+    result = next(execute_patch(patch, [str(f)], None)).content
+
+    assert "successfully" in result
+    assert f.read_bytes() == b'one\nbar = "a\rb"\nTWO\n'
+
+
+@pytest.mark.parametrize(
+    "include_context", [False, True], ids=["outside-hunk", "in-hunk"]
+)
+def test_execute_patch_preserves_trailing_content_cr(
+    tmp_path: Path, include_context: bool
+) -> None:
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"first\r\r\noriginal lines\r\nlast\r\n")
+    context = "first\r\n" if include_context else ""
+    patch = (
+        f"<<<<<<< ORIGINAL\n{context}original lines\n"
+        f"=======\n{context}modified lines\n>>>>>>> UPDATED\n"
+    )
+
+    result = next(execute_patch(patch, [str(target)], None)).content
+
+    assert "successfully" in result
+    assert target.read_bytes() == b"first\r\r\nmodified lines\r\nlast\r\n"
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_execute_patch_drops_cr_from_closing_marker(
+    tmp_path: Path, ending: bytes
+) -> None:
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"old" + ending + b"untouched" + ending)
+    patch = "<<<<<<< ORIGINAL\nold\n=======\nnew\r\n>>>>>>> UPDATED\n"
+
+    messages = list(execute_patch(patch, [str(target)], None))
+
+    assert any("successfully" in msg.content for msg in messages)
+    assert target.read_bytes() == b"new" + ending + b"untouched" + ending
+
+
+def test_execute_patch_single_line_typo_shows_closest_lines(tmp_path: Path) -> None:
+    target = tmp_path / "target.py"
+    target.write_text(
+        "def alpha():\n    return 1\n\ndef compute_total(items):\n    return sum(items)\n",
+        encoding="utf-8",
+    )
+    patch = (
+        "<<<<<<< ORIGINAL\n"
+        "def compute_totals(items):\n"
+        "=======\n"
+        "def compute_total(items, tax=0):\n"
+        ">>>>>>> UPDATED\n"
+    )
+
+    messages = list(execute_patch(patch, [str(target)], None))
+    assert any("The closest match is lines" in msg.content for msg in messages)
+    assert any("def compute_total(items):" in msg.content for msg in messages)
+
+
+@pytest.mark.parametrize(("lines", "wanted", "width"), [(30_000, 40, 1), (500, 40, 60)])
+def test_similar_line_search_does_not_make_a_failed_patch_wait(lines, wanted, width):
+    from gptme.tools.patch import _closest_lines
+
+    pad = "x" * width
+    content = "\n".join(f"value_{i} = compute({i}, {pad})" for i in range(lines))
+    original = "\n".join(f"valve_{i} := compute[{i}, {pad}]" for i in range(wanted))
+    start = time.monotonic()
+    assert _closest_lines(content, original) == ""
+    assert time.monotonic() - start < 5

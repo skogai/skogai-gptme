@@ -170,6 +170,34 @@ def test_load_effectiveness_scores_non_dict_arm_skipped(tmp_path):
 
 
 @pytest.mark.skipif(not HYBRID_AVAILABLE, reason="Hybrid matching not available")
+@pytest.mark.parametrize(
+    "bad_arm",
+    [
+        {"helpful": -2.0, "harmful": 0.0},
+        {"alpha": float("nan"), "beta": 1.0},
+        {"alpha": float("inf"), "beta": 1.0},
+        {"alpha": True, "beta": 1.0},
+        {"alpha": 10**400, "beta": 1.0},
+    ],
+)
+def test_load_effectiveness_scores_invalid_arm_values_skipped(tmp_path, bad_arm):
+    """Negative, bool, or non-finite arm counters should skip that arm cleanly."""
+    state = {
+        "arms": {
+            "bad-arm.md": bad_arm,
+            "good-arm.md": {"alpha": 8.0, "beta": 2.0},
+        }
+    }
+    state_file = tmp_path / "ts_state.json"
+    state_file.write_text(json.dumps(state))
+
+    posteriors = _load_effectiveness_scores(str(state_file))
+
+    assert "bad-arm.md" not in posteriors
+    assert posteriors.get("good-arm.md") == pytest.approx(0.8)
+
+
+@pytest.mark.skipif(not HYBRID_AVAILABLE, reason="Hybrid matching not available")
 def test_load_effectiveness_scores_judge_only_arm(tmp_path):
     """Judge-only state files should still produce lesson effectiveness scores."""
     state = {
@@ -551,3 +579,56 @@ def test_hybrid_matcher_does_not_eagerly_import_sentence_transformers():
         f"Heavy deps eagerly imported from gptme.lessons.hybrid_matcher: "
         f"stdout={result.stdout!r} stderr={result.stderr!r}"
     )
+
+
+def _skill_lesson(name: str) -> Lesson:
+    return Lesson(
+        path=Path(f"/tmp/skills/{name}/SKILL.md"),
+        metadata=LessonMetadata(name=name, description="wrap up the session"),
+        title=name,
+        description="wrap up the session",
+        category="skills",
+        body="",
+    )
+
+
+@pytest.mark.skipif(not HYBRID_AVAILABLE, reason="Hybrid matching not available")
+@pytest.mark.parametrize(
+    ("names", "message"),
+    [
+        (["end", "python-repl"], "please send the backend logs and fix appending"),
+        (["python-repl"], "the cpython-repl-tool crashed"),
+    ],
+)
+def test_hybrid_skill_name_uses_word_boundaries(tmp_path, names, message):
+    """BM25 path matches skill names like LessonMatcher: never as a substring.
+
+    Regression for gptme/gptme#4869 in the hybrid matcher ("end" fired on "send").
+    """
+    lessons = [_skill_lesson(name) for name in names]
+    assert LessonMatcher().match(lessons, MatchContext(message=message)) == []
+
+    matcher = HybridLessonMatcher(
+        HybridConfig(
+            enable_semantic=False,
+            effectiveness_state_file=str(tmp_path / "none.json"),
+        )
+    )
+    results = matcher.match(lessons, MatchContext(message=message))
+    skill_tags = [t for r in results for t in r.matched_by if t.startswith("skill:")]
+    assert skill_tags == []
+
+
+@pytest.mark.skipif(not HYBRID_AVAILABLE, reason="Hybrid matching not available")
+def test_hybrid_skill_name_still_matches_whole_word(tmp_path):
+    lessons = [_skill_lesson("python-repl")]
+    matcher = HybridLessonMatcher(
+        HybridConfig(
+            enable_semantic=False,
+            effectiveness_state_file=str(tmp_path / "none.json"),
+        )
+    )
+    results = matcher.match(lessons, MatchContext(message="open a python repl"))
+    assert [t for r in results for t in r.matched_by if t.startswith("skill:")] == [
+        "skill:python-repl"
+    ]

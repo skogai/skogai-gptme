@@ -18,9 +18,9 @@ Everyday prompts that work well with gptme out of the box. gptme picks the right
 .. code-block:: bash
 
     # ask questions about files
-    gptme 'summarize this' README.md
-    gptme 'refactor this' main.py
-    gptme 'what do you see?' image.png  # vision
+    gptme 'summarize this' @README.md
+    gptme 'refactor this' @main.py
+    gptme 'what do you see?' @image.png  # vision
 
     # compound questions that need several tools
     gptme "Read README.md, list the project's dependencies from pyproject.toml, and tell me if any are pinned to an old major version"
@@ -161,11 +161,14 @@ Connect gptme to external tools and data sources via the Model Context Protocol.
 
 .. code-block:: toml
 
+    [mcp]
+    enabled = true
+    auto_start = true
+
     [[mcp.servers]]
     name = "filesystem"
     command = "npx"
     args = ["-y", "@modelcontextprotocol/server-filesystem", "/projects"]
-    auto_start = true
 
 Then use gptme as usual — the server starts automatically:
 
@@ -183,10 +186,10 @@ Create a persistent agent — with its own workspace, task list, journal, and le
 .. code-block:: bash
 
     # Create a new agent workspace from the template
-    gptme-agent create ~/my-agent --name MyAgent
+    gptme-agent create ~/ada --name Ada
 
     # Bootstrap it
-    cd ~/my-agent
+    cd ~/ada
     gptme 'explore the workspace, read my identity files, and tell me what I am'
 
     # Run it autonomously on a schedule
@@ -203,7 +206,7 @@ gptme runs in scripts, cron jobs, and CI/CD pipelines with ``--non-interactive``
 .. code-block:: bash
 
     git diff | gptme --non-interactive 'review this diff for bugs and security issues'
-    gptme --non-interactive --model 'sonnet' 'generate a changelog to CHANGELOG.md from these commits' <<< "$(git log --oneline v1.0..HEAD)"
+    gptme --non-interactive --model anthropic/claude-sonnet-5-5 'generate a changelog to CHANGELOG.md from these commits' <<< "$(git log --oneline v1.0..HEAD)"
 
 See :doc:`automation` for code review bots, scheduled summaries, and composable shell pipelines, and :doc:`bot` to run gptme from GitHub issues and pull requests.
 

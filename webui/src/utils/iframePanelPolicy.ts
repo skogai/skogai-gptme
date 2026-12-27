@@ -15,6 +15,20 @@ const SANDBOX_ALLOWLIST: ReadonlySet<string> = new Set<IframeSandboxToken>([
 ]);
 
 /**
+ * Return true when `value` contains an ASCII control character (0x00-0x1F or
+ * 0x7F). Browsers strip ASCII tabs and newlines before URL parsing, so values
+ * like `/\t/evil.com` or `/\r\\evil.com` would otherwise slip past leading
+ * `//` and `/\` guards and resolve as protocol-relative URLs.
+ */
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
  * Origin of a base URL, or null when it is missing or malformed.
  */
 export function urlOrigin(value: string | null | undefined): string | null {
@@ -42,6 +56,7 @@ export function urlOrigin(value: string | null | undefined): string | null {
 export function resolvePanelSrc(src: string, baseUrl?: string | null): string {
   if (typeof src !== 'string') return '';
   const value = src.trim();
+  if (hasAsciiControlChar(value)) return '';
   if (!baseUrl) return value;
   // "//host" is protocol-relative and "/\host" is a backslash variant; both are
   // absolute for policy purposes, so leave them for the allowlist to judge.
@@ -119,6 +134,10 @@ export function isAllowedIframeSrc(src: string, allowedOrigin?: string | null): 
   if (typeof src !== 'string' || src.trim() === '') return false;
   const value = src.trim();
 
+  if (hasAsciiControlChar(value)) {
+    return false;
+  }
+
   // Server-relative path: a single leading slash, not "//" (protocol-relative)
   // and not a backslash variant.
   if (value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\')) {
@@ -139,6 +158,61 @@ export function isAllowedIframeSrc(src: string, allowedOrigin?: string | null): 
 
   const apiOrigin = urlOrigin(allowedOrigin);
   return apiOrigin !== null && url.origin === apiOrigin;
+}
+
+/**
+ * True when `src` is this instance's preview route on a remote (non-loopback)
+ * API origin and the connection authenticates with a bearer token. Such routes
+ * require `Authorization: Bearer`, which a browser never attaches to an iframe
+ * navigation, so the frame can only ever render a 401 page. A path that carries
+ * a ticket needs no header. Deployments that
+ * run without server auth (`bearerAuth` false) are left alone.
+ */
+export function isAuthGatedPreviewSrc(
+  src: string,
+  apiBaseUrl?: string | null,
+  bearerAuth = false
+): boolean {
+  if (!bearerAuth) return false;
+  const apiOrigin = urlOrigin(apiBaseUrl);
+  if (!apiOrigin || !apiBaseUrl) return false;
+  try {
+    const url = new URL(src);
+    if (url.origin !== apiOrigin) return false;
+    const host = url.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1') {
+      return false;
+    }
+    // Anchor to the instance's own base path so other routes on the same
+    // origin (e.g. `/preview/5173/` at the origin root) are not caught.
+    const basePath = new URL(apiBaseUrl).pathname.replace(/\/+$/, '');
+    return new RegExp(
+      `^${basePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/preview/\\d+(/(?!~ticket/)|$)`
+    ).test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** The gptme.ai fleet gateway: it wants the bearer token itself, so no ticket opens it. */
+export function isFleetGateway(apiBaseUrl?: string | null): boolean {
+  return /\/api\/v\d+\/instances\/[^/]+\/*$/.test(apiBaseUrl ?? '');
+}
+
+/**
+ * Split a resolved panel `src` on the connected server's `/preview/{port}/` route.
+ * Null for any other URL, and for one that already carries a ticket.
+ */
+export function previewRoute(
+  src: string,
+  apiBaseUrl?: string | null
+): { base: string; port: string; rest: string } | null {
+  // Spelled as `resolvePanelSrc` returns it: lowercase host, no default port.
+  const origin = urlOrigin(apiBaseUrl) ?? '';
+  const base = (origin && origin + new URL(apiBaseUrl!).pathname).replace(/\/+$/, '');
+  if (!src.startsWith(`${base}/preview/`)) return null;
+  const match = /^\/preview\/(\d+)(?:\/(?!~ticket\/)|(?=\?)|$)(.*)$/.exec(src.slice(base.length));
+  return match && { base, port: match[1], rest: match[2] };
 }
 
 /**

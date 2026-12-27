@@ -26,9 +26,12 @@ def reset_output_format() -> Generator[None, None, None]:
     if python_tool._ipython is not None:
         history_manager = python_tool._ipython.history_manager
         if history_manager is not None:
+            # IPython stops this thread for good when the process forks, as
+            # another test on the same worker may have done.
             history_thread = history_manager.save_thread
-            history_thread.stop()
-            history_thread.join(timeout=1)
+            if history_thread is not None:
+                history_thread.stop()
+                history_thread.join(timeout=1)
         python_tool._ipython = None
 
 
@@ -164,6 +167,11 @@ class TestShellOutputDedup:
 
 
 class TestIPythonOutputDedup:
+    @pytest.fixture(autouse=True)
+    def inprocess_backend(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # These assertions cover the in-process streaming/display contract.
+        monkeypatch.setattr(python_tool, "_IPYTHON_BACKEND", "inprocess")
+
     def test_streamed_stdout_is_printed_once(self, tmp_path: Path) -> None:
         with _capture_tool_display(tmp_path) as (stdout, manager):
             messages = list(execute_python("print('ipython-dedup-marker')", [], None))
@@ -182,6 +190,7 @@ class TestIPythonOutputDedup:
         assert "42" in output
         assert output.count("42") == 1
 
+    @pytest.mark.slow
     def test_synthesized_exception_remains_visible(self, tmp_path: Path) -> None:
         with _capture_tool_display(tmp_path) as (stdout, manager):
             messages = list(

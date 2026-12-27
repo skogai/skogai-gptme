@@ -1,14 +1,25 @@
 """Tests for the save and append tools."""
 
+import os
+import tracemalloc
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
+import pytest
+
+from gptme.hooks import ConfirmationResult, HookType
 from gptme.message import Message
 from gptme.tools import save as save_tool
+from gptme.tools.base import ToolUse, detect_newline
 from gptme.tools.save import (
     _get_preview_lang,
+    _inspect_line_endings,
     _read_text_safe,
     execute_append,
+    execute_append_impl,
     execute_save,
+    execute_save_impl,
     preview_append,
     preview_save,
 )
@@ -38,6 +49,266 @@ def test_save_tool(tmp_path: Path):
     assert len(messages) == 1
     assert messages[0].role == "system"
     assert path.read_text() == content
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+@pytest.mark.parametrize("final_newline", [False, True])
+@pytest.mark.parametrize(
+    "content",
+    ["third\nfourth", "third\nfourth\n", "third\r\nfourth", "third\r\nfourth\r\n"],
+)
+def test_save_preserves_line_endings(
+    tmp_path: Path, newline: bytes, final_newline: bool, content: str
+) -> None:
+    path = tmp_path / "existing.txt"
+    original = newline.join([b"first", b"second"])
+    if final_newline:
+        original += newline
+    path.write_bytes(original)
+
+    messages = list(execute_save(content, [str(path)], None))
+
+    assert len(messages) == 1
+    assert "Saved to" in messages[0].content
+    assert path.read_bytes() == newline.join([b"third", b"fourth", b""])
+
+
+@pytest.mark.parametrize("original", [None, b"", b"\xff\xfe\r\n"])
+@pytest.mark.parametrize("content", ["first\nsecond\n", "first\r\nsecond\r\n"])
+def test_save_without_text_convention(
+    tmp_path: Path, original: bytes | None, content: str
+) -> None:
+    path = tmp_path / "new.txt"
+    if original is not None:
+        path.write_bytes(original)
+
+    list(execute_save(content, [str(path)], None))
+
+    assert path.read_bytes() == content.encode("utf-8")
+
+
+@pytest.mark.parametrize("original", [None, b"", b"old\r\ncontent\r\n", b"\xff\xfe"])
+@pytest.mark.parametrize("native", [False, True])
+def test_save_explicit_empty_content(
+    tmp_path: Path, monkeypatch, original: bytes | None, native: bool
+) -> None:
+    path = tmp_path / "empty.txt"
+    if original is not None:
+        path.write_bytes(original)
+    previews: list[str] = []
+
+    def confirm(**kwargs):
+        previews.append(kwargs["preview"])
+        # Confirmation must happen before creation or truncation.
+        assert path.exists() == (original is not None)
+        if original is not None:
+            assert path.read_bytes() == original
+        return ConfirmationResult.confirm()
+
+    monkeypatch.setattr("gptme.hooks.get_confirmation", confirm)
+    messages = list(
+        execute_save(
+            "ignored fallback" if native else "",
+            None if native else [str(path)],
+            {"path": str(path), "content": ""} if native else None,
+        )
+    )
+
+    assert any("Saved to" in message.content for message in messages)
+    assert path.read_bytes() == b""
+    assert len(previews) == 1
+    if original == b"old\r\ncontent\r\n":
+        assert "-old" in previews[0]
+        assert "-content" in previews[0]
+    else:
+        assert previews == [""]
+
+
+@pytest.mark.parametrize("original", [None, b"keep me\n"])
+def test_empty_save_can_be_declined(tmp_path: Path, monkeypatch, original) -> None:
+    path = tmp_path / "declined.txt"
+    if original is not None:
+        path.write_bytes(original)
+    monkeypatch.setattr(
+        "gptme.hooks.get_confirmation", lambda **_: ConfirmationResult.skip("declined")
+    )
+
+    messages = list(execute_save(None, None, {"path": str(path), "content": ""}))
+
+    assert [m.content for m in messages] == ["declined"]
+    assert path.exists() == (original is not None)
+    if original is not None:
+        assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("content", [None, 0, False, [], {}])
+def test_save_missing_or_invalid_content(tmp_path: Path, monkeypatch, content) -> None:
+    path = tmp_path / "unchanged.txt"
+    path.write_bytes(b"keep me\n")
+
+    def unexpected_confirmation(**_):
+        pytest.fail("missing/invalid content must not request confirmation")
+
+    monkeypatch.setattr("gptme.hooks.get_confirmation", unexpected_confirmation)
+    kwargs = {"path": str(path)}
+    if content is not None:
+        kwargs["content"] = content
+    messages = list(execute_save(None, None, kwargs))
+
+    assert [m.content for m in messages] == ["No content provided"]
+    assert path.read_bytes() == b"keep me\n"
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_empty_append_remains_rejected(tmp_path: Path, native: bool) -> None:
+    path = tmp_path / "unchanged.txt"
+    path.write_bytes(b"no final newline")
+
+    messages = list(
+        execute_append(
+            None if native else "",
+            None if native else [str(path)],
+            {"path": str(path), "content": ""} if native else None,
+        )
+    )
+
+    assert [m.content for m in messages] == ["No content provided"]
+    assert path.read_bytes() == b"no final newline"
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_empty_save_through_tool_use(tmp_path: Path, native: bool) -> None:
+    path = tmp_path / "empty.txt"
+    tool_use = (
+        ToolUse("save", None, None, kwargs={"path": str(path), "content": ""})
+        if native
+        else ToolUse("save", [str(path)], "")
+    )
+
+    messages = list(tool_use.execute())
+
+    assert any("Saved to" in message.content for message in messages)
+    assert path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("original", [None, b"original\n"])
+def test_empty_save_markdown_parsing(tmp_path: Path, original: bytes | None) -> None:
+    path = tmp_path / "parsed.txt"
+    if original is not None:
+        path.write_bytes(original)
+    calls = list(
+        ToolUse.iter_from_content(
+            f"```save {path}\n\n```", tool_format_override="markdown"
+        )
+    )
+    assert len(calls) == 1
+    assert calls[0].content == ""
+
+    messages = list(calls[0].execute())
+
+    assert any("Saved to" in message.content for message in messages)
+    assert path.read_bytes() == b""
+
+
+def test_empty_save_edited_replacement_can_be_declined(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / "declined-edit.txt"
+    path.write_bytes(b"original\n")
+    results = iter(
+        [
+            ConfirmationResult.edit("replacement"),
+            ConfirmationResult.skip("declined edit"),
+        ]
+    )
+    monkeypatch.setattr("gptme.hooks.get_confirmation", lambda **_: next(results))
+
+    messages = list(execute_save(None, None, {"path": str(path), "content": ""}))
+
+    assert [m.content for m in messages] == ["declined edit"]
+    assert path.read_bytes() == b"original\n"
+
+
+@pytest.mark.parametrize("edited", ["replacement", ""])
+def test_empty_save_confirmation_edits(
+    tmp_path: Path, monkeypatch, edited: str
+) -> None:
+    path = tmp_path / "edited.txt"
+    path.write_bytes(b"original\n")
+    previews: list[str] = []
+
+    def confirm(**kwargs):
+        previews.append(kwargs["preview"])
+        if len(previews) == 1:
+            return ConfirmationResult.edit(edited)
+        return ConfirmationResult.confirm()
+
+    monkeypatch.setattr("gptme.hooks.get_confirmation", confirm)
+    messages = list(execute_save(None, None, {"path": str(path), "content": ""}))
+
+    if edited:
+        assert path.read_bytes() == b"replacement\n"
+        assert len(previews) == 2
+        assert "+replacement" in previews[1]
+        assert messages[-1].content == "(content was edited by user)"
+    else:
+        # Keep the shared confirmation contract: an empty edit cancels.
+        assert path.read_bytes() == b"original\n"
+        assert len(previews) == 1
+        assert "Editing returned no content" in messages[0].content
+
+
+@pytest.mark.parametrize("target_kind", ["directory", "fifo", "escape"])
+def test_empty_save_path_safeguards(
+    tmp_path: Path, monkeypatch, target_kind: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "target"
+    if target_kind == "escape":
+        path = "../escape.txt"
+    else:
+        path = str(target)
+        if target_kind == "directory":
+            target.mkdir()
+        elif hasattr(os, "mkfifo"):
+            os.mkfifo(target)
+        else:
+            pytest.skip("FIFOs not supported on Windows")
+
+    messages = list(execute_save("", [path], None))
+
+    assert not any("Saved to" in message.content for message in messages)
+    if target_kind == "escape":
+        assert "Path traversal" in messages[0].content
+        assert not (tmp_path.parent / "escape.txt").exists()
+    else:
+        assert "not a regular file" in messages[0].content
+
+
+@pytest.mark.parametrize("approve_parent", [False, True])
+def test_empty_save_missing_parent(
+    tmp_path: Path, monkeypatch, approve_parent: bool
+) -> None:
+    path = tmp_path / "missing" / "empty.txt"
+    monkeypatch.setattr(
+        "gptme.hooks.get_confirmation", lambda **_: ConfirmationResult.confirm()
+    )
+    prompts: list[str] = []
+
+    def confirm(prompt: str) -> bool:
+        prompts.append(prompt)
+        return approve_parent
+
+    monkeypatch.setattr(save_tool, "confirm", confirm)
+    messages = list(execute_save(None, None, {"path": str(path), "content": ""}))
+
+    assert len(prompts) == 1
+    if approve_parent:
+        assert path.read_bytes() == b""
+        assert "created missing folder" in messages[0].content
+    else:
+        assert not path.parent.exists()
+        assert "refused to create a missing folder" in messages[0].content
 
 
 def test_save_tool_placeholders(tmp_path: Path):
@@ -97,6 +368,30 @@ def test_append_tool_placeholders(tmp_path: Path):
         assert len(messages) == 1
         assert messages[0].role == "system"
         assert "placeholder lines" in messages[0].content
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+@pytest.mark.parametrize("final_newline", [False, True])
+@pytest.mark.parametrize(
+    "content",
+    ["third\nfourth", "third\nfourth\n", "third\r\nfourth", "third\r\nfourth\r\n"],
+)
+def test_append_preserves_line_endings(
+    tmp_path: Path, newline: bytes, final_newline: bool, content: str
+) -> None:
+    path = tmp_path / "existing.txt"
+    original = newline.join([b"first", b"second"])
+    if final_newline:
+        original += newline
+    path.write_bytes(original)
+
+    messages = list(execute_append(content, [str(path)], None))
+
+    assert len(messages) == 1
+    assert "Appended to" in messages[0].content
+    assert path.read_bytes() == newline.join(
+        [b"first", b"second", b"third", b"fourth", b""]
+    )
 
 
 def test_save_tool_path_traversal_relative(tmp_path: Path):
@@ -235,6 +530,62 @@ def test_preview_append_binary_file(tmp_path: Path):
     assert result == "appended text"
 
 
+def test_append_reads_only_the_end_of_a_large_file(tmp_path: Path):
+    """Appending a line to a large log must not load the whole log."""
+    path = tmp_path / "big.log"
+    line = b"2026-12-24 12:00:00 worker finished a job\n"
+    path.write_bytes(line * (20_000_000 // len(line)))
+    size = path.stat().st_size
+
+    tracemalloc.start()
+    try:
+        preview = preview_append("one more line\n", path)
+        list(execute_append_impl("one more line\n", path))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < size / 4
+    assert preview is not None
+    text = line.decode().rstrip()
+    assert preview.splitlines()[-4:] == [f" {text}"] * 3 + ["+one more line"]
+    assert path.stat().st_size == size + len("one more line\n")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"x" * 200_000,
+        "\u20ac".encode() * 60_000,
+        b"x" * 200_000 + b"\n",
+        b"first\n" + b"y" * 200_000 + b"\nlast",
+    ],
+)
+def test_preview_append_file_with_very_long_lines(tmp_path: Path, data: bytes):
+    path = tmp_path / "oneline.json"
+    path.write_bytes(data)
+    preview = preview_append("added\n", path)
+    assert preview is not None
+    assert preview.splitlines()[-1] == "+added"
+    assert "-" not in {line[0] for line in preview.splitlines()}
+
+
+@pytest.mark.parametrize("chunk", [1, 2, 3, 1024])
+@pytest.mark.parametrize(
+    "data",
+    [b"", b"a", b"a\n", b"a\r\nb\r\n", b"a\r\nb\nc\n", b"a\r\nb\n", b"\r", b"a\rb\r\n"],
+)
+def test_line_endings_are_counted_across_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: bytes, chunk: int
+):
+    monkeypatch.setattr("gptme.tools.save._READ_CHUNK_BYTES", chunk)
+    path = tmp_path / "f"
+    path.write_bytes(data)
+    newline, ended = _inspect_line_endings(path)
+    assert newline == (detect_newline(data) if data else "")
+    assert ended == (not data or data.endswith(b"\n"))
+
+
 def test_save_overwrites_binary_file(tmp_path: Path):
     """Test that save can overwrite a binary file without crashing."""
     path = tmp_path / "binary.bin"
@@ -255,7 +606,64 @@ def test_append_to_binary_file(tmp_path: Path):
     assert len(messages) == 1
     assert messages[0].role == "system"
     assert "Appended to" in messages[0].content
-    assert path.read_bytes() == b"existing\xff\xfenew line\n"
+    assert path.read_bytes() == b"existing\xff\xfe\nnew line\n"
+
+
+@pytest.mark.parametrize(
+    ("original", "expected"),
+    [
+        (b"caf\xe9", b"caf\xe9\nmore\nnext\n"),
+        (b"caf\xe9\n", b"caf\xe9\nmore\nnext\n"),
+        (b"caf\xe9\r\n", b"caf\xe9\r\nmore\r\nnext\r\n"),
+        (b"caf\xe9\r\nold", b"caf\xe9\r\nold\r\nmore\r\nnext\r\n"),
+    ],
+)
+def test_append_to_non_utf8_file_separates_and_preserves_line_endings(
+    tmp_path: Path, original: bytes, expected: bytes
+) -> None:
+    """Appending must not treat a non-UTF-8 file as empty or mix its line endings."""
+    path = tmp_path / "non-utf8.txt"
+    path.write_bytes(original)
+
+    messages = list(execute_append("more\nnext", [str(path)], None))
+
+    assert len(messages) == 1
+    assert "Appended to" in messages[0].content
+    assert path.read_bytes() == expected
+
+
+@pytest.mark.parametrize("original", [b"old", b"first\r\nold"])
+def test_append_refuses_unreadable_existing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original: bytes
+) -> None:
+    """An inspection failure must not change existing bytes or run the post hook."""
+    path = tmp_path / "unreadable.txt"
+    path.write_bytes(original)
+    real_open = Path.open
+    events: list[HookType] = []
+
+    def fake_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == path:
+            raise PermissionError("denied")
+        return real_open(self, *args, **kwargs)
+
+    def record_hook(hook_type: HookType, **kwargs: object) -> Iterator[Message]:
+        events.append(hook_type)
+        yield from ()
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    monkeypatch.setattr("gptme.hooks.trigger_hook", record_hook)
+
+    messages = list(execute_append("more", [str(path)], None))
+
+    with real_open(path, "rb") as f:
+        assert f.read() == original
+    assert events == [HookType.FILE_SAVE_PRE]
+    assert len(messages) == 1
+    assert "cannot inspect" in messages[0].content
+    metadata = messages[0].metadata
+    assert metadata is not None
+    assert metadata.get("tool_status") == "failed"
 
 
 def test_get_preview_lang_binary_file(tmp_path: Path):
@@ -284,3 +692,96 @@ def test_execute_save_skips_diff_preview_for_binary_file(tmp_path: Path, monkeyp
     assert len(messages) == 1
     assert messages[0].content == "stub"
     assert captured["preview_lang"] is None
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs not supported on Windows")
+@pytest.mark.parametrize("execute", [execute_save, execute_append])
+def test_save_append_refuse_fifo(tmp_path: Path, execute):
+    """Writing to (or previewing) a FIFO blocks forever; the tool must refuse it."""
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    messages = list(execute("hello\n", [str(fifo)], None))
+    assert len(messages) == 1
+    assert "not a regular file" in messages[0].content
+
+
+@pytest.mark.parametrize("execute", [execute_save, execute_append])
+def test_save_append_refuse_directory(tmp_path: Path, execute):
+    """A directory target gets a clear message, not an IsADirectoryError."""
+    target = tmp_path / "adir"
+    target.mkdir()
+    messages = list(execute("hello\n", [str(target)], None))
+    assert len(messages) == 1
+    assert "not a regular file" in messages[0].content
+    assert target.is_dir()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs not supported on Windows")
+@pytest.mark.parametrize("execute_impl", [execute_save_impl, execute_append_impl])
+def test_impl_rechecks_target_after_confirmation(tmp_path: Path, execute_impl):
+    """A target swapped for a FIFO after confirmation must not hang the write."""
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    messages = list(execute_impl("hello\n", fifo))
+    assert len(messages) == 1
+    assert "not a regular file" in messages[0].content
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs not supported on Windows")
+def test_append_rechecks_target_after_create_confirmation(tmp_path: Path, monkeypatch):
+    """A FIFO created during append's second confirmation is refused."""
+    target = tmp_path / "pipe"
+
+    def create_fifo(_prompt: str) -> bool:
+        os.mkfifo(target)
+        return True
+
+    monkeypatch.setattr(save_tool, "confirm", create_fifo)
+    messages = list(execute_append_impl("hello\n", target))
+    assert len(messages) == 1
+    assert "not a regular file" in messages[0].content
+
+
+def test_failed_save_preview_is_marked_failed(tmp_path: Path) -> None:
+    """A save that cannot even be previewed carries tool_status=failed (#5152)."""
+    blocker = tmp_path / "file"
+    blocker.write_text("")
+    target = blocker / "x.txt"  # parent is a regular file
+
+    messages = list(execute_save("content\n", [str(target)], None))
+    assert messages[-1].content.startswith("Cannot preview save")
+    assert (messages[-1].metadata or {}).get("tool_status") == "failed"
+
+
+def test_execute_with_confirmation_marks_swallowed_error_failed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An exception caught by execute_with_confirmation carries tool_status=failed.
+
+    The error used to be a plain system message, so the server reported a
+    failed save as completed (#5152).
+    """
+    from gptme.util.ask_execute import execute_with_confirmation
+
+    # Production behavior: the helper only re-raises under pytest.
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    target = tmp_path / "x.txt"
+
+    def fail(content, path):
+        raise FileNotFoundError(2, "No such file or directory", str(path))
+
+    messages = list(
+        execute_with_confirmation(
+            "content\n",
+            [str(target)],
+            None,
+            execute_fn=fail,
+            get_path_fn=lambda code, args, kwargs: target,
+            allow_edit=False,
+        )
+    )
+    assert messages[-1].content.startswith("Error during execution:")
+    assert (messages[-1].metadata or {}).get("tool_status") == "failed"

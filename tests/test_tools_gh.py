@@ -10,9 +10,12 @@ import subprocess
 import time
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from gptme.tools.gh import (
     _extract_url,
     _format_check_results,
+    _get_checks_timeout,
     _get_pr_check_runs,
     _handle_pr_merge,
     _handle_pr_status,
@@ -72,9 +75,21 @@ def _make_check_run(
 
 
 def _mock_subprocess_run(stdout: str, returncode: int = 0):
-    """Create a mock for subprocess.run that returns given stdout."""
+    """Create a mock subprocess response, including the API pagination envelope."""
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError:
+        pass  # Retain deliberately malformed responses.
+    else:
+        if isinstance(data, dict) and "check_runs" in data:
+            data.setdefault("total_count", len(data["check_runs"]))
+            # Older fixtures reused the default ID; real check runs have unique IDs.
+            for index, run in enumerate(data["check_runs"]):
+                run["id"] = index + 1
+            stdout = json.dumps(data)
     result = MagicMock()
     result.stdout = stdout
+    result.stderr = ""
     result.returncode = returncode
     return result
 
@@ -235,11 +250,70 @@ class TestFormatCheckResults:
         result = _format_check_results([], "abc1234", 1)
         assert "Total: 0" in result
 
-    def test_unknown_conclusion_maps_to_success(self):
-        """Conclusions not in the known set default to 'success'."""
-        runs = [_make_check_run("weird", "completed", "neutral")]
+    @pytest.mark.parametrize(
+        ("conclusion", "expected"),
+        [
+            ("success", "1 passed"),
+            ("failure", "1 failed"),
+            ("cancelled", "1 cancelled"),
+            ("neutral", "1 neutral"),
+            ("skipped", "1 skipped"),
+            ("timed_out", "1 failed"),
+            ("action_required", "1 failed"),
+            ("stale", "1 failed"),
+            ("startup_failure", "1 failed"),
+            ("future_conclusion", "1 failed"),
+            (None, "1 failed"),
+            ("pending", "1 failed"),
+        ],
+    )
+    def test_terminal_conclusions(self, conclusion, expected):
+        runs = [
+            _make_check_run(
+                "build",
+                "completed",
+                conclusion,
+                html_url="https://github.com/o/r/actions/runs/123/jobs/456",
+            )
+        ]
         result = _format_check_results(runs, "abc1234", 1)
-        assert "✅ 1 passed" in result
+        assert expected in result
+        if conclusion != "success":
+            assert "1 passed" not in result
+        if expected == "1 failed":
+            assert "build" in result
+            assert str(conclusion) in result
+            assert "run 123" in result
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://ci.example.test/build/123",
+            "https://ci.example.test/actions/runs/123",
+        ],
+    )
+    def test_external_failure_preserves_url(self, url):
+        runs = [
+            _make_check_run(
+                "external",
+                conclusion="failure",
+                run_id=789,
+                html_url=url,
+            )
+        ]
+        result = _format_check_results(runs, "abc1234", 1)
+        assert url in result
+        assert "gh run view" not in result
+        assert "run 789" not in result
+
+    def test_failed_check_with_null_url(self):
+        run = _make_check_run("build", conclusion="failure", run_id=789)
+        run["html_url"] = None
+        result = _format_check_results([run], "abc1234", 1)
+        assert "1 failed" in result
+        assert "build (failure)" in result
+        assert "gh run view" not in result
+        assert "run 789" not in result
 
     def test_pending_status(self):
         runs = [_make_check_run("deploy", "pending", None)]
@@ -247,10 +321,126 @@ class TestFormatCheckResults:
         assert "🔄 1 in progress" in result
 
 
+# --- _get_checks_timeout ---
+
+
+class TestGetChecksTimeout:
+    def test_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("GPTME_GH_CHECKS_TIMEOUT", raising=False)
+        assert _get_checks_timeout() == 60.0
+
+    def test_zero_returns_immediately(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("GPTME_GH_CHECKS_TIMEOUT", "0")
+        assert _get_checks_timeout() == 0.0
+
+    @pytest.mark.parametrize("raw", ["nope", "-1", "nan", "inf", ""])
+    def test_invalid_falls_back(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str
+    ) -> None:
+        monkeypatch.setenv("GPTME_GH_CHECKS_TIMEOUT", raw)
+        assert _get_checks_timeout() == 60.0
+
+
 # --- _wait_for_checks ---
 
 
 class TestWaitForChecks:
+    @patch_gh_sleep
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_failed_check_with_null_url(self, mock_run, gh_time):
+        run = _make_check_run("build", conclusion="failure", run_id=789)
+        run["html_url"] = None
+        mock_run.return_value = _mock_subprocess_run(json.dumps({"check_runs": [run]}))
+        result = list(_wait_for_checks("o", "r", "", commit_sha="abc1234"))[-1].content
+        assert "Checks failed" in result
+        assert "build (failure)" in result
+        assert "gh run view" not in result
+        assert "run 789" not in result
+        gh_time.sleep.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://ci.example.test/build/123",
+            "https://ci.example.test/actions/runs/123",
+        ],
+    )
+    @patch_gh_sleep
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_external_failure_preserves_url(self, mock_run, gh_time, url):
+        runs = [
+            _make_check_run(
+                "external",
+                conclusion="failure",
+                run_id=789,
+                html_url=url,
+            )
+        ]
+        mock_run.return_value = _mock_subprocess_run(json.dumps({"check_runs": runs}))
+        result = list(_wait_for_checks("o", "r", "", commit_sha="abc1234"))[-1].content
+        assert url in result
+        assert "gh run view" not in result
+        assert "run 789" not in result
+        gh_time.sleep.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("conclusion", "expected"),
+        [
+            ("success", "All checks passed"),
+            ("failure", "Checks failed"),
+            ("cancelled", "Checks cancelled"),
+            ("neutral", "1 neutral"),
+            ("skipped", "1 skipped"),
+            ("timed_out", "Checks failed"),
+            ("action_required", "Checks failed"),
+            ("stale", "Checks failed"),
+            ("startup_failure", "Checks failed"),
+            ("future_conclusion", "Checks failed"),
+            (None, "Checks failed"),
+            ("pending", "Checks failed"),
+        ],
+    )
+    @patch_gh_sleep
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_terminal_conclusions(self, mock_run, gh_time, conclusion, expected):
+        runs = [
+            _make_check_run(
+                "build",
+                "completed",
+                conclusion,
+                html_url="https://github.com/o/r/actions/runs/123/jobs/456",
+            )
+        ]
+        mock_run.return_value = _mock_subprocess_run(json.dumps({"check_runs": runs}))
+        messages = list(_wait_for_checks("o", "r", "", commit_sha="abc1234"))
+        result = "\n".join(m.content for m in messages)
+        assert expected in messages[-1].content
+        if conclusion != "success":
+            assert "All checks passed" not in result
+            assert "1 passed" not in result
+        if expected == "Checks failed":
+            assert "build" in messages[-1].content
+            assert str(conclusion) in messages[-1].content
+            assert "run 123" in messages[-1].content
+        gh_time.sleep.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "status", ["queued", "pending", "in_progress", "waiting", "requested"]
+    )
+    @patch_gh_sleep
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_pending_states_keep_polling(self, mock_run, gh_time, status):
+        pending = [_make_check_run("build", status, None)]
+        complete = [_make_check_run("build", "completed", "success")]
+        mock_run.side_effect = [
+            _mock_subprocess_run(json.dumps({"check_runs": pending})),
+            _mock_subprocess_run(json.dumps({"check_runs": complete})),
+        ]
+        messages = list(_wait_for_checks("o", "r", "", commit_sha="abc1234"))
+        assert "in progress" in messages[1].content
+        assert "All checks passed" in messages[-1].content
+        gh_time.sleep.assert_called_once_with(10)
+
     @patch_gh_sleep
     @patch("gptme.tools.gh.subprocess.run")
     @patch("gptme.tools.gh._get_pr_check_runs")
@@ -405,6 +595,86 @@ class TestWaitForChecks:
         messages = list(_wait_for_checks("owner", "repo", url))
 
         assert any("Error fetching checks" in m.content for m in messages)
+        gh_time.sleep.assert_not_called()
+
+    @patch_gh_sleep
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_failed_and_pending_returns_early(self, mock_run, gh_time):
+        """A known failure returns immediately even if other checks are pending."""
+        runs = [
+            _make_check_run(
+                "typecheck",
+                "completed",
+                "failure",
+                run_id=1,
+                html_url="https://github.com/o/r/actions/runs/111/jobs/1",
+            ),
+            _make_check_run("test", "in_progress", None, run_id=2),
+        ]
+        mock_run.return_value = _mock_subprocess_run(json.dumps({"check_runs": runs}))
+        messages = list(_wait_for_checks("o", "r", "", commit_sha="abc1234"))
+        result = messages[-1].content
+        assert "Checks failed" in result
+        assert "1 still running" in result
+        assert "typecheck (failure)" in result
+        assert "run 111" in result
+        assert "gh run view 111 --log-failed" in result
+        assert "Still running: test" in result
+        gh_time.sleep.assert_not_called()
+
+    @patch_gh_sleep
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_pending_beyond_wait_budget(self, mock_run, gh_time, monkeypatch):
+        """All-pending checks return a snapshot once the wait budget elapses."""
+        monkeypatch.setenv("GPTME_GH_CHECKS_TIMEOUT", "0")
+        runs = [
+            _make_check_run("lint", "in_progress", None, run_id=1),
+            _make_check_run("test", "queued", None, run_id=2),
+        ]
+        mock_run.return_value = _mock_subprocess_run(json.dumps({"check_runs": runs}))
+        messages = list(_wait_for_checks("o", "r", "", commit_sha="abc1234"))
+        result = messages[-1].content
+        joined = "\n".join(m.content for m in messages)
+        assert "Stopped waiting after 0s" in result
+        assert "2 checks still running" in result
+        assert "in progress" in result
+        assert "Still running:" in result
+        assert "lint" in result
+        assert "test" in result
+        assert "All checks passed" not in joined
+        assert "Checks failed" not in joined
+        gh_time.sleep.assert_not_called()
+
+    @patch_gh_sleep
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_exhausted_budget_skips_extra_fetch(
+        self, mock_run, gh_time, monkeypatch: pytest.MonkeyPatch
+    ):
+        """After sleeping the remaining budget, do not start another API poll."""
+        monkeypatch.setenv("GPTME_GH_CHECKS_TIMEOUT", "5")
+        runs = [_make_check_run("lint", "in_progress", None, run_id=1)]
+        mock_run.return_value = _mock_subprocess_run(json.dumps({"check_runs": runs}))
+        # start_time, remaining check, post-sleep deadline check
+        gh_time.time = MagicMock(side_effect=[0.0, 0.0, 5.0])
+
+        messages = list(_wait_for_checks("o", "r", "", commit_sha="abc1234"))
+        result = messages[-1].content
+        assert "Stopped waiting after 5s" in result
+        assert "still running" in result
+        gh_time.sleep.assert_called_once_with(5)
+        assert mock_run.call_count == 1
+
+    @patch_gh_sleep
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_all_success_completion(self, mock_run, gh_time):
+        """All-success completion still returns a passing result."""
+        runs = [
+            _make_check_run("build", "completed", "success", run_id=1),
+            _make_check_run("test", "completed", "success", run_id=2),
+        ]
+        mock_run.return_value = _mock_subprocess_run(json.dumps({"check_runs": runs}))
+        messages = list(_wait_for_checks("o", "r", "", commit_sha="abc1234"))
+        assert any("All checks passed" in m.content for m in messages)
         gh_time.sleep.assert_not_called()
 
 
@@ -677,6 +947,77 @@ class TestExecuteGh:
         assert "Run 12345" in messages[0].content
         mock_logs.assert_called_once_with("12345")
 
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["run", "view", "12345", "--repo", "other/repo"],
+            ["run", "view", "12345", "--repo=other/repo"],
+            ["run", "view", "12345", "-R", "other/repo"],
+            ["run", "view", "12345", "-Rother/repo"],
+            ["run", "view", "12345", "-R=other/repo"],
+            ["run", "view", "12345", "--repo", "first/repo", "-R", "other/repo"],
+        ],
+    )
+    @patch("gptme.tools.gh.get_github_run_logs")
+    def test_run_view_forwards_explicit_repo(self, mock_logs, argv):
+        """An explicit --repo/-R reaches get_github_run_logs (positional args)."""
+        mock_logs.return_value = "## Run 12345: Test"
+        messages = list(execute_gh(None, argv, None))
+        assert len(messages) == 1
+        assert "Run 12345" in messages[0].content
+        mock_logs.assert_called_once_with("12345", repo="other/repo")
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "run view 12345 --repo other/repo",
+            "run view 12345 --repo=other/repo",
+            "run view 12345 -R other/repo",
+            "run view 12345 -Rother/repo",
+        ],
+    )
+    @patch("gptme.tools.gh.get_github_run_logs")
+    def test_run_view_forwards_explicit_repo_structured(self, mock_logs, command):
+        """An explicit --repo/-R reaches get_github_run_logs (structured command)."""
+        mock_logs.return_value = "## Run 12345: Test"
+        messages = list(execute_gh(None, None, {"command": command}))
+        assert len(messages) == 1
+        mock_logs.assert_called_once_with("12345", repo="other/repo")
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["run", "view", "12345", "--repo"],
+            ["run", "view", "12345", "-R"],
+            ["run", "view", "12345", "--repo="],
+            ["run", "view", "12345", "-R="],
+            ["run", "view", "12345", "-R", ""],
+            ["run", "view", "12345", "--repo", "--log-failed"],
+            ["run", "view", "12345", "--repo", "noslash"],
+            ["run", "view", "12345", "--repo", "a/b/c/d"],
+            ["run", "view", "12345", "-R", "owner/"],
+            ["run", "view", "12345", "--repo", "-owner/repo"],
+            ["run", "view", "12345", "--repo", "owner/repo\n"],
+        ],
+    )
+    @patch("gptme.util.gh.subprocess.run")
+    @patch("gptme.tools.gh.get_github_run_logs")
+    def test_run_view_rejects_bad_repo_before_spend(self, mock_logs, mock_run, argv):
+        """Missing/malformed repo values fail without any subprocess call."""
+        messages = list(execute_gh(None, argv, None))
+        assert len(messages) == 1
+        assert "repo" in messages[0].content.lower()
+        assert "Error" in messages[0].content
+        mock_logs.assert_not_called()
+        mock_run.assert_not_called()
+
+    @patch("gptme.tools.gh.get_github_run_logs")
+    def test_run_view_without_repo_keeps_old_call(self, mock_logs):
+        """No repo flag: the utility is called exactly as before."""
+        mock_logs.return_value = "## Run 12345: Test"
+        list(execute_gh(None, None, {"command": "run view 12345"}))
+        mock_logs.assert_called_once_with("12345")
+
     @patch("gptme.tools.gh.get_github_run_logs")
     def test_run_view_fetch_failure(self, mock_logs):
         """gh run view when fetch fails."""
@@ -721,11 +1062,30 @@ class TestExecuteGh:
         assert messages[0].content == "ok"
         mock_run.assert_called_once_with(
             ["gh", "issue", "list", "--repo", "o/r"],
+            cwd=None,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
             check=False,
         )
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_runs_in_session_cwd(self, mock_run, tmp_path):
+        """gh infers the repo from its cwd: use the session's, not the host's."""
+        import contextvars
+
+        from gptme.util.workspace import set_workspace_cwd
+
+        mock_run.return_value = MagicMock(stdout="ok", stderr="", returncode=0)
+
+        def run() -> None:
+            set_workspace_cwd(str(tmp_path))
+            list(_passthrough_gh(["pr", "list"], None))
+
+        contextvars.copy_context().run(run)
+        assert mock_run.call_args.kwargs["cwd"] == str(tmp_path)
 
     def test_passthrough_parse_error(self):
         """Malformed code-string invocations return a parse error."""
@@ -749,6 +1109,48 @@ class TestExecuteGh:
         assert len(messages) == 1
         assert "gh CLI not found" in messages[0].content
 
+    def test_passthrough_deleted_session_cwd(self, tmp_path):
+        """A missing workspace is not misreported as a missing executable."""
+        import contextvars
+
+        from gptme.util.workspace import set_workspace_cwd
+
+        ws = tmp_path / "deleted-workspace"
+        ws.mkdir()
+        ws.rmdir()
+
+        def run():
+            set_workspace_cwd(str(ws))
+            return list(_passthrough_gh(["--version"], None))
+
+        messages = contextvars.copy_context().run(run)
+        assert len(messages) == 1
+        assert "working directory" in messages[0].content
+        assert str(ws) in messages[0].content
+        assert "gh CLI not found" not in messages[0].content
+
+    def test_passthrough_session_cwd_is_a_file(self, tmp_path):
+        """A workspace replaced by a file is reported, not raised.
+
+        POSIX raises NotADirectoryError here, as Windows does for a missing
+        directory too, so this covers that handler on every platform.
+        """
+        import contextvars
+
+        from gptme.util.workspace import set_workspace_cwd
+
+        ws = tmp_path / "workspace"
+        ws.write_text("not a directory", encoding="utf-8")
+
+        def run():
+            set_workspace_cwd(str(ws))
+            return list(_passthrough_gh(["--version"], None))
+
+        messages = contextvars.copy_context().run(run)
+        assert len(messages) == 1
+        assert "working directory" in messages[0].content
+        assert str(ws) in messages[0].content
+
     def test_passthrough_no_command(self):
         """Pass-through rejects empty invocations explicitly."""
         messages = list(_passthrough_gh(None, None))
@@ -762,6 +1164,176 @@ class TestExecuteGh:
         messages = list(_passthrough_gh(["issue", "list"], None))
         assert len(messages) == 1
         assert messages[0].content == "(no output)"
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_oversized_stdout_is_saved(self, mock_run, tmp_path):
+        """Oversized successful stdout is kept on disk, not just omitted."""
+        from gptme.tools.gh import DEFAULT_LOG_MAX_TOKENS
+
+        big = "x" * (DEFAULT_LOG_MAX_TOKENS * 4 + 100)
+        mock_run.return_value = MagicMock(stdout=big, stderr="", returncode=0)
+        manager = MagicMock(logdir=tmp_path)
+        with patch("gptme.logmanager.LogManager.get_current_log", return_value=manager):
+            messages = list(_passthrough_gh(["api", "repos/o/r/issues"], None))
+        assert len(messages) == 1
+        content = messages[0].content
+        assert "was omitted" in content
+        assert "Do not repeat a mutating command" in content
+        saved = list((tmp_path / "tool-outputs" / "gh").glob("*.txt"))
+        assert len(saved) == 1
+        assert big in saved[0].read_text()
+        assert str(saved[0]) in content
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_redacts_credentials_inline(self, mock_run, monkeypatch):
+        """``gh auth token`` style output is redacted in the inline message."""
+        monkeypatch.delenv("GPTME_SHELL_REDACT_SECRETS", raising=False)
+        token = "ghp_" + "a1B2c3D4" * 5
+        mock_run.return_value = MagicMock(stdout=token + "\n", stderr="", returncode=0)
+        messages = list(_passthrough_gh(["auth", "token"], None))
+        assert token not in messages[0].content
+        assert "[REDACTED]" in messages[0].content
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_oversized_output_is_redacted_before_save(
+        self, mock_run, tmp_path, monkeypatch
+    ):
+        """The retained file holds the redacted representation, not the raw text."""
+        from gptme.tools.gh import DEFAULT_LOG_MAX_TOKENS
+
+        monkeypatch.delenv("GPTME_SHELL_REDACT_SECRETS", raising=False)
+        token = "ghp_" + "a1B2c3D4" * 5
+        big = f"GITHUB_TOKEN={token}\n" + "x" * (DEFAULT_LOG_MAX_TOKENS * 4 + 100)
+        mock_run.return_value = MagicMock(stdout=big, stderr="", returncode=0)
+        manager = MagicMock(logdir=tmp_path)
+        with patch("gptme.logmanager.LogManager.get_current_log", return_value=manager):
+            messages = list(_passthrough_gh(["api", "repos/o/r/issues"], None))
+        saved = list((tmp_path / "tool-outputs" / "gh").glob("*.txt"))
+        assert len(saved) == 1
+        text = saved[0].read_text()
+        assert token not in text
+        assert "GITHUB_TOKEN=[REDACTED]" in text
+        # Oversized success returns a notice, not an inline payload preview.
+        assert (
+            "stdout exceeded the response limit and was omitted" in messages[0].content
+        )
+        assert str(saved[0]) in messages[0].content
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_failure_streams_redacted_before_save(
+        self, mock_run, tmp_path, monkeypatch
+    ):
+        """A failed call's saved head and inline tail are both redacted."""
+        from gptme.tools.gh import DEFAULT_LOG_MAX_TOKENS
+
+        monkeypatch.delenv("GPTME_SHELL_REDACT_SECRETS", raising=False)
+        token = "ghp_" + "a1B2c3D4" * 5
+        tail_token = "ghp_" + "z9Y8x7W6" * 5
+        big_err = (
+            f"GH_TOKEN={token}\n"
+            + "x" * (DEFAULT_LOG_MAX_TOKENS * 4 + 100)
+            + f"\nTAIL_TOKEN={tail_token}"
+        )
+        mock_run.return_value = MagicMock(stdout="", stderr=big_err, returncode=1)
+        manager = MagicMock(logdir=tmp_path)
+        with patch("gptme.logmanager.LogManager.get_current_log", return_value=manager):
+            messages = list(_passthrough_gh(["api", "repos/o/r/issues"], None))
+        saved = list((tmp_path / "tool-outputs" / "gh").glob("*.txt"))
+        assert len(saved) == 1
+        text = saved[0].read_text()
+        assert token not in text
+        assert tail_token not in text
+        assert "GH_TOKEN=[REDACTED]" in text
+        assert "TAIL_TOKEN=[REDACTED]" in text
+        assert token not in messages[0].content
+        assert tail_token not in messages[0].content
+        assert "TAIL_TOKEN=[REDACTED]" in messages[0].content
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_redaction_switch_disables(self, mock_run, monkeypatch):
+        """``GPTME_SHELL_REDACT_SECRETS=0`` disables it, as for shell."""
+        monkeypatch.setenv("GPTME_SHELL_REDACT_SECRETS", "0")
+        token = "ghp_" + "a1B2c3D4" * 5
+        mock_run.return_value = MagicMock(stdout=token, stderr="", returncode=0)
+        messages = list(_passthrough_gh(["auth", "token"], None))
+        assert token in messages[0].content
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_oversized_stdout_without_logdir(self, mock_run):
+        """Without a conversation directory the notice keeps the query advice."""
+        from gptme.tools.gh import DEFAULT_LOG_MAX_TOKENS
+
+        big = "x" * (DEFAULT_LOG_MAX_TOKENS * 4 + 100)
+        mock_run.return_value = MagicMock(stdout=big, stderr="", returncode=0)
+        with patch("gptme.logmanager.LogManager.get_current_log", return_value=None):
+            messages = list(_passthrough_gh(["api", "repos/o/r/issues"], None))
+        assert len(messages) == 1
+        assert "--jq/--limit" in messages[0].content
+        assert "saved to" not in messages[0].content
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_failure_saves_truncated_streams(self, mock_run, tmp_path):
+        """A failed call saves each stream whose head the inline tail dropped."""
+        from gptme.tools.gh import DEFAULT_LOG_MAX_TOKENS
+
+        pad = "x" * (DEFAULT_LOG_MAX_TOKENS * 4 + 100)
+        big_err = "ERR-BEGIN\n" + pad + "\nERR-END"
+        big_out = "OUT-BEGIN\n" + pad + "\nOUT-END"
+        mock_run.return_value = MagicMock(stdout=big_out, stderr=big_err, returncode=1)
+        manager = MagicMock(logdir=tmp_path)
+        with patch("gptme.logmanager.LogManager.get_current_log", return_value=manager):
+            messages = list(_passthrough_gh(["api", "repos/o/r/issues"], None))
+        assert len(messages) == 1
+        content = messages[0].content
+        assert content.startswith("Error (exit 1)")
+        # The tails, where the failure usually is, stay inline; the heads do not.
+        assert "ERR-END" in content and "OUT-END" in content
+        assert "ERR-BEGIN" not in content and "OUT-BEGIN" not in content
+        saved = sorted((tmp_path / "tool-outputs" / "gh").glob("*.txt"))
+        assert len(saved) == 2
+        by_stream = {
+            ("stderr" if "ERR-BEGIN" in p.read_text() else "stdout"): p for p in saved
+        }
+        assert big_err in by_stream["stderr"].read_text()
+        assert big_out in by_stream["stdout"].read_text()
+        assert f"full stderr saved to {by_stream['stderr']}" in content
+        assert f"full stdout saved to {by_stream['stdout']}" in content
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_failure_small_stream_not_saved(self, mock_run, tmp_path):
+        """Only a truncated stream is saved; a short one stays inline only."""
+        from gptme.tools.gh import DEFAULT_LOG_MAX_TOKENS
+
+        big_err = "x" * (DEFAULT_LOG_MAX_TOKENS * 4 + 100)
+        mock_run.return_value = MagicMock(
+            stdout="partial results", stderr=big_err, returncode=2
+        )
+        manager = MagicMock(logdir=tmp_path)
+        with patch("gptme.logmanager.LogManager.get_current_log", return_value=manager):
+            messages = list(_passthrough_gh(["issue", "list"], None))
+        content = messages[0].content
+        assert content.startswith("Error (exit 2)")
+        assert "stdout:\npartial results" in content
+        saved = list((tmp_path / "tool-outputs" / "gh").glob("*.txt"))
+        assert len(saved) == 1
+        assert saved[0].read_text().count("x") >= len(big_err)
+        assert "full stderr saved to" in content
+        assert "full stdout saved to" not in content
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_failure_without_logdir_keeps_tail(self, mock_run):
+        """Without a conversation directory a failure keeps the plain tail marker."""
+        from gptme.tools.gh import DEFAULT_LOG_MAX_TOKENS
+
+        big_err = "x" * (DEFAULT_LOG_MAX_TOKENS * 4 + 100) + "FAILURE_AT_END"
+        mock_run.return_value = MagicMock(stdout="", stderr=big_err, returncode=1)
+        with patch("gptme.logmanager.LogManager.get_current_log", return_value=None):
+            messages = list(_passthrough_gh(["issue", "list"], None))
+        content = messages[0].content
+        assert content.startswith("Error (exit 1)")
+        assert "FAILURE_AT_END" in content
+        assert "chars omitted]" in content
+        assert "saved to" not in content
 
     @patch("gptme.tools.gh._handle_pr_status")
     def test_command_kwarg_dispatches_native_handler(self, mock_status):
@@ -798,11 +1370,16 @@ class TestExecuteGh:
         assert messages[0].content == "Error: No command provided"
 
     def test_tool_spec_exposes_command_parameter(self):
-        """The structured schema advertises `command`, matching execution."""
+        """The structured schema advertises `command` as required and `url` as optional."""
         from gptme.tools.gh import tool
 
-        assert [p.name for p in tool.parameters] == ["command"]
-        assert tool.parameters[0].required
+        param_names = [p.name for p in tool.parameters]
+        assert "command" in param_names
+        assert "url" in param_names
+        command_param = next(p for p in tool.parameters if p.name == "command")
+        assert command_param.required
+        url_param = next(p for p in tool.parameters if p.name == "url")
+        assert not url_param.required
 
     def test_examples_use_command_kwarg_in_tool_format(self):
         """Tool-format examples render the `command` parameter, not `{}`."""
@@ -953,3 +1530,443 @@ class TestHandlePrMerge:
         assert mock_merge.call_args[1]["auto"] is True
         assert mock_merge.call_args[1]["delete_branch"] is True
         assert mock_merge.call_args[1]["match_head_commit"] == "sha123"
+
+
+# --- --repo/-R on native ref commands ---
+
+
+class TestNativeRefRepoFlag:
+    """``--repo``/``-R`` must pick the repo and never fill a positional slot."""
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["pr", "checks", "4451", "--repo", "other/repo"],
+            ["pr", "checks", "--repo", "other/repo", "4451"],
+            ["pr", "checks", "#4451", "-R", "other/repo"],
+            ["pr", "checks", "4451", "--repo=other/repo"],
+            ["pr", "checks", "4451", "-Rother/repo"],
+            ["pr", "checks", "4451", "--repo", "github.com/other/repo"],
+            ["pr", "checks", "4451", "--repo=https://github.com/other/repo"],
+            ["pr", "checks", "4451", "-R", "https://github.com/other/repo/"],
+        ],
+    )
+    @patch("gptme.tools.gh._wait_for_checks")
+    def test_pr_checks_uses_repo_flag(self, mock_wait, argv):
+        mock_wait.return_value = iter([])
+        list(execute_gh(None, argv, None))
+        mock_wait.assert_called_once_with(
+            "other",
+            "repo",
+            "https://github.com/other/repo/pull/4451",
+            commit_sha=None,
+        )
+
+    @patch("gptme.tools.gh._wait_for_checks")
+    def test_pr_checks_commit_sha_survives_repo_flag(self, mock_wait):
+        mock_wait.return_value = iter([])
+        argv = ["pr", "checks", "--repo", "other/repo", "42", "deadbeef"]
+        list(execute_gh(None, argv, None))
+        assert mock_wait.call_args.kwargs["commit_sha"] == "deadbeef"
+
+    @patch("gptme.tools.gh._wait_for_checks")
+    def test_structured_command_honors_repo_flag(self, mock_wait):
+        mock_wait.return_value = iter([])
+        list(execute_gh(None, None, {"command": "pr checks 7 --repo other/repo"}))
+        assert mock_wait.call_args.args[:2] == ("other", "repo")
+
+    @patch("gptme.tools.gh.get_github_issue_content")
+    def test_issue_view_uses_repo_flag(self, mock_content):
+        mock_content.return_value = "body"
+        list(execute_gh(None, ["issue", "view", "42", "-R", "other/repo"], None))
+        mock_content.assert_called_once_with("other", "repo", "42")
+
+    @patch("gptme.tools.gh.get_github_pr_content")
+    def test_pr_view_uses_repo_flag(self, mock_content):
+        mock_content.return_value = "body"
+        list(execute_gh(None, ["pr", "view", "42", "--repo", "other/repo"], None))
+        mock_content.assert_called_once_with("https://github.com/other/repo/pull/42")
+
+    @patch("gptme.tools.gh.merge_github_pr")
+    def test_pr_merge_targets_repo_flag(self, mock_merge):
+        mock_merge.return_value = {"success": True, "message": "merged"}
+        argv = ["pr", "merge", "42", "--repo", "other/repo", "--rebase"]
+        list(execute_gh(None, argv, None))
+        assert mock_merge.call_args.args == ("other", "repo", "42")
+        assert mock_merge.call_args.kwargs["method"] == "rebase"
+
+    @patch("gptme.tools.gh._wait_for_checks")
+    def test_explicit_ref_wins_over_repo_flag(self, mock_wait):
+        mock_wait.return_value = iter([])
+        argv = ["pr", "checks", "owner/repo#5", "--repo", "other/repo"]
+        list(execute_gh(None, argv, None))
+        assert mock_wait.call_args.args[:2] == ("owner", "repo")
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["pr", "checks", "42", "--repo"],
+            ["pr", "view", "42", "--repo", "noslash"],
+            # Native handlers only reach github.com; another host must not
+            # silently resolve against it.
+            ["pr", "view", "42", "--repo", "ghe.example.com/other/repo"],
+            ["pr", "view", "42", "--repo", "github.com/a/b/c"],
+        ],
+    )
+    def test_invalid_repo_flag_errors(self, argv):
+        messages = list(execute_gh(None, argv, None))
+        assert len(messages) == 1
+        assert "Invalid or missing repository" in messages[0].content
+
+
+class TestUnsupportedFlagsPassThrough:
+    """Native reads implement --repo/-R; run view also keeps --log/--log-failed."""
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["run", "view", "123", "--repo", "o/r", "--job", "9", "--json", "jobs"],
+            ["pr", "view", "5", "--json", "title", "--jq", ".title"],
+            ["pr", "checks", "5", "--json", "name,state"],
+            ["pr", "status", "--json", "currentBranch"],
+            ["issue", "view", "7", "--comments"],
+        ],
+    )
+    def test_unsupported_flag_reaches_gh_cli(self, args):
+        with (
+            patch("gptme.tools.gh._passthrough_gh") as passthrough,
+            patch("gptme.tools.gh.get_github_run_logs") as native_run,
+            patch("gptme.tools.gh._resolve_ref") as resolve,
+        ):
+            passthrough.return_value = iter([])
+            list(execute_gh(None, args, None))
+        passthrough.assert_called_once_with(args, None)
+        native_run.assert_not_called()
+        resolve.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("command", "url", "expected"),
+        [
+            (
+                "pr view --json title",
+                "https://github.com/other/repo/pull/42",
+                [
+                    "pr",
+                    "view",
+                    "https://github.com/other/repo/pull/42",
+                    "--json",
+                    "title",
+                ],
+            ),
+            (
+                "pr checks --json name,state",
+                "https://github.com/other/repo/pull/42",
+                [
+                    "pr",
+                    "checks",
+                    "https://github.com/other/repo/pull/42",
+                    "--json",
+                    "name,state",
+                ],
+            ),
+            (
+                "issue view --comments -R other/repo",
+                "https://github.com/other/repo/issues/7",
+                [
+                    "issue",
+                    "view",
+                    "https://github.com/other/repo/issues/7",
+                    "--comments",
+                    "-R",
+                    "other/repo",
+                ],
+            ),
+        ],
+    )
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_structured_url_survives_passthrough(self, run, command, url, expected):
+        run.return_value = _mock_subprocess_run("requested target")
+        messages = list(execute_gh(None, None, {"command": command, "url": url}))
+        run.assert_called_once_with(
+            ["gh", *expected],
+            cwd=None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+        assert messages[0].content == "requested target"
+
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            (
+                "pr view https://github.com/explicit/repo/pull/5 --json title",
+                [
+                    "pr",
+                    "view",
+                    "https://github.com/explicit/repo/pull/5",
+                    "--json",
+                    "title",
+                ],
+            ),
+            (
+                "pr view -R explicit/repo 5 --json title",
+                ["pr", "view", "-R", "explicit/repo", "5", "--json", "title"],
+            ),
+            (
+                "pr view --json title feature/branch",
+                ["pr", "view", "--json", "title", "feature/branch"],
+            ),
+            (
+                "run view 123 --job 9",
+                ["run", "view", "123", "--job", "9"],
+            ),
+        ],
+    )
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_keeps_explicit_target_or_ignores_unrelated_url(
+        self, run, command, expected
+    ):
+        run.return_value = _mock_subprocess_run("explicit target")
+        list(
+            execute_gh(
+                None,
+                None,
+                {"command": command, "url": "https://github.com/other/repo/pull/42"},
+            )
+        )
+        run.assert_called_once_with(
+            ["gh", *expected],
+            cwd=None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+
+    @pytest.mark.parametrize(
+        ("command", "url", "expected"),
+        [
+            (
+                "pr status --json title,statusCheckRollup",
+                "https://github.com/other/repo/pull/42",
+                [
+                    "pr",
+                    "view",
+                    "https://github.com/other/repo/pull/42",
+                    "--json",
+                    "title,statusCheckRollup",
+                ],
+            ),
+            (
+                "pr status -R explicit/repo 5 --json statusCheckRollup",
+                "https://github.com/other/repo/pull/42",
+                [
+                    "pr",
+                    "view",
+                    "-R",
+                    "explicit/repo",
+                    "5",
+                    "--json",
+                    "statusCheckRollup",
+                ],
+            ),
+            (
+                "pr status owner/repo#42 --json=statusCheckRollup",
+                None,
+                [
+                    "pr",
+                    "view",
+                    "https://github.com/owner/repo/pull/42",
+                    "--json=statusCheckRollup",
+                ],
+            ),
+            (
+                "pr status --json title -R explicit/repo",
+                None,
+                ["pr", "status", "--json", "title", "-R", "explicit/repo"],
+            ),
+        ],
+    )
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_flagged_status_uses_view_only_with_a_pr_target(
+        self, run, command, url, expected
+    ):
+        run.return_value = _mock_subprocess_run("requested status")
+        kwargs = {"command": command}
+        if url:
+            kwargs["url"] = url
+        messages = list(execute_gh(None, None, kwargs))
+        run.assert_called_once_with(
+            ["gh", *expected],
+            cwd=None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+        assert messages[0].content == "requested status"
+
+    @pytest.mark.parametrize("command", ["status", "checks"])
+    @pytest.mark.parametrize("suffix", ["deadbeef --json name", "--json name deadbeef"])
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_flagged_commit_specific_read_fails_explicitly(self, run, command, suffix):
+        messages = list(
+            execute_gh(None, ["pr", command, "o/r#42", *suffix.split()], None)
+        )
+        run.assert_not_called()
+        assert "commit SHA" in messages[0].content
+        assert "Remove the extra flags" in messages[0].content
+
+    @pytest.mark.parametrize("flag", ["--author", "--assignee"])
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_status_filter_values_are_not_pr_targets(self, run, flag):
+        run.return_value = _mock_subprocess_run("CLI response")
+        args = ["pr", "status", flag, "octocat", "--json", "title"]
+        list(execute_gh(None, args, None))
+        run.assert_called_once_with(
+            ["gh", *args],
+            cwd=None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+
+    @pytest.mark.parametrize("kind", ["issue", "pr"])
+    @pytest.mark.parametrize("ref", ["owner/repo#42", "#42"])
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_flagged_read_translates_native_shorthand(self, run, kind, ref):
+        run.return_value = _mock_subprocess_run("requested target")
+        flag = "--comments" if kind == "issue" else "--json=title"
+        list(execute_gh(None, [kind, "view", flag, ref], None))
+        target = (
+            f"https://github.com/owner/repo/{'issues' if kind == 'issue' else 'pull'}/42"
+            if ref.startswith("owner/")
+            else "42"
+        )
+        run.assert_called_once_with(
+            ["gh", kind, "view", flag, target],
+            cwd=None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+
+    def test_run_view_with_only_repo_flag_stays_native(self):
+        with (
+            patch("gptme.tools.gh._passthrough_gh") as passthrough,
+            patch("gptme.tools.gh.get_github_run_logs", return_value="logs") as native,
+        ):
+            messages = list(execute_gh(None, ["run", "view", "123", "-R", "o/r"], None))
+        passthrough.assert_not_called()
+        native.assert_called_once_with("123", repo="o/r")
+        assert messages[0].content == "logs"
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["run", "view", "123", "--log-failed"],
+            ["run", "view", "--log-failed", "123", "-R", "o/r"],
+        ],
+    )
+    def test_run_view_log_flags_stay_native(self, args):
+        with (
+            patch("gptme.tools.gh._passthrough_gh") as passthrough,
+            patch("gptme.tools.gh.get_github_run_logs", return_value="logs") as native,
+        ):
+            messages = list(execute_gh(None, args, None))
+        passthrough.assert_not_called()
+        if "-R" in args:
+            native.assert_called_once_with("123", repo="o/r")
+        else:
+            native.assert_called_once_with("123")
+        assert messages[0].content == "logs"
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_run_view_full_logs_use_cli(self, mock_run):
+        mock_run.return_value = _mock_subprocess_run("successful job logs")
+        messages = list(execute_gh(None, ["run", "view", "123", "--log"], None))
+        mock_run.assert_called_once_with(
+            ["gh", "run", "view", "123", "--log"],
+            cwd=None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+        assert messages[0].content == "successful job logs"
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_oversized_json_is_not_returned_as_partial_json(self, mock_run):
+        mock_run.return_value = _mock_subprocess_run('{"body":"' + "x" * 100_000 + '"}')
+        with patch("gptme.logmanager.LogManager.get_current_log", return_value=None):
+            messages = list(
+                _passthrough_gh(["pr", "view", "5", "--json", "body"], None)
+            )
+        assert messages[0].content.startswith("Command succeeded (exit 0)")
+        assert "shell" in messages[0].content
+        assert '"body"' not in messages[0].content
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_passthrough_tail_caps_large_cli_output(self, mock_run):
+        from gptme.util.gh import DEFAULT_LOG_MAX_TOKENS
+
+        tail = "TRACEBACK_AT_END"
+        mock_run.return_value = MagicMock(
+            stdout="x" * 100_000 + tail, stderr="", returncode=0
+        )
+        with patch("gptme.logmanager.LogManager.get_current_log", return_value=None):
+            messages = list(_passthrough_gh(["issue", "list"], None))
+        content = messages[0].content
+        assert content.startswith("Command succeeded (exit 0)")
+        assert "shell" in content
+        assert len(content) < DEFAULT_LOG_MAX_TOKENS * 4 + 80
+
+    @patch("gptme.tools.gh.subprocess.run")
+    def test_oversized_mutation_response_does_not_recommend_retry(self, mock_run):
+        mock_run.return_value = _mock_subprocess_run('{"body":"' + "x" * 100_000 + '"}')
+        with patch("gptme.logmanager.LogManager.get_current_log", return_value=None):
+            messages = list(
+                _passthrough_gh(["api", "repos/o/r/issues", "-f", "title=test"], None)
+            )
+        mock_run.assert_called_once()
+        content = messages[0].content
+        assert content.startswith("Command succeeded (exit 0)")
+        assert "Do not repeat" in content
+        assert "read-only" in content
+        assert not content.startswith("Error")
+
+    @pytest.mark.parametrize(
+        "repo_flag", [["--repo=o/r"], ["-Ro/r"], ["--repo", "o/r"]]
+    )
+    def test_repo_flag_forms_are_not_unsupported(self, repo_flag):
+        from gptme.tools.gh import _has_unsupported_flags
+
+        assert not _has_unsupported_flags(["pr", "view", "5", *repo_flag])
+
+    def test_pr_merge_keeps_its_own_flag_handling(self):
+        from gptme.tools.gh import _NATIVE_REPO_FLAG_ONLY
+
+        assert ("pr", "merge") not in _NATIVE_REPO_FLAG_ONLY
+
+
+def test_gh_tool_has_available_hint():
+    from gptme.tools.gh import tool
+
+    assert tool.available_hint
+    assert "gh" in tool.available_hint.lower()

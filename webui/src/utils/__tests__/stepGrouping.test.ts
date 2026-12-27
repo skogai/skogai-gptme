@@ -1,4 +1,4 @@
-import { buildStepRoles } from '../stepGrouping';
+import { buildStepRoles, groupMemberIndices } from '../stepGrouping';
 import type { Message } from '@/types/conversation';
 
 function msg(role: Message['role'], content = ''): Message {
@@ -7,6 +7,81 @@ function msg(role: Message['role'], content = ''): Message {
 
 describe('buildStepRoles', () => {
   const neverHidden = () => false;
+
+  it('keeps mixed native and fenced steps in source order and ignores payload examples', () => {
+    const content =
+      '@shell(call_1): {"command":"first"}\n```save next.py\nsecond\n```\n@save(call_2): {"path":"last.py","content":"```shell\\necho example\\n```"}';
+    const roles = buildStepRoles(
+      [
+        msg('user', 'go'),
+        msg('assistant', content),
+        msg('system', 'saved'),
+        msg('assistant', 'done'),
+      ],
+      neverHidden
+    );
+    const start = roles.get(1);
+    expect(start?.type).toBe('group-start');
+    if (start?.type === 'group-start') {
+      expect(start.steps?.map((step) => step.tool)).toEqual(['shell', 'save', 'save']);
+    }
+  });
+
+  it('groups MCP names with slashes the backend preserves', () => {
+    const content = '@docs/team.search(call_1): {"query":"hello"}';
+    const roles = buildStepRoles(
+      [msg('user', 'go'), msg('assistant', content), msg('system', 'ok'), msg('assistant', 'done')],
+      neverHidden
+    );
+    const start = roles.get(1);
+    expect(start?.type).toBe('group-start');
+    if (start?.type === 'group-start') {
+      expect(start.steps).toEqual([
+        {
+          tool: 'docs/team.search',
+          arg: 'hello',
+          snippet: '{"query":"hello"}',
+        },
+      ]);
+    }
+  });
+
+  it('summarizes a bare plugin tool name matched by a following tool-result call_id', () => {
+    const content = '@feedback-extra(call_plugin_1): {"rating":5}';
+    const roles = buildStepRoles(
+      [
+        msg('user', 'go'),
+        msg('assistant', content),
+        { role: 'system', content: 'recorded', call_id: 'call_plugin_1' },
+        msg('assistant', 'done'),
+      ],
+      neverHidden
+    );
+    const start = roles.get(1);
+    expect(start?.type).toBe('group-start');
+    if (start?.type === 'group-start') {
+      expect(start.steps?.map((step) => step.tool)).toEqual(['feedback-extra']);
+    }
+  });
+
+  it('keeps native MCP payloads whose kwargs are only url/input', () => {
+    const content = '@goldfish.navigate(call_1): {"url":"https://gptme.org"}';
+    const roles = buildStepRoles(
+      [msg('user', 'go'), msg('assistant', content), msg('system', 'ok'), msg('assistant', 'done')],
+      neverHidden
+    );
+    const start = roles.get(1);
+    expect(start?.type).toBe('group-start');
+    if (start?.type === 'group-start') {
+      expect(start.steps).toEqual([
+        {
+          tool: 'goldfish.navigate',
+          arg: 'https://gptme.org',
+          snippet: '{"url":"https://gptme.org"}',
+        },
+      ]);
+    }
+  });
 
   it('returns empty map for no messages', () => {
     expect(buildStepRoles([], neverHidden).size).toBe(0);
@@ -32,7 +107,7 @@ describe('buildStepRoles', () => {
     ];
     const roles = buildStepRoles(messages, neverHidden);
     expect(roles.get(1)?.type).toBe('group-start');
-    expect(roles.get(2)?.type).toBe('grouped');
+    expect(roles.get(2)?.type).toBe('tool-result'); // system msg with recognised tool output
     expect(roles.get(3)?.type).toBe('response');
   });
 
@@ -58,8 +133,8 @@ describe('buildStepRoles', () => {
       expect(start.tools).toContain('save');
     }
 
-    // Indices 2, 3, 4 should be grouped
-    expect(roles.get(2)?.type).toBe('grouped');
+    // Index 2: system msg with 'saved' content → tool-result; indices 3, 4: assistant/non-tool-output → grouped
+    expect(roles.get(2)?.type).toBe('tool-result');
     expect(roles.get(3)?.type).toBe('grouped');
     expect(roles.get(4)?.type).toBe('grouped');
 
@@ -100,7 +175,7 @@ describe('buildStepRoles', () => {
     const roles = buildStepRoles(messages, isHidden);
     // 2 visible intermediate steps (1, 3) — meets threshold
     expect(roles.get(1)?.type).toBe('group-start');
-    expect(roles.get(3)?.type).toBe('grouped');
+    expect(roles.get(3)?.type).toBe('tool-result'); // system msg 'saved' → tool-result
     expect(roles.get(4)?.type).toBe('response');
   });
 
@@ -310,11 +385,11 @@ describe('buildStepRoles', () => {
     const roles = buildStepRoles(messages, neverHidden);
 
     expect(roles.get(1)?.type).toBe('group-start');
-    expect(roles.get(2)?.type).toBe('grouped');
-    expect(roles.get(3)?.type).toBe('grouped');
-    expect(roles.get(4)?.type).toBe('grouped');
-    expect(roles.get(5)?.type).toBe('grouped');
-    expect(roles.get(6)?.type).toBe('grouped');
+    expect(roles.get(2)?.type).toBe('tool-result'); // 'Saved to hello.py' → tool-result
+    expect(roles.get(3)?.type).toBe('grouped'); // assistant step → grouped
+    expect(roles.get(4)?.type).toBe('tool-result'); // '```stdout' → tool-result
+    expect(roles.get(5)?.type).toBe('grouped'); // assistant step → grouped
+    expect(roles.get(6)?.type).toBe('tool-result'); // '```stdout' → tool-result
     expect(Array.from(roles.values()).some((role) => role.type === 'response')).toBe(false);
   });
 
@@ -358,7 +433,7 @@ describe('buildStepRoles', () => {
       const roles = buildStepRoles(messages, neverHidden);
       // With logOffset=0, absolute == local
       expect(roles.get(1)?.type).toBe('group-start');
-      expect(roles.get(2)?.type).toBe('grouped');
+      expect(roles.get(2)?.type).toBe('tool-result'); // 'saved file' → tool-result
       expect(roles.get(3)?.type).toBe('response');
       // Local indices 0..3 should NOT appear under different keys
       expect(roles.has(0)).toBe(false);
@@ -381,7 +456,7 @@ describe('buildStepRoles', () => {
 
       // Absolute indices must be present
       expect(roles.get(151)?.type).toBe('group-start');
-      expect(roles.get(152)?.type).toBe('grouped');
+      expect(roles.get(152)?.type).toBe('tool-result'); // 'saved file' → tool-result
       expect(roles.get(153)?.type).toBe('response');
     });
 
@@ -402,9 +477,9 @@ describe('buildStepRoles', () => {
       }
 
       const grouped = roles.get(52);
-      expect(grouped?.type).toBe('grouped');
-      if (grouped?.type === 'grouped') {
-        // grouped also references the same absolute groupId
+      expect(grouped?.type).toBe('tool-result'); // 'saved file' → tool-result
+      if (grouped?.type === 'tool-result') {
+        // tool-result also references the same absolute groupId
         expect(grouped.groupId).toBe(51);
       }
     });
@@ -431,5 +506,205 @@ describe('buildStepRoles', () => {
       // The hidden message at absolute 101 should not appear in the map
       expect(roles.has(101)).toBe(false);
     });
+
+    it('marks isToolOutput when the first step is a bare tool output (absolute-keyed)', () => {
+      // Regression for the "first tool-result loses its indent" fix: a turn that
+      // begins with a tool-result system message (no leading assistant step) must
+      // flag the group-start so the expanded view indents it like the other
+      // tool-result rows. The flag is computed from the LOCAL index (firstIdx),
+      // so it must still resolve correctly under a nonzero logOffset.
+      const messages = [
+        msg('user', 'continue'), // local 0, absolute 200
+        msg('system', '```stdout\nhi\n```'), // local 1, absolute 201 — first step
+        msg('assistant', 'running another tool'), // local 2, absolute 202 - step
+        msg('system', 'Saved to file.py'), // local 3, absolute 203 - step
+        msg('assistant', 'done'), // local 4, absolute 204 - response
+      ];
+      const roles = buildStepRoles(messages, neverHidden, 200);
+
+      const start = roles.get(201);
+      expect(start?.type).toBe('group-start');
+      if (start?.type === 'group-start') {
+        expect(start.isToolOutput).toBe(true);
+        expect(start.groupId).toBe(201);
+      }
+      expect(roles.get(202)?.type).toBe('grouped');
+      expect(roles.get(203)?.type).toBe('tool-result');
+      expect(roles.get(204)?.type).toBe('response');
+    });
+
+    it('does not set isToolOutput when the first step is an assistant message', () => {
+      const messages = [
+        msg('user', 'continue'), // local 0, absolute 300
+        msg('assistant', 'using tool'), // local 1, absolute 301 — first step
+        msg('system', 'saved file'), // local 2, absolute 302 - step
+        msg('assistant', 'done'), // local 3, absolute 303 - response
+      ];
+      const roles = buildStepRoles(messages, neverHidden, 300);
+
+      const start = roles.get(301);
+      expect(start?.type).toBe('group-start');
+      if (start?.type === 'group-start') {
+        expect(start.isToolOutput).toBeUndefined();
+      }
+    });
+  });
+});
+
+describe('groupMemberIndices', () => {
+  it('maps each group to its hidden absolute message indices, excluding the response', () => {
+    const roles = buildStepRoles(
+      [
+        msg('user', 'go'),
+        msg('assistant', '```shell\nls\n```'),
+        msg('system', 'Ran command: `ls`\n```stdout\na\n```'),
+        msg('assistant', '```save a.py\nx\n```'),
+        msg('system', 'Saved to a.py'),
+        msg('assistant', 'done'),
+      ],
+      () => false,
+      10
+    );
+    expect(groupMemberIndices(roles)).toEqual({ 11: [11, 12, 13, 14] });
+    expect(roles.get(11)).toMatchObject({ responseIndex: 15 });
+  });
+
+  it('accepts the plain-record form stored in the step-roles observable', () => {
+    const roles = buildStepRoles(
+      [msg('user', 'go'), msg('assistant', 'a'), msg('system', 'Saved x'), msg('assistant', 'b')],
+      () => false
+    );
+    const record = Object.fromEntries(roles);
+    expect(groupMemberIndices(record)).toEqual(groupMemberIndices(roles));
+  });
+
+  it('accepts iterators as declared by its iterable input type', () => {
+    const roles = buildStepRoles(
+      [msg('user', 'go'), msg('assistant', 'a'), msg('system', 'Saved x'), msg('assistant', 'b')],
+      () => false
+    );
+    expect(groupMemberIndices(roles.entries())).toEqual({ 1: [1, 2] });
+  });
+});
+
+describe('a request error that ends the turn', () => {
+  const refusal = msg('system', 'Error: Payment required — no credits left.');
+  const call: Message = { ...msg('assistant', '@shell(c1): {"command":"make"}') };
+  const result: Message = {
+    ...msg('system', 'Ran command: `make`'),
+    call_id: 'c1',
+    metadata: { tool_call: 0 },
+  };
+  const build = (messages: Message[]) => buildStepRoles(messages, () => false);
+
+  it('stays visible below the steps that ran before it', () => {
+    const roles = build([msg('user', 'go'), call, result, call, result, refusal]);
+    expect(roles.get(1)).toMatchObject({ type: 'group-start', count: 2 });
+    expect(roles.get(4)).toMatchObject({ type: 'tool-result' });
+    expect(roles.has(5)).toBe(false);
+  });
+
+  it('keeps every error of retries that failed too', () => {
+    const roles = build([msg('user', 'go'), call, result, refusal, refusal]);
+    expect(roles.has(3)).toBe(false);
+    expect(roles.has(4)).toBe(false);
+  });
+
+  it('is a step again once a retry went on', () => {
+    const roles = build([msg('user', 'go'), call, result, refusal, msg('assistant', 'done')]);
+    expect(roles.get(3)).toMatchObject({ groupId: 1 });
+    expect(roles.get(4)).toEqual({ type: 'response' });
+  });
+
+  it("does not take a tool's own error for it", () => {
+    for (const toolError of [
+      { ...msg('system', 'Error: no such file'), call_id: 'c1' },
+      { ...msg('system', 'Error: no such file'), metadata: { tool_call: 0 } },
+    ] as Message[]) {
+      const roles = build([msg('user', 'go'), call, toolError]);
+      expect(roles.get(2)).toMatchObject({ type: 'tool-result', groupId: 1 });
+    }
+  });
+
+  it('leaves an unmarked error a step when the last reply has no marked result', () => {
+    // Older servers did not mark results, so this can be the tool's own error, also for a
+    // tool the web UI does not know.
+    const failed = msg('system', 'Error: exit 2');
+    for (const block of ['```shell\nmake\n```', '```mytool\nx\n```']) {
+      const fenced = msg('assistant', block);
+      const roles = build([msg('user', 'go'), fenced, failed]);
+      expect(roles.get(2)).toMatchObject({ groupId: 1 });
+
+      // An earlier reply's mark says nothing about the last reply's results.
+      const upgraded = build([msg('user', 'go'), call, result, fenced, failed]);
+      expect(upgraded.get(4)).toMatchObject({ groupId: 1 });
+    }
+  });
+
+  it('is not hidden by a call without a result or a hook message, once results say whose they are', () => {
+    const fenced = msg('assistant', '```shell\nmake\n```\n```shell\nmake test\n```');
+    const stamped = (content: string): Message => ({
+      ...msg('system', content),
+      metadata: { tool_call: 0 },
+    });
+    // Two calls, but the first one failed and the second never ran.
+    const stopped = build([msg('user', 'go'), fenced, stamped('Error: exit 2'), refusal]);
+    expect(stopped.get(2)).toMatchObject({ type: 'tool-result', groupId: 1 });
+    expect(stopped.has(3)).toBe(false);
+
+    const hook = msg('system', '# Relevant Lessons');
+    const roles = build([msg('user', 'go'), fenced, hook, stamped('Error: exit 2')]);
+    expect(roles.has(3)).toBe(true);
+  });
+
+  it('leaves an error right after the prompt to the prompt', () => {
+    const roles = build([msg('user', 'go'), refusal]);
+    expect(roles.get(1)).toMatchObject({ type: 'group-start', count: 1 });
+  });
+});
+
+describe('a command that a restart ended', () => {
+  const call = msg('assistant', '@shell(call_a): {"command":"make"}');
+  const ended: Message = {
+    ...msg(
+      'system',
+      'Tool call interrupted before it returned a result: the process that made it has ended.'
+    ),
+    call_id: 'call_a',
+  };
+
+  it('stays visible after its call, and earlier steps are still folded', () => {
+    expect(buildStepRoles([msg('user', 'go'), call, ended], () => false).size).toBe(0);
+    const done = { ...msg('system', 'Ran command: `ls`'), call_id: 'call_0' };
+    const roles = buildStepRoles(
+      [msg('user', 'go'), msg('assistant', '@shell(call_0): {"command":"ls"}'), done, call, ended],
+      () => false
+    );
+    expect(roles.get(1)?.type).toBe('group-start');
+    expect(roles.get(3)?.type).toBe('response');
+    expect(roles.has(4)).toBe(false);
+  });
+
+  it('stays visible for a background job, whose call was answered', () => {
+    const started = {
+      ...msg('system', 'Started background job **#1**: `make`'),
+      call_id: 'call_a',
+    };
+    const waiting = msg('assistant', 'I will wait for it.');
+    const lost = msg(
+      'system',
+      'The gptme server restarted before it could report background shell job #1: `make`'
+    );
+    const roles = buildStepRoles([msg('user', 'go'), call, started, waiting, lost], () => false);
+    expect(roles.get(3)?.type).toBe('response');
+    expect(roles.has(4)).toBe(false);
+  });
+
+  it('is a step like any other once the work went on', () => {
+    const roles = buildStepRoles(
+      [msg('user', 'go'), call, ended, msg('assistant', 'Trying again worked.')],
+      () => false
+    );
+    expect(roles.get(2)).toMatchObject({ groupId: 1 });
   });
 });

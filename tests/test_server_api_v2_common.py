@@ -3,6 +3,7 @@
 Covers _is_debug_errors_enabled, _abs_to_rel_workspace, and msg2dict.
 """
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,8 @@ pytest.importorskip(
     "flask", reason="flask not installed, install server extras (-E server)"
 )
 
+from flask.testing import FlaskClient  # fmt: skip
+
 from gptme.message import Message
 from gptme.server.api_v2_common import (
     _abs_to_rel_workspace,
@@ -18,6 +21,67 @@ from gptme.server.api_v2_common import (
     msg2dict,
 )
 from gptme.util.uri import URI
+
+
+@pytest.mark.parametrize("debug_errors", [False, True])
+@pytest.mark.parametrize(
+    ("endpoint", "method", "error_type"),
+    [
+        ("artifacts", "GET", RuntimeError),
+        ("artifacts/example", "GET", RuntimeError),
+        ("panels", "GET", RuntimeError),
+        ("workspace", "GET", RuntimeError),
+        ("workspace", "GET", OSError),
+        ("workspace/upload", "POST", RuntimeError),
+        ("workspace/upload", "POST", OSError),
+        ("files/example.txt", "GET", RuntimeError),
+        ("files/example.txt", "GET", OSError),
+        ("workspace/example.txt/preview", "GET", RuntimeError),
+        ("workspace/example.txt/preview", "GET", OSError),
+        ("workspace/example.txt/download", "GET", RuntimeError),
+        ("workspace/example.txt/download", "GET", OSError),
+    ],
+)
+def test_conversation_internal_error_respects_debug_gate(
+    client: FlaskClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    server_error_records: list[logging.LogRecord],
+    debug_errors: bool,
+    endpoint: str,
+    method: str,
+    error_type: type[Exception],
+) -> None:
+    if debug_errors:
+        monkeypatch.setenv("GPTME_DEBUG_ERRORS", "true")
+    else:
+        monkeypatch.delenv("GPTME_DEBUG_ERRORS", raising=False)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise error_type("Cannot read /secret/path")
+
+    monkeypatch.setattr("gptme.logmanager.LogManager.load", fail)
+    # The file endpoints find the conversation without loading it.
+    monkeypatch.setattr("gptme.server.workspace_api._find_conversation", fail)
+    with caplog.at_level(logging.ERROR):
+        response = client.open(
+            f"/api/v2/conversations/example/{endpoint}", method=method
+        )
+
+    assert response.status_code == 500
+    assert response.get_json() == {
+        "error": "Cannot read /secret/path" if debug_errors else "Internal server error"
+    }
+    # Internal details must still reach the server log, with the traceback
+    # attached, even when they are hidden from the client. Root-level capture
+    # (caplog) proves the record propagates; exc_info is checked on the
+    # emit-time snapshot because root handlers may mutate records in place.
+    assert "/secret/path" in caplog.text
+    assert any(
+        record.exc_info and "/secret/path" in str(record.exc_info[1])
+        for record in server_error_records
+    )
+
 
 # ---------------------------------------------------------------------------
 # _is_debug_errors_enabled

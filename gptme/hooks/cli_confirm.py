@@ -13,6 +13,7 @@ from rich.console import Console
 
 from ..util.ask_execute import print_confirmation_help, print_preview
 from ..util.clipboard import copy
+from ..util.program_status import program_status
 from ..util.prompt import prompt_alert
 from ..util.sound import print_bell
 from ..util.terminal import flush_stdin, terminal_state_title
@@ -65,7 +66,7 @@ def cli_confirm_hook(
     - Supports copying content to clipboard
     """
     # Get preview content - use provided preview or generate from tool_use
-    content = preview or tool_use.content
+    content = preview or tool_use.preview_content
     lang = _get_lang_for_tool(tool_use.tool, content)
 
     # Determine if content is editable/copiable
@@ -75,7 +76,12 @@ def cli_confirm_hook(
     # Show preview if we have content (always, even in auto-confirm mode)
     # This ensures rich diffs are visible for monitoring what's being executed
     if content:
-        print_preview(content, lang, copy=copiable)
+        if tool_use.confirmation_header is None:
+            print_preview(content, lang, copy=copiable)
+        else:
+            print_preview(
+                content, lang, copy=copiable, header=tool_use.confirmation_header
+            )
 
     # Auto-confirm read-only builtin tools — they can't modify state.
     # MCP tools set their own annotations remotely; never trust those as a
@@ -96,25 +102,39 @@ def cli_confirm_hook(
         return ConfirmationResult.confirm()
 
     # Build the confirmation prompt
+    # Notify out-of-band sinks that the agent is about to block on the human.
+    from .types import emit_turn_blocked
+
+    emit_turn_blocked(
+        "confirmation",
+        f"Approve {tool_use.tool} execution",
+        tool=tool_use.tool,
+    )
     print_bell()  # Ring the bell before asking
     flush_stdin()
 
     # Build choice string with available options
-    choicestr = "[Y/n"
+    choicestr = "[Y/n" if tool_use.confirmation_default else "[y/N"
     if copiable:
         choicestr += "/c"
     if editable:
         choicestr += "/e"
-    choicestr += "/a/?]"
+    choicestr += "/a/?]" if tool_use.confirmation_default else "/?]"
 
-    question = f"Execute {tool_use.tool}?"
+    question = tool_use.confirmation_question or f"Execute {tool_use.tool}?"
 
-    with terminal_state_title("❓ waiting for confirmation"):
+    with (
+        program_status("blocked", "permission"),
+        terminal_state_title("❓ waiting for confirmation"),
+    ):
         prompt = f"{question} {choicestr}"
-        answer = prompt_alert(prompt)
-
-    # Handle the response
-    return _handle_response(answer, content, editable, copiable, tool_use)
+        while True:
+            answer = prompt_alert(prompt)
+            # Editing still waits on the user; keep the permission scope active.
+            result = _handle_response(answer, content, editable, copiable, tool_use)
+            if result is not None:
+                return result
+            flush_stdin()
 
 
 def _handle_response(
@@ -123,13 +143,17 @@ def _handle_response(
     editable: bool,
     copiable: bool,
     tool_use: "ToolUse",
-) -> ConfirmationResult:
-    """Handle user response to confirmation prompt."""
+) -> ConfirmationResult | None:
+    """Handle user response to confirmation prompt.
+
+    Returns None when nothing was decided and the user must be asked again.
+    """
 
     # Copy option
     if copiable and answer == "c":
-        if copy():
-            print("Copied to clipboard.")
+        if not copy():
+            return None  # copy() reports why it failed
+        print("Copied to clipboard.")
         return ConfirmationResult.skip("Copied to clipboard, execution skipped")
 
     # Edit option
@@ -146,28 +170,35 @@ def _handle_response(
 
     re_auto = r"^a(?:uto)?(?:\s+(\d+))?$"
     match = re.match(re_auto, answer)
-    if match:
+    if match and tool_use.confirmation_default:
         if num := match.group(1):
             _set_auto_confirm(int(num))
         else:
             _set_auto_confirm(None)  # Infinite auto-confirm
-        return ConfirmationResult.confirm()
+        return ConfirmationResult.confirm(human=True)
 
     # Help option
     if answer in ["help", "h", "?"]:
-        print_confirmation_help(copiable, editable, default=True)
-        # Re-prompt (recursive call via hook system would be complex, so we skip for now)
-        return ConfirmationResult.skip("Help shown, please re-run")
+        print_confirmation_help(
+            copiable, editable, default=tool_use.confirmation_default
+        )
+        return None
 
     # Yes/No options
-    if answer in ["y", "yes", ""]:
-        return ConfirmationResult.confirm()
+    if answer in ["y", "yes"] or (answer == "" and tool_use.confirmation_default):
+        return ConfirmationResult.confirm(human=True)
 
-    if answer in ["n", "no"]:
+    if answer in ["n", "no", ""]:
         return ConfirmationResult.skip("Declined by user")
 
-    # Unknown - treat as no
-    return ConfirmationResult.skip(f"Unknown response: {answer}")
+    # A typing error (or a /command) decides nothing: skipping the tool and
+    # telling the model about it would be a decision the user did not make.
+    Console().print(
+        f"Not an answer: {answer!r}. Type ? for the options.",
+        markup=False,
+        highlight=False,
+    )
+    return None
 
 
 def _looks_like_diff(content: str | None) -> bool:

@@ -1,8 +1,13 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Suspense, type ErrorInfo, type ReactNode } from 'react';
 
 interface Props {
   children: ReactNode;
   fallback?: ReactNode;
+  /**
+   * A caught error is cleared when this changes, e.g. on navigation. A chunk that
+   * failed to load stays failed (React.lazy caches it) until the page is reloaded.
+   */
+  resetKey?: string;
 }
 
 interface State {
@@ -61,8 +66,31 @@ export class ErrorBoundary extends Component<Props, State> {
     return { hasError: true, error };
   }
 
+  componentDidUpdate(prevProps: Props, prevState: State) {
+    // Only an error from before this update: the new view may have just failed itself.
+    if (this.state.hasError && prevState.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false, error: null });
+    }
+  }
+
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('ErrorBoundary caught:', error, info.componentStack);
+    // Preserve the exception across Reload page; console logs alone disappear.
+    // Local-only, one bounded record; never sent to telemetry.
+    try {
+      localStorage.setItem(
+        'gptme-last-render-error',
+        JSON.stringify({
+          at: new Date().toISOString(),
+          name: error.name,
+          message: error.message.slice(0, 2000),
+          stack: error.stack?.slice(0, 8000),
+          componentStack: info.componentStack?.slice(0, 8000),
+        })
+      );
+    } catch {
+      // A storage failure must never break the recovery screen.
+    }
   }
 
   handleReload = () => {
@@ -76,4 +104,16 @@ export class ErrorBoundary extends Component<Props, State> {
     }
     return this.props.children;
   }
+}
+
+/**
+ * Wrap a lazy-loaded pane, so a chunk that fails to load takes down that pane
+ * and not the whole page. Pass `<></>` as fallback to show nothing instead.
+ */
+export function LazyPane({ children, fallback, resetKey }: Props) {
+  return (
+    <ErrorBoundary fallback={fallback} resetKey={resetKey}>
+      <Suspense fallback={null}>{children}</Suspense>
+    </ErrorBoundary>
+  );
 }

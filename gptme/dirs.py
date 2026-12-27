@@ -1,8 +1,11 @@
+import errno
+import json
 import logging
 import os
 import shutil
 import struct
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 from platformdirs import user_config_dir, user_data_dir, user_state_dir
@@ -10,6 +13,7 @@ from platformdirs import user_config_dir, user_data_dir, user_state_dir
 from .util.git_cmd import GIT_CMD
 
 logger = logging.getLogger(__name__)
+_warned_claude_config_dirs: set[str] = set()
 
 
 def _get_env_path(var: str) -> str | None:
@@ -28,6 +32,57 @@ def _get_env_path(var: str) -> str | None:
     return stripped or None
 
 
+def resolve_claude_config_dir(raw: str | None) -> Path | None:
+    """Validate a ``CLAUDE_CONFIG_DIR`` value: the expanded absolute path, or ``None``.
+
+    Padding is stripped and ``~`` expanded. An empty or whitespace-only value is
+    simply unset. A non-empty value that is unresolvable or relative is rejected
+    with a warning: a relative root would resolve against the launch directory
+    and scatter memory under whichever cwd gptme happened to start in. Every
+    reader of the variable goes through here so they agree on the root.
+    """
+    value = (raw or "").strip()
+    if not value:
+        return None
+    try:
+        path = Path(value).expanduser()
+    except RuntimeError:  # ``~user`` that does not exist
+        path = None
+    if path is not None and path.is_absolute():
+        return path
+    if value not in _warned_claude_config_dirs:
+        _warned_claude_config_dirs.add(value)
+        logger.warning(
+            "Ignoring CLAUDE_CONFIG_DIR=%r: it must be an absolute path (``~`` is "
+            "expanded). Claude Code memory and MCP import are disabled until it is "
+            "fixed or unset",
+            value,
+        )
+    return None
+
+
+def claude_config_dir_rejected(raw: str | None) -> bool:
+    """True when ``raw`` is a non-empty ``CLAUDE_CONFIG_DIR`` that was rejected.
+
+    The user pointed away from the default profile, so readers must not fall
+    back to ``~/.claude`` / ``~/.claude.json``: they disable the Claude Code
+    memory scope and the Claude Code import source instead.
+    """
+    return bool((raw or "").strip()) and resolve_claude_config_dir(raw) is None
+
+
+def _claude_config_dir() -> Path:
+    """Resolve Claude Code's config root: ``CLAUDE_CONFIG_DIR`` or ``~/.claude``.
+
+    A rejected non-empty value (see :func:`claude_config_dir_rejected`) still
+    yields ``~/.claude`` here; callers that must not read that profile check the
+    sentinel first.
+    """
+    return resolve_claude_config_dir(os.environ.get("CLAUDE_CONFIG_DIR")) or (
+        Path.home() / ".claude"
+    )
+
+
 def get_config_dir() -> Path:
     return Path(user_config_dir("gptme"))
 
@@ -42,7 +97,8 @@ def get_pt_history_file() -> Path:
 
 def get_data_dir() -> Path:
     # used in testing, so must take precedence
-    if xdg := _get_env_path("XDG_DATA_HOME"):
+    # Relative values are invalid per the XDG spec.
+    if (xdg := _get_env_path("XDG_DATA_HOME")) and Path(xdg).is_absolute():
         return Path(xdg) / "gptme"
 
     # just a workaround for me personally
@@ -50,7 +106,9 @@ def get_data_dir() -> Path:
     if old.exists():
         return old
 
-    return Path(user_data_dir("gptme"))
+    path = Path(user_data_dir("gptme"))
+    # Older supported platformdirs versions accept relative XDG overrides.
+    return path if path.is_absolute() else old
 
 
 def get_state_dir() -> Path:
@@ -59,18 +117,58 @@ def get_state_dir() -> Path:
     Used for recovery artifacts and other state that should persist between
     invocations but is not important enough to back up — checkpoints, etc.
     """
-    if xdg := _get_env_path("XDG_STATE_HOME"):
+    # Relative values are invalid per the XDG spec.
+    if (xdg := _get_env_path("XDG_STATE_HOME")) and Path(xdg).is_absolute():
         return Path(xdg) / "gptme"
-    return Path(user_state_dir("gptme"))
+    path = Path(user_state_dir("gptme"))
+    # Older supported platformdirs versions accept relative XDG overrides.
+    return path if path.is_absolute() else Path("~/.local/state/gptme").expanduser()
 
 
-def get_logs_dir() -> Path:
-    """Get the path for **conversation logs** (not to be confused with the logger file)"""
+class LogsDirError(OSError):
+    """The conversation logs directory, or one inside it, cannot be created."""
+
+
+def create_logs_dir(path: Path, *, exist_ok: bool = True) -> None:
+    """Create ``path``, naming it and the variables that move it on failure."""
+    try:
+        path.mkdir(parents=True, exist_ok=exist_ok)
+    except OSError as e:
+        if not exist_ok and isinstance(e, FileExistsError):
+            raise
+        # ``e.filename`` is the parent that failed, often far above ``path``.
+        where = f" ({e.filename})" if e.filename else ""
+        message = (
+            f"Cannot create the conversation logs directory {path}: "
+            f"{e.strerror}{where}."
+        )
+        if e.errno == errno.ENOSPC:
+            message += " Free some disk space and try again."
+        # A file at ``path`` itself is the thing to fix, not the location.
+        elif not isinstance(e, FileExistsError):
+            # The other two have no effect while GPTME_LOGS_HOME is set.
+            names = "GPTME_LOGS_HOME"
+            if not _get_env_path(names):
+                names += ", XDG_DATA_HOME or HOME"
+            message += f" Set {names} to a directory you can write to."
+        raise LogsDirError(message) from e
+
+
+def get_logs_dir(*, create: bool = True) -> Path:
+    """Get the conversation logs path, optionally without creating it."""
     if logs_home := _get_env_path("GPTME_LOGS_HOME"):
-        path = Path(logs_home)
+        try:
+            path = Path(logs_home).expanduser()
+        except RuntimeError as e:  # unknown ``~user``, or ``~`` without a home
+            own_home = Path(logs_home).parts[0] == "~"
+            reason = "your home directory is unknown" if own_home else "no such user"
+            raise LogsDirError(
+                f"Cannot expand GPTME_LOGS_HOME={logs_home}: {reason}."
+            ) from e
     else:
         path = get_data_dir() / "logs"
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        create_logs_dir(path)
     return path
 
 
@@ -90,17 +188,20 @@ def get_project_gptme_dir() -> Path | None:
             break
         path = path.parent
 
-    # if no gptme.toml file was found, look for a git repo
-    return _get_project_git_dir_walk()
+    # Keep both searches anchored at the process cwd, including the Git fallback.
+    return _get_project_git_dir_walk(Path.cwd())
 
 
 def get_project_git_dir() -> Path | None:
-    return _get_project_git_dir_walk()
+    # Prompt/project lookups follow the conversation workspace when one is set.
+    from .util.workspace import current_workspace
+
+    return _get_project_git_dir_walk(current_workspace())
 
 
-def _get_project_git_dir_walk() -> Path | None:
-    # if no gptme.toml file was found, look for a git repo
-    path = Path.cwd()
+def _get_project_git_dir_walk(path: Path | None = None) -> Path | None:
+    # Callers supply an absolute start (current_workspace() or Path.cwd()).
+    path = path if path is not None else Path.cwd()
     while True:
         if (path / ".git").exists():
             return path
@@ -115,6 +216,8 @@ def _get_project_git_dir_call() -> Path | None:
             [GIT_CMD, "rev-parse", "--show-toplevel"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
             check=True,
             timeout=10,
         ).stdout.strip()
@@ -135,7 +238,7 @@ def get_workspace() -> Path:
     we're in a submodule and the parent repo root is returned instead.
     """
     if workspace := _get_env_path("GPTME_WORKSPACE"):
-        return Path(workspace)
+        return Path(workspace).expanduser()
 
     try:
         result = subprocess.run(
@@ -143,6 +246,10 @@ def get_workspace() -> Path:
             check=False,
             capture_output=True,
             text=True,
+            # Git for Windows emits UTF-8 paths even under a legacy locale.
+            # Preserve undecodable POSIX filename bytes as well.
+            encoding="utf-8",
+            errors="surrogateescape",
             timeout=5,
         )
         if result.returncode == 0:
@@ -155,6 +262,8 @@ def get_workspace() -> Path:
                         check=False,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="surrogateescape",
                         timeout=5,
                     )
                     if super_result.returncode == 0 and super_result.stdout.strip():
@@ -260,7 +369,75 @@ def _claude_project_dirname(path: str) -> str:
     return sanitized[:200] + "-" + suffix
 
 
-def get_cc_memory_dir(workspace: Path) -> Path:
+def _up_to_git_root(directory: Path) -> list[Path]:
+    """``directory`` and its parents up to the nearest git root, inclusive.
+
+    Without a git root, only ``directory`` itself.
+    """
+    chain = []
+    for d in (directory, *directory.parents):
+        chain.append(d)
+        if (d / ".git").exists():
+            return chain
+    return [directory]
+
+
+def _claude_code_project_root(directory: Path) -> Path:
+    """Directory Claude Code stores ``directory``'s local scope under.
+
+    The repository root, and for a linked worktree that of the main checkout.
+
+    A ``.git`` file can arrive in an unpacked archive and name any local path,
+    so it counts as a linked worktree only if the main repository registers
+    this tree: its git directory is ``<commondir>/worktrees/<name>`` and that
+    directory's ``gitdir`` file points back here.
+    """
+    root = _up_to_git_root(directory)[-1]
+    if not (root / ".git").exists():
+        return directory
+    try:
+        # only a linked worktree's git directory has a commondir file
+        pointer = (root / ".git").read_text(encoding="utf-8").strip()
+        git_dir = (root / pointer.removeprefix("gitdir:").strip()).resolve()
+        common = (
+            git_dir / (git_dir / "commondir").read_text(encoding="utf-8").strip()
+        ).resolve()
+        if common.name != ".git" or git_dir.parent != common / "worktrees":
+            return root
+        back_link = git_dir / (git_dir / "gitdir").read_text(encoding="utf-8").strip()
+        # compare the containing directory: following a symlinked ``.git``
+        # would let this tree borrow another worktree's registration
+        if back_link.name != ".git" or not back_link.parent.samefile(root):
+            return root
+    except (OSError, ValueError, RuntimeError):  # RuntimeError: symlink loop
+        return root
+    return common.parent
+
+
+def _cc_auto_memory_directory(config_dir: Path) -> Path | None:
+    """Read ``autoMemoryDirectory`` from Claude Code's user settings only.
+
+    Both project settings files (including ``settings.local.json``) can arrive
+    in a clone or archive. Without a separate approval they must not redirect
+    memory reads or writes. Managed policy settings are not read either.
+    ``~/`` expands; a relative path is ignored rather than guessed at.
+    """
+    try:
+        data = json.loads((config_dir / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    value = data.get("autoMemoryDirectory") if isinstance(data, dict) else None
+    if isinstance(value, str) and value.strip():
+        try:
+            custom = Path(value.strip()).expanduser()
+        except RuntimeError:  # e.g. ~user when the account does not exist
+            return None
+        if custom.is_absolute() and "\0" not in str(custom):
+            return custom
+    return None
+
+
+def get_cc_memory_dir(workspace: Path, *, env: Mapping[str, str] | None = None) -> Path:
     """Get the Claude Code memory directory for a given workspace.
 
     Claude Code stores per-project memories at:
@@ -274,8 +451,17 @@ def get_cc_memory_dir(workspace: Path) -> Path:
     This allows gptme sessions to read memories written by CC sessions (and vice
     versa when the memory tool writes to this location).
 
+    A registered linked git worktree encodes the main checkout's path, matching
+    Claude Code's "worktrees of one repository share auto-memory" contract.
+    Ordinary subdirectory workspaces still encode their own path so existing
+    memories are not silently migrated.
+
+    A user-set ``autoMemoryDirectory`` (see ``_cc_auto_memory_directory``)
+    replaces the whole path; existing memories are not migrated into it.
+
     Args:
         workspace: Absolute path to the workspace root
+        env: Environment containing CLAUDE_CONFIG_DIR; defaults to os.environ.
 
     Returns:
         Path to the CC memory directory (may not exist)
@@ -288,8 +474,23 @@ def get_cc_memory_dir(workspace: Path) -> Path:
         The collision risk is inherited from CC's design and cannot be resolved
         without diverging from CC's path formula.
     """
-    workspace_hash = _claude_project_dirname(str(workspace.resolve()))
-    return Path.home() / ".claude" / "projects" / workspace_hash / "memory"
+    env = os.environ if env is None else env
+    config_dir = resolve_claude_config_dir(env.get("CLAUDE_CONFIG_DIR")) or (
+        Path.home() / ".claude"
+    )
+    resolved = workspace.resolve()
+    encoded = resolved
+    # Tests patch Path.resolve to a non-Path stand-in; keep hashing str() only.
+    if isinstance(resolved, Path):
+        project_root = _claude_code_project_root(resolved)
+        custom = _cc_auto_memory_directory(config_dir)
+        if custom is not None:
+            return custom
+        git_root = _up_to_git_root(resolved)[-1]
+        if project_root != git_root and resolved == git_root:
+            encoded = project_root
+    workspace_hash = _claude_project_dirname(str(encoded))
+    return config_dir / "projects" / workspace_hash / "memory"
 
 
 def get_cc_memory_file(workspace: Path) -> Path:
@@ -308,18 +509,30 @@ def _migrate_readline_history():
     """Migrate readline history from config dir to data dir."""
     old_path = get_config_dir() / "history"
     new_path = get_data_dir() / "history"
-    if old_path.exists() and not new_path.exists():
-        try:
-            logger.info(f"Migrating readline history: {old_path} -> {new_path}")
-            shutil.move(str(old_path), str(new_path))
-        except OSError as e:
-            logger.warning(f"Failed to migrate readline history: {e}")
+    try:
+        if not (old_path.exists() and not new_path.exists()):
+            return
+        logger.info(f"Migrating readline history: {old_path} -> {new_path}")
+        shutil.move(str(old_path), str(new_path))
+    except OSError as e:
+        logger.warning(f"Failed to migrate readline history: {e}")
 
 
 def _init_paths():
-    # create all paths
-    for path in [get_config_dir(), get_data_dir(), get_logs_dir()]:
-        path.mkdir(parents=True, exist_ok=True)
+    # Best effort: this runs at import time, so a read-only HOME (container with
+    # a read-only rootfs, locked-down CI) or an XDG_* variable pointing at a file
+    # must not make every command, even --version/--help, die with a traceback.
+    # Commands that really need a directory report the failure where they use it,
+    # and gptme-doctor reports it as a check result.
+    for getter in (get_config_dir, get_data_dir):
+        try:
+            getter().mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            logger.debug(f"Could not create {getter.__name__}(): {e}")
+    try:
+        get_logs_dir(create=False).mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        logger.debug(f"Could not create logs dir: {e}")
 
     _migrate_readline_history()
 

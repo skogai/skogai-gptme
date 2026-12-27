@@ -1,3 +1,6 @@
+import { toast } from 'sonner';
+import { listen } from '@tauri-apps/api/event';
+import { isTauriEnvironment } from '@/utils/tauri';
 import {
   formatConversationAsMarkdown,
   downloadAsFile,
@@ -5,10 +8,24 @@ import {
   exportConversationAsJSON,
   getExportableMessages,
   parseConversationImportJSON,
+  reportDownloadOutcome,
   stripThinkingBlocks,
   copyConversationToClipboard,
+  type DownloadOutcome,
 } from '../exportConversation';
 import type { Message } from '@/types/conversation';
+
+jest.mock('sonner', () => ({
+  toast: { success: jest.fn(), error: jest.fn() },
+}));
+
+jest.mock('@/utils/tauri', () => ({
+  isTauriEnvironment: jest.fn(() => false),
+}));
+
+jest.mock('@tauri-apps/api/event', () => ({
+  listen: jest.fn(),
+}));
 
 const sampleMessages: Message[] = [
   { role: 'system', content: 'You are a helpful assistant.', timestamp: '2026-03-28T10:00:00Z' },
@@ -146,8 +163,9 @@ describe('downloadAsFile', () => {
     });
     jest.spyOn(document.body, 'removeChild').mockImplementation((node) => node);
 
-    downloadAsFile('test content', 'test.md');
+    const outcome = downloadAsFile('test content', 'test.md');
 
+    expect(outcome).toEqual({ kind: 'browser' });
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     expect(clickSpy).toHaveBeenCalledTimes(1);
     expect(revokeObjectURL).toHaveBeenCalledWith(mockUrl);
@@ -158,6 +176,208 @@ describe('downloadAsFile', () => {
     expect(anchor.href).toBe(mockUrl);
 
     createElement.mockRestore();
+  });
+});
+
+describe('downloadAsFile in Tauri', () => {
+  async function flushAsyncWork() {
+    // Let the dynamic import and the awaited `listen` registration settle.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  beforeEach(() => {
+    (isTauriEnvironment as jest.Mock).mockReturnValue(true);
+    global.URL.createObjectURL = jest.fn().mockReturnValue('blob:tauri-export');
+    global.URL.revokeObjectURL = jest.fn();
+    jest.spyOn(document.body, 'appendChild').mockImplementation((node) => node);
+    jest.spyOn(document.body, 'removeChild').mockImplementation((node) => node);
+  });
+
+  afterEach(() => {
+    (isTauriEnvironment as jest.Mock).mockReturnValue(false);
+    (listen as jest.Mock).mockReset();
+    jest.restoreAllMocks();
+  });
+
+  it('waits for the finished event before resolving the saved path', async () => {
+    let handler: ((event: { payload: unknown }) => void) | undefined;
+    const unlisten = jest.fn();
+    (listen as jest.Mock).mockImplementation(
+      async (_event: string, callback: (event: { payload: unknown }) => void) => {
+        handler = callback;
+        return unlisten;
+      }
+    );
+
+    const outcomePromise = downloadAsFile('content', 'Export.md') as Promise<DownloadOutcome>;
+    await flushAsyncWork();
+    expect(handler).toBeDefined();
+
+    // Nothing may be reported before the native download actually finishes.
+    const settledEarly = await Promise.race([
+      outcomePromise.then(() => 'resolved'),
+      Promise.resolve('pending'),
+    ]);
+    expect(settledEarly).toBe('pending');
+
+    handler!({
+      payload: { url: 'blob:tauri-export', path: '/home/user/Downloads/Export.md', success: true },
+    });
+
+    await expect(outcomePromise).resolves.toEqual({
+      kind: 'tauri',
+      success: true,
+      path: '/home/user/Downloads/Export.md',
+    });
+    expect(unlisten).toHaveBeenCalledTimes(1);
+    expect(global.URL.revokeObjectURL).toHaveBeenCalledWith('blob:tauri-export');
+  });
+
+  it('ignores events for other downloads', async () => {
+    let handler: ((event: { payload: unknown }) => void) | undefined;
+    (listen as jest.Mock).mockImplementation(
+      async (_event: string, callback: (event: { payload: unknown }) => void) => {
+        handler = callback;
+        return jest.fn();
+      }
+    );
+
+    const outcomePromise = downloadAsFile('content', 'Export.md') as Promise<DownloadOutcome>;
+    await flushAsyncWork();
+
+    handler!({ payload: { url: 'blob:someone-else', path: '/tmp/other.md', success: true } });
+
+    const settledEarly = await Promise.race([
+      outcomePromise.then(() => 'resolved'),
+      Promise.resolve('pending'),
+    ]);
+    expect(settledEarly).toBe('pending');
+
+    handler!({ payload: { url: 'blob:tauri-export', path: null, success: true } });
+    await expect(outcomePromise).resolves.toEqual({ kind: 'tauri', success: true, path: null });
+  });
+
+  it('distinguishes a failed download from a successful one', async () => {
+    let handler: ((event: { payload: unknown }) => void) | undefined;
+    (listen as jest.Mock).mockImplementation(
+      async (_event: string, callback: (event: { payload: unknown }) => void) => {
+        handler = callback;
+        return jest.fn();
+      }
+    );
+
+    const outcomePromise = downloadAsFile('content', 'Export.md') as Promise<DownloadOutcome>;
+    await flushAsyncWork();
+
+    handler!({
+      payload: { url: 'blob:tauri-export', path: null, success: false, error: 'disk full' },
+    });
+
+    await expect(outcomePromise).resolves.toEqual({
+      kind: 'tauri',
+      success: false,
+      error: 'disk full',
+    });
+  });
+
+  it('cleans up when the native completion event never arrives', async () => {
+    const unlisten = jest.fn();
+    (listen as jest.Mock).mockResolvedValue(unlisten);
+    const timeoutSpy = jest.spyOn(window, 'setTimeout');
+    const pending = downloadAsFile('content', 'Other.md') as Promise<DownloadOutcome>;
+    const timeout = timeoutSpy.mock.calls.find(([, delay]) => delay === 60_000)![0];
+    await flushAsyncWork();
+    (timeout as () => void)();
+    await expect(pending).resolves.toEqual({
+      kind: 'tauri',
+      success: false,
+      error: 'Timed out waiting for the file to finish saving.',
+    });
+    expect(unlisten).toHaveBeenCalledTimes(1);
+    expect(global.URL.revokeObjectURL).toHaveBeenCalledWith('blob:tauri-export');
+  });
+
+  it('does not start a download when listener registration fails', async () => {
+    (listen as jest.Mock).mockRejectedValue(new Error('event listener unavailable'));
+    const click = jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation();
+    await expect(downloadAsFile('content', 'Export.md')).resolves.toEqual({
+      kind: 'tauri',
+      success: false,
+      error: 'event listener unavailable',
+    });
+    expect(click).not.toHaveBeenCalled();
+    expect(global.URL.revokeObjectURL).toHaveBeenCalledWith('blob:tauri-export');
+  });
+
+  it('treats a successful event without a path as success (macOS)', async () => {
+    let handler: ((event: { payload: unknown }) => void) | undefined;
+    (listen as jest.Mock).mockImplementation(
+      async (_event: string, callback: (event: { payload: unknown }) => void) => {
+        handler = callback;
+        return jest.fn();
+      }
+    );
+
+    const outcomePromise = downloadAsFile('content', 'Export.md') as Promise<DownloadOutcome>;
+    await flushAsyncWork();
+
+    handler!({ payload: { url: 'blob:tauri-export', path: null, success: true } });
+
+    await expect(outcomePromise).resolves.toEqual({ kind: 'tauri', success: true, path: null });
+  });
+});
+
+describe('reportDownloadOutcome', () => {
+  beforeEach(() => {
+    (toast.success as jest.Mock).mockClear();
+    (toast.error as jest.Mock).mockClear();
+  });
+
+  it('reports browser exports with the existing success message', () => {
+    reportDownloadOutcome({ kind: 'browser' }, 'Exported as Markdown');
+    expect(toast.success).toHaveBeenCalledWith('Exported as Markdown');
+  });
+
+  it('names the actual saved path for Tauri exports', () => {
+    reportDownloadOutcome(
+      { kind: 'tauri', success: true, path: '/home/user/Downloads/Export.md' },
+      'Exported as Markdown'
+    );
+    expect(toast.success).toHaveBeenCalledWith('Saved to /home/user/Downloads/Export.md');
+  });
+
+  it('does not turn a pathless macOS success into an error', () => {
+    reportDownloadOutcome({ kind: 'tauri', success: true, path: null }, 'Exported as Markdown');
+    expect(toast.success).toHaveBeenCalledWith(
+      'Download complete (this platform does not report the saved path)'
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('reports Tauri failures distinctly', () => {
+    reportDownloadOutcome(
+      { kind: 'tauri', success: false, error: 'disk full' },
+      'Exported as Markdown'
+    );
+    expect(toast.error).toHaveBeenCalledWith('Export failed: disk full');
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('waits for an asynchronous outcome before reporting', async () => {
+    let resolveOutcome: (outcome: DownloadOutcome) => void = () => {};
+    const pending = new Promise<DownloadOutcome>((resolve) => {
+      resolveOutcome = resolve;
+    });
+
+    reportDownloadOutcome(pending, 'Exported as Markdown');
+    expect(toast.success).not.toHaveBeenCalled();
+
+    resolveOutcome({ kind: 'tauri', success: true, path: '/tmp/Export.md' });
+    await pending;
+    await Promise.resolve();
+
+    expect(toast.success).toHaveBeenCalledWith('Saved to /tmp/Export.md');
   });
 });
 
@@ -378,6 +598,18 @@ describe('stripThinkingBlocks', () => {
     expect(result).toBe('');
     expect(result).not.toContain('interrupted reasoning');
   });
+
+  it('keeps literal <think> tags inside a fenced example', () => {
+    const result = stripThinkingBlocks('Example:\n```xml\n<think>KEEP_LITERAL</think>\n```\nAfter');
+    expect(result).toContain('KEEP_LITERAL');
+    expect(result).toContain('```xml');
+    expect(result).toContain('After');
+  });
+
+  it('keeps literal <think> tags inside inline code', () => {
+    const result = stripThinkingBlocks('Use `<think>KEEP_LITERAL</think>` here.');
+    expect(result).toBe('Use `<think>KEEP_LITERAL</think>` here.');
+  });
 });
 
 describe('formatConversationAsMarkdown - tool invocation stripping', () => {
@@ -487,6 +719,139 @@ describe('getExportableMessages - includeTools option', () => {
     const result = getExportableMessages(messagesWithTools, { includeTools: false });
     expect(result.some((m) => m.role === 'tool')).toBe(false);
     expect(result).toHaveLength(2);
+  });
+});
+
+describe('formatConversationAsMarkdown - example-preserving filters', () => {
+  it('keeps a literal <think> example inside an xml fence when thinking is disabled', () => {
+    const messages: Message[] = [
+      {
+        role: 'assistant',
+        content: 'Example:\n\n```xml\n<think>KEEP_LITERAL</think>\n```\n\nDone.',
+      },
+    ];
+    const result = formatConversationAsMarkdown('Chat', messages, { includeThinking: false });
+    expect(result).toContain('KEEP_LITERAL');
+    expect(result).toContain('```xml');
+    expect(result).toContain('Done.');
+  });
+
+  it('keeps a literal <think> example in inline code when thinking is disabled', () => {
+    const messages: Message[] = [
+      {
+        role: 'assistant',
+        content: 'The tag is `<think>KEEP_LITERAL</think>` in the prompt.',
+      },
+    ];
+    const result = formatConversationAsMarkdown('Chat', messages, { includeThinking: false });
+    expect(result).toContain('KEEP_LITERAL');
+    expect(result).toContain('`<think>KEEP_LITERAL</think>`');
+  });
+
+  it('keeps a literal @save example inside a text fence when tools are disabled', () => {
+    const messages: Message[] = [
+      {
+        role: 'assistant',
+        content: 'Example:\n\n```text\n@save: {"content":"KEEP_LITERAL"}\n```\n\nDone.',
+      },
+    ];
+    const result = formatConversationAsMarkdown('Chat', messages, { includeTools: false });
+    expect(result).toContain('KEEP_LITERAL');
+    expect(result).toContain('@save:');
+    expect(result).toContain('Done.');
+  });
+
+  it('strips actual memory tool fences when tools are disabled', () => {
+    const messages: Message[] = [
+      {
+        role: 'assistant',
+        content: 'Searching.\n\n```memory\nKEEP_SHOULD_GO query\n```\n\nDone.',
+      },
+    ];
+    const result = formatConversationAsMarkdown('Chat', messages, { includeTools: false });
+    expect(result).not.toContain('KEEP_SHOULD_GO');
+    expect(result).not.toContain('```memory');
+    expect(result).toContain('Searching.');
+    expect(result).toContain('Done.');
+  });
+
+  it('strips interrupted/unclosed save fences when tools are disabled', () => {
+    const messages: Message[] = [
+      {
+        role: 'assistant',
+        content: 'Writing.\n\n```save secret.txt\nKEEP_SHOULD_GO\nstill open',
+      },
+    ];
+    const result = formatConversationAsMarkdown('Chat', messages, { includeTools: false });
+    expect(result).not.toContain('KEEP_SHOULD_GO');
+    expect(result).not.toContain('secret.txt');
+    expect(result).toContain('Writing.');
+  });
+
+  it('strips watch and request_tool_change fences when tools are disabled', () => {
+    const messages: Message[] = [
+      {
+        role: 'assistant',
+        content:
+          'Working.\n\n```watch\nKEEP_WATCH\n```\n\n```request_tool_change\nKEEP_CHANGE\n```\n\nDone.',
+      },
+    ];
+    const result = formatConversationAsMarkdown('Chat', messages, { includeTools: false });
+    expect(result).not.toContain('KEEP_WATCH');
+    expect(result).not.toContain('KEEP_CHANGE');
+    expect(result).toContain('Working.');
+    expect(result).toContain('Done.');
+  });
+
+  it('keeps a nested save example inside a markdown fence when tools are disabled', () => {
+    const messages: Message[] = [
+      {
+        role: 'assistant',
+        content:
+          'Docs:\n\n```markdown\nUse this:\n```save example.txt\nKEEP_LITERAL\n```\n```\n\nDone.',
+      },
+    ];
+    const result = formatConversationAsMarkdown('Chat', messages, { includeTools: false });
+    expect(result).toContain('KEEP_LITERAL');
+    expect(result).toContain('```save example.txt');
+    expect(result).toContain('Done.');
+  });
+
+  it('does not filter user or system messages when thinking and tools are disabled', () => {
+    const messages: Message[] = [
+      { role: 'system', content: '<think>KEEP_SYSTEM</think>\n```save x\nKEEP_SYSTEM_SAVE\n```' },
+      { role: 'user', content: '<think>KEEP_USER</think>\n@save: {"content":"KEEP_USER_SAVE"}' },
+      { role: 'assistant', content: '<think>DROP_ASSISTANT</think>\nVisible.' },
+    ];
+    const result = formatConversationAsMarkdown('Chat', messages, {
+      includeSystem: true,
+      includeThinking: false,
+      includeTools: false,
+    });
+    expect(result).toContain('KEEP_SYSTEM');
+    expect(result).toContain('KEEP_SYSTEM_SAVE');
+    expect(result).toContain('KEEP_USER');
+    expect(result).toContain('KEEP_USER_SAVE');
+    expect(result).not.toContain('DROP_ASSISTANT');
+    expect(result).toContain('Visible.');
+  });
+
+  it('retains thinking and tool syntax in full mode', () => {
+    const messages: Message[] = [
+      {
+        role: 'assistant',
+        content:
+          '<think>KEEP_THINK</think>\n```save secret.txt\nKEEP_SAVE\n```\n@save: {"content":"KEEP_AT"}\nDone.',
+      },
+    ];
+    const result = formatConversationAsMarkdown('Chat', messages, {
+      includeThinking: true,
+      includeTools: true,
+    });
+    expect(result).toContain('KEEP_THINK');
+    expect(result).toContain('KEEP_SAVE');
+    expect(result).toContain('KEEP_AT');
+    expect(result).toContain('Done.');
   });
 });
 

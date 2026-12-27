@@ -288,3 +288,86 @@ def test_keyboard_interrupt_forwards_partial_output(monkeypatch):
     assert interrupt_msgs, "INTERRUPT_CONTENT message must follow the partial output"
     # The interrupt message is the canonical function_call_output for the interrupted call.
     assert interrupt_msgs[0].call_id == call_id
+
+
+def test_each_call_output_records_its_call(fake_echo_tool, monkeypatch):
+    """Two calls of the same tool: each result records which call it came from
+    (metadata["tool_call"], the call's index), so UIs can show it under that
+    call. Hook messages are not marked: they aren't the call's output."""
+    hook_msg = Message("system", "post-hook notification")
+
+    def fake_trigger(hook_type, data, **kwargs):
+        if hook_type == HookType.TOOL_EXECUTE_POST:
+            return [hook_msg]
+        return []
+
+    monkeypatch.setattr("gptme.hooks.trigger_hook", fake_trigger)
+    msg = Message(
+        "assistant",
+        '@echo(call-a): {"text": "hello"}\n@echo(call-b): {"text": "hello"}',
+    )
+    results = list(execute_msg(msg))
+
+    outputs = [r for r in results if r.content == "echo: hello"]
+    assert [(r.call_id, (r.metadata or {}).get("tool_call")) for r in outputs] == [
+        ("call-a", 0),
+        ("call-b", 1),
+    ]
+    hooks = [r for r in results if r.content == "post-hook notification"]
+    assert len(hooks) == 2
+    assert all("tool_call" not in (h.metadata or {}) for h in hooks)
+
+
+def test_denied_native_call_keeps_one_paired_result(fake_echo_tool, monkeypatch):
+    """A denial is the call result, not an unpaired hook notification."""
+    from gptme.llm.llm_openai import _handle_tools
+    from gptme.llm.openai_responses import _messages_to_responses_input
+    from gptme.message import msgs2dicts
+
+    hook_msg = Message("system", "pre-hook notification")
+
+    def deny(hook_type, data, **kwargs):
+        assert hook_type == HookType.TOOL_EXECUTE_PRE, "denials skip post hooks"
+        data.deny("blocked by policy")
+        return [hook_msg]
+
+    monkeypatch.setattr("gptme.hooks.trigger_hook", deny)
+    call_id = "call-denied"
+    msg = Message("assistant", f'@echo({call_id}): {{"text": "hello"}}')
+    results = list(execute_msg(msg))
+
+    assert [r.content for r in results] == [
+        "pre-hook notification",
+        "Tool execution denied: blocked by policy",
+    ]
+    assert results[0].call_id is None
+    assert "tool_call" not in (results[0].metadata or {})
+    assert results[1].call_id == call_id
+    assert results[1].metadata is not None
+    metadata = dict(results[1].metadata)
+    metadata.pop("timings")
+    assert results[1].metadata["timings"]["tool_ms"] >= 0
+    assert "timings" not in (results[0].metadata or {})
+    assert metadata == {
+        "tool": "echo",
+        "tool_call": 0,
+        "tool_status": "denied",
+    }
+
+    chat = list(_handle_tools(msgs2dicts([msg, *results])))
+    assert chat[0]["tool_calls"][0]["id"] == call_id
+    assert [r for r in chat if r["role"] == "tool"] == [
+        {
+            "role": "tool",
+            "content": "Tool execution denied: blocked by policy",
+            "tool_call_id": call_id,
+        }
+    ]
+    _, responses = _messages_to_responses_input([msg, *results])
+    assert [r for r in responses if r.get("type") == "function_call_output"] == [
+        {
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": "Tool execution denied: blocked by policy",
+        }
+    ]

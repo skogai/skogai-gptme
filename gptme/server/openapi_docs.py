@@ -16,10 +16,12 @@ from typing import (
     get_type_hints,
 )
 
-from flask import Blueprint, current_app, jsonify
+from flask import Blueprint, Response, current_app, jsonify
 from pydantic import BaseModel, Field
 
 from gptme.__version__ import __version__
+
+from ._macos_permissions import PermissionState
 
 # API versioning: the URL-prefix is the major version (/api/v2).
 # Increment CONTRACT_REVISION for additive (backward-compatible) changes;
@@ -33,7 +35,19 @@ API_VERSION = 2
 #     it continue to work (they just lose the UNREACHABLE notification).
 #   - The 502 path was itself new in revision 1 (PR #3555) and had no stable consumers
 #     outside the SetupWizard, which is updated in this PR to handle the new field.
-CONTRACT_REVISION = 2
+# Revision 3 — conversation metadata: additive GET/PATCH
+# /api/v2/conversations/<id>/metadata routes and the starred/description/tags/
+# pinned_order list-item fields. Additive and backward compatible, so this is a
+# CONTRACT_REVISION bump: clients can detect the capability instead of guessing
+# whether starring returns 405 (gptme/gptme#5187).
+# Revision 4 — optional macOS computer permission status.
+# Revision 5 — transcript turns accept `role: system` with a structured
+# `tool_call`. An older server silently skips the unknown role (HTTP 200,
+# possibly `already_acked`), so a separately released voice sidecar needs the
+# revision to tell whether tool-call turns are stored.
+# Revision 6 — optional /api/v2 "default_workspace" (server --default-workspace),
+# so clients can show where a new conversation will run before the first send.
+CONTRACT_REVISION = 6
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +91,10 @@ class ConversationListItem(BaseModel):
     last_message_preview: str | None = Field(
         None, description="Preview of the last message"
     )
+    starred: bool = Field(False, description="Whether the conversation is starred")
+    description: str | None = Field(None, description="Conversation description")
+    tags: list[str] = Field(default_factory=list, description="Conversation tags")
+    pinned_order: int | None = Field(None, description="Pinned sort order")
 
 
 class Message(BaseModel):
@@ -109,6 +127,22 @@ class MessageCreateRequest(BaseModel):
         None, description="Optional per-request tool allowlist"
     )
     branch: str = Field("main", description="Conversation branch")
+    client_id: str | None = Field(
+        None,
+        description="Echoed in the message_added event (up to 100 characters). "
+        "A message sent again with the same id is not saved twice.",
+    )
+
+
+class SteerRequest(BaseModel):
+    """Request to steer a running turn."""
+
+    content: str = Field(..., description="User message to add to the running turn")
+    client_id: str | None = Field(
+        None,
+        description="Up to 100 characters. A message sent again with the same id "
+        "is accepted but not queued twice, even if the turn has ended.",
+    )
 
 
 class GenerateRequest(BaseModel):
@@ -196,6 +230,15 @@ class ApiCapabilities(BaseModel):
     )
 
 
+class DefaultWorkspaceInfo(BaseModel):
+    """The deployment's default workspace for new conversations."""
+
+    path: str = Field(..., description="Absolute workspace path")
+    agent_name: str | None = Field(
+        None, description="Agent name from the workspace's gptme.toml, if any"
+    )
+
+
 class ApiRootResponse(BaseModel):
     """Response from the V2 API root endpoint."""
 
@@ -215,6 +258,10 @@ class ApiRootResponse(BaseModel):
     provider_configured: bool = Field(
         True,
         description="Whether an LLM provider is configured. False means the server started in degraded mode with no API keys or cloud auth. Clients should surface onboarding UI when false.",
+    )
+    default_workspace: DefaultWorkspaceInfo | None = Field(
+        None,
+        description="Workspace applied to new conversations that name none (server --default-workspace). Null means either they get an isolated per-conversation workspace (@log), or the caller is unauthenticated: the path is deployment detail, so it is only advertised to authenticated requests.",
     )
 
 
@@ -324,6 +371,39 @@ class UserConfigFileSaveResponse(UserConfigFileResponse):
     status: str = Field(..., description="Operation status")
 
 
+class McpServerConfigModel(BaseModel):
+    """One ``[[mcp.servers]]`` entry. Secret env/header values read as ``***``."""
+
+    name: str = Field(..., description="Unique server name")
+    enabled: bool = Field(True, description="Whether the server is enabled")
+    command: str = Field("", description="Command for stdio servers")
+    args: list[str] = Field(default_factory=list, description="Command arguments")
+    env: dict[str, str] = Field(
+        default_factory=dict, description="Environment variables for the server"
+    )
+    url: str = Field("", description="URL for HTTP servers")
+    headers: dict[str, str] = Field(
+        default_factory=dict, description="HTTP headers for the server"
+    )
+
+
+class UserMcpConfigSaveRequest(BaseModel):
+    """Structured ``[mcp]`` section of the user's main config.toml."""
+
+    enabled: bool = Field(False, description="Whether MCP support is enabled")
+    auto_start: bool = Field(False, description="Start MCP servers at startup")
+    servers: list[McpServerConfigModel] = Field(
+        default_factory=list, description="Configured MCP servers"
+    )
+
+
+class UserMcpConfigResponse(UserMcpConfigSaveRequest):
+    """Structured ``[mcp]`` section plus the file it was read from."""
+
+    path: str = Field(..., description="Main config file path")
+    status: str | None = Field(None, description="Operation status (on save)")
+
+
 class UserConfigFilePatchRequest(BaseModel):
     """Request to update one dotted key in the user config file."""
 
@@ -337,6 +417,47 @@ class UserConfigFilePatchRequest(BaseModel):
     )
     reload: bool = Field(
         True, description="Whether to reload gptme config after writing the value"
+    )
+
+
+class SubscriptionConnectRequest(BaseModel):
+    """Request to start a subscription OAuth flow."""
+
+    provider: str = Field(
+        ...,
+        description="Subscription provider: openai-subscription, grok-subscription, or openrouter",
+    )
+
+
+class SubscriptionConnectStartResponse(BaseModel):
+    """Response when a subscription OAuth task is started."""
+
+    task_id: str = Field(..., description="Opaque task ID to poll for status")
+    status: str = Field("pending", description="Always 'pending' on creation")
+
+
+class SubscriptionConnectStatusResponse(BaseModel):
+    """Status of a running or completed subscription OAuth task."""
+
+    task_id: str = Field(..., description="Opaque task ID")
+    status: str = Field(
+        ...,
+        description="One of: pending, connected, error, cancelled",
+    )
+    provider: str = Field(..., description="Subscription provider slug")
+    model: str | None = Field(
+        None,
+        description="Recommended default model after successful auth (provider/model)",
+    )
+    error: str | None = Field(None, description="Error message when status=error")
+    oauth_url: str | None = Field(
+        None,
+        description=(
+            "OAuth authorization URL. Set once the background thread starts the "
+            "PKCE flow. On headless hosts the server skips opening a browser but "
+            "keeps the PKCE callback alive so the client can display this URL "
+            "for the user to finish authentication."
+        ),
     )
 
 
@@ -360,6 +481,14 @@ class UserSettingsResponse(BaseModel):
             "Per-provider configuration metadata. Each entry includes "
             "`auth_source` (env var or `oauth`) and `effective_source` "
             "(`env`, `config.local.toml`, `config.toml`, or `oauth`)."
+        ),
+    )
+    llm_proxy_configured: bool = Field(
+        False,
+        description=(
+            "True when model calls go through a hosted LLM proxy "
+            "(`LLM_PROXY_URL` and `LLM_PROXY_API_KEY` set), as on managed "
+            "gptme.ai instances. Provider API keys are then platform-managed."
         ),
     )
     default_model: str | None = Field(
@@ -427,6 +556,30 @@ class ExternalSessionListResponse(BaseModel):
     )
 
 
+class ExternalSessionErrorDetail(BaseModel):
+    """Why the external session catalog could not be produced."""
+
+    code: str = Field(
+        ...,
+        description=(
+            "not_installed, import_failed, cli_broken, cli_outdated, "
+            "provider_unavailable, or scan_failed"
+        ),
+    )
+    message: str = Field(..., description="Human-readable error message")
+    hint: str = Field(..., description="Actionable setup/retry guidance")
+    diagnostics: list[str] = Field(
+        default_factory=list,
+        description="Safe provider-detection diagnostics (no environment values)",
+    )
+
+
+class ExternalSessionErrorResponse(BaseModel):
+    """Error response for the external session catalog."""
+
+    error: ExternalSessionErrorDetail
+
+
 class ExternalSessionResponse(BaseModel):
     """Response containing a normalized external session transcript."""
 
@@ -434,6 +587,12 @@ class ExternalSessionResponse(BaseModel):
     transcript: dict = Field(
         ..., description="Normalized external session transcript payload"
     )
+
+
+class ExternalSessionSteerErrorResponse(BaseModel):
+    """Steering can fail during discovery or with a legacy string-valued error."""
+
+    error: ExternalSessionErrorDetail | str
 
 
 class ExternalSessionSteerResponse(BaseModel):
@@ -452,9 +611,30 @@ class SessionResponse(BaseModel):
 class StepRequest(BaseModel):
     """Request to take a step in conversation."""
 
+    reasoning_effort: str | None = Field(
+        None,
+        description="Conversation effort override; empty string restores inheritance. Omit or pass null to keep the saved setting.",
+    )
     session_id: str = Field(..., description="Session ID")
     model: str | None = Field(None, description="Model to use")
     stream: bool = Field(True, description="Enable streaming")
+    max_tokens: int | None = Field(
+        None,
+        description="Maximum response tokens for this step",
+        ge=1,
+    )
+    temperature: float | None = Field(
+        None,
+        description="Sampling temperature override for this step (None = ChatConfig fallback). 0 = deterministic; max 1.0 for Anthropic, up to 2.0 for OpenAI.",
+        ge=0.0,
+        le=2.0,
+    )
+    top_p: float | None = Field(
+        None,
+        description="Top-p nucleus sampling override for this step (None = ChatConfig fallback).",
+        ge=0.0,
+        le=1.0,
+    )
     branch: str = Field("main", description="Conversation branch")
     auto_confirm: bool | int = Field(False, description="Auto-confirm tools")
     use_acp: bool = Field(
@@ -476,7 +656,12 @@ class ToolConfirmRequest(BaseModel):
     )
     tool_id: str = Field(..., description="Tool ID")
     action: str = Field(..., description="Action: confirm, edit, skip, auto")
-    content: str | None = Field(None, description="Modified content (for edit action)")
+    content: str | None = Field(
+        None,
+        description="Modified content (for edit action). Edit is refused with 400 "
+        "for native tool calls and for tools that run args rather than content, "
+        "such as gh; skip those calls instead.",
+    )
     count: int | None = Field(None, description="Auto-confirm count (for auto action)")
 
 
@@ -509,12 +694,30 @@ class TranscriptTurn(BaseModel):
 
     role: str = Field(
         ...,
-        description="Message role (user or assistant)",
-        pattern="^(user|assistant)$",
+        description=(
+            "Message role (user or assistant). system is accepted only for a "
+            "turn with a turn_id and a tool_call; the server builds its text."
+        ),
+        pattern="^(user|assistant|system)$",
     )
-    text: str = Field(..., description="Transcript text content")
+    text: str = Field("", description="Transcript text content")
+    tool_call: dict | None = Field(
+        None,
+        description=(
+            "A realtime tool call made by the voice agent: name, status, "
+            "duration_s, arguments (preview bounded to 200 chars) and at."
+        ),
+    )
     ended_at: float | None = Field(
         None, description="Unix timestamp when this turn ended"
+    )
+    turn_id: str | None = Field(
+        None,
+        description=(
+            "Stable id of this turn within the call. When turns carry ids, "
+            "deduplication is per turn, so a live call can post turns as they "
+            "happen; without ids, the whole call is deduplicated by call_sid."
+        ),
     )
 
 
@@ -544,6 +747,68 @@ class TranscriptResponse(BaseModel):
     status: str = Field(..., description="Operation status (ok or already_acked)")
     conversation_id: str = Field(..., description="Conversation ID")
     messages_added: int = Field(..., description="Number of messages added")
+
+
+class VoiceProviderStatus(BaseModel):
+    """A realtime voice provider and whether it works on this server."""
+
+    id: str = Field(..., description="Provider id (openai, grok)")
+    label: str = Field(..., description="Display name")
+    available: bool = Field(..., description="Whether calls can use it now")
+    reason: str | None = Field(None, description="Why it is unavailable")
+
+
+class VoiceStatusResponse(BaseModel):
+    """Realtime voice availability, as configured on the server."""
+
+    available: bool = Field(..., description="Whether any provider works")
+    reason: str | None = Field(None, description="Why voice is unavailable")
+    providers: list[VoiceProviderStatus] = Field(..., description="Providers")
+    default_provider: str | None = Field(None, description="Provider used by default")
+
+
+class VoiceSessionRequest(BaseModel):
+    """Request a ticket for a voice call bound to a conversation."""
+
+    provider: str | None = Field(
+        None, description="Provider id; defaults to the server's default provider"
+    )
+
+
+class PreviewTicketResponse(BaseModel):
+    """Ticket for showing one preview port in a sandboxed iframe."""
+
+    ticket: str = Field(..., description="The ticket")
+    path: str = Field(
+        ..., description="Server path of the preview's root, with the ticket in it"
+    )
+    expires_in: float = Field(
+        ..., description="Seconds without use after which the ticket ends"
+    )
+
+
+class VoiceSessionResponse(BaseModel):
+    """Single-use ticket for opening the voice WebSocket.
+
+    In gateway mode only ``mode``, ``provider`` and ``ticket_url`` are set.
+    """
+
+    provider: str = Field(..., description="Provider the call will use")
+    ticket: str | None = Field(
+        None, description="Single-use ticket for the WebSocket URL"
+    )
+    path: str | None = Field(
+        None, description="WebSocket path; append ?ticket=<ticket>"
+    )
+    expires_in: float | None = Field(
+        None, description="Seconds until the ticket expires"
+    )
+    mode: str | None = Field(
+        None, description="'gateway' when a shared voice gateway takes the call"
+    )
+    ticket_url: str | None = Field(
+        None, description="Gateway mode: endpoint that issues the call's ticket"
+    )
 
 
 class AgentCreateRequest(BaseModel):
@@ -586,11 +851,26 @@ class ChatConfig(BaseModel):
 
     name: str | None = Field(None, description="Conversation name")
     model: str | None = Field(None, description="Default model")
+    reasoning_effort: str | None = Field(
+        None,
+        description="Conversation effort override; empty string restores inheritance",
+    )
     tools: list[str] | None = Field(None, description="Enabled tools")
     workspace: str | None = Field(None, description="Workspace path")
+    watch_autowake: bool = Field(
+        True, description="Wake an idle conversation when model-armed work completes"
+    )
     max_tokens: int | None = Field(
         None,
         description="Max tokens for the model's response (None = model default)",
+        gt=0,
+    )
+    context_budget: float | int | None = Field(
+        None,
+        description=(
+            "Compaction threshold as a window fraction (0<x≤1) or absolute tokens "
+            "(integer >1; fractional values above 1 are rejected)"
+        ),
         gt=0,
     )
     temperature: float | None = Field(
@@ -604,6 +884,168 @@ class ChatConfig(BaseModel):
         description="Top-p nucleus sampling (None = env/constant default 0.1)",
         ge=0.0,
         le=1.0,
+    )
+    tool_format: str | None = Field(None, description="Tool format (markdown/xml/tool)")
+    stream: bool | None = Field(None, description="Stream model responses")
+    interactive: bool | None = Field(None, description="Interactive mode")
+    agent: str | None = Field(None, description="Agent path")
+    system_prompt: str | None = Field(None, description="System prompt override")
+    approval_policy: str | None = Field(
+        None,
+        description=(
+            "Saved tool approval policy: 'session' or 'ask' (unset means ask). "
+            "Read-only here; ignored by config PATCH and conversation creation. "
+            "Set it with PUT /api/v2/conversations/{id}/approval-policy."
+        ),
+    )
+
+
+class ApprovalPolicyRequest(BaseModel):
+    """Save or revoke a conversation's session-wide tool approval."""
+
+    policy: str = Field(..., description="'session' to grant, 'ask' to revoke")
+
+
+class ConversationConfigResponse(BaseModel):
+    """A conversation's stored chat config (``[chat]``, ``[env]``, ``[mcp]``)."""
+
+    chat: ChatConfig = Field(..., description="Chat settings")
+    degraded: bool = Field(
+        False,
+        description="Recovered defaults are read-only until config.toml is repaired",
+    )
+    degraded_reason: str | None = Field(
+        None, description="Recovery instructions for degraded config"
+    )
+    env: dict[str, str] | None = Field(None, description="Environment overrides")
+    mcp: dict[str, Any] | None = Field(None, description="MCP server configuration")
+    inherited_mcp: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "Read-only user/project MCP state (switches and server names), set "
+            "when the conversation has no `mcp` of its own"
+        ),
+    )
+    workspace_path: str = Field(
+        ...,
+        description=(
+            "Read-only absolute workspace path (`chat.workspace` may start with `~`)"
+        ),
+    )
+
+
+class ConversationConfigPatchRequest(BaseModel):
+    """Partial update of a conversation's chat config."""
+
+    chat: ChatConfig | None = Field(None, description="Chat settings to update")
+    env: dict[str, str] | None = Field(None, description="Environment overrides")
+    mcp: dict[str, Any] | None = Field(None, description="MCP server configuration")
+
+
+class OkMessageResponse(BaseModel):
+    """Simple success response."""
+
+    ok: bool = Field(..., description="Whether the operation succeeded")
+    message: str = Field(..., description="Human-readable result")
+
+
+class SpeechRequest(BaseModel):
+    """Text-to-speech request."""
+
+    text: str = Field(..., description="Text to speak (max 1000 characters)")
+    model: str | None = Field(None, description="OpenRouter speech model ID")
+    voice: str | None = Field(None, description="Voice name for the model")
+
+
+class JsonRpcRequest(BaseModel):
+    """A2A JSON-RPC 2.0 request."""
+
+    jsonrpc: str = Field("2.0", description="JSON-RPC version")
+    id: str | int | None = Field(None, description="Request ID")
+    method: str = Field(..., description="A2A method, e.g. SendMessage")
+    params: dict[str, Any] | None = Field(None, description="Method parameters")
+
+
+class JsonRpcResponse(BaseModel):
+    """A2A JSON-RPC 2.0 response."""
+
+    jsonrpc: str = Field("2.0", description="JSON-RPC version")
+    id: str | int | None = Field(None, description="Request ID")
+    result: dict[str, Any] | None = Field(None, description="Method result")
+    error: dict[str, Any] | None = Field(None, description="Error object")
+
+
+class ConversationMetadataResponse(BaseModel):
+    """User-edited conversation metadata (metadata.toml sidecar)."""
+
+    starred: bool = Field(False, description="Whether the conversation is starred")
+    description: str | None = Field(None, description="Free-form description")
+    tags: list[str] = Field(default_factory=list, description="Tags")
+    pinned_order: int | None = Field(None, description="Sidebar pin position")
+
+
+class ConversationMetadataPatchRequest(BaseModel):
+    """Partial metadata update; ``null`` clears a field."""
+
+    starred: bool | None = Field(None, description="Star or unstar")
+    description: str | None = Field(None, description="Free-form description")
+    tags: list[str] | None = Field(None, description="Tags")
+    pinned_order: int | None = Field(None, description="Sidebar pin position")
+
+
+class ConversationConfigUpdateResponse(BaseModel):
+    """Result of a conversation config update."""
+
+    status: str = Field(..., description="'ok' on success")
+    message: str = Field(..., description="Human-readable result")
+    config: ConversationConfigResponse = Field(..., description="Updated config")
+    tools: list[str] = Field(..., description="Names of the tools now loaded")
+
+
+class DeployStatusResponse(BaseModel):
+    """Web UI staging deploy trigger configuration (never includes the token)."""
+
+    enabled: bool = Field(..., description="Dev deploy trigger enabled")
+    configured: bool = Field(..., description="Everything needed to trigger is set")
+    repository: str = Field(..., description="GitHub owner/repo")
+    workflow: str = Field(..., description="Workflow file name")
+    ref: str = Field(..., description="Branch or tag to deploy")
+    has_token: bool = Field(..., description="Whether a GitHub token is set")
+    actions_url: str = Field(..., description="GitHub Actions URL")
+
+
+class DeployTriggerResponse(BaseModel):
+    """Staging deploy workflow queued."""
+
+    status: str = Field(..., description="'queued'")
+    message: str = Field(..., description="Human-readable result")
+    repository: str = Field(..., description="GitHub owner/repo")
+    workflow: str = Field(..., description="Workflow file name")
+    ref: str = Field(..., description="Branch or tag deployed")
+    actions_url: str = Field(..., description="GitHub Actions URL")
+
+
+class MacOSComputerPermissions(BaseModel):
+    """Preflight state in the gptme-server process."""
+
+    screen_recording: PermissionState
+    accessibility: PermissionState
+    app: str | None = None
+
+
+class ComputerStatusResponse(BaseModel):
+    """Available computer-use backends."""
+
+    screenshot_available: bool = Field(
+        ...,
+        description="A screenshot backend is present and Screen Recording is not known to be denied",
+    )
+    system: str = Field(..., description="Platform name (Linux / Darwin / Windows)")
+    display: str | None = Field(None, description="$DISPLAY on Linux, null elsewhere")
+    backends: dict[str, bool] = Field(..., description="Installed backend tools")
+    macos_permissions: MacOSComputerPermissions | None = None
+    screenshot_error: str | None = Field(
+        None, description="Why the screenshot availability check failed, if it did"
     )
 
 
@@ -689,7 +1131,7 @@ def _infer_request_body(func: Callable) -> type[BaseModel] | None:
 
 
 def api_doc_simple(
-    responses: dict[int, type | None] | None = None,
+    responses: dict[int, type | str | list[str] | None] | None = None,
     request_body: type[BaseModel] | None = None,
     parameters: list[dict[str, Any]] | None = None,
     tags: list[str] | None = None,
@@ -793,7 +1235,7 @@ CONVERSATION_ID_PARAM = {
 def api_doc(
     summary: str | None = None,
     description: str | None = None,
-    responses: dict[int, type | None] | None = None,
+    responses: dict[int, type | str | list[str] | None] | None = None,
     request_body: type | None = None,
     parameters: list[dict[str, Any]] | None = None,
     tags: list[str] | None = None,
@@ -945,36 +1387,76 @@ def _update_schema_refs(all_schemas: dict[str, Any]) -> dict[str, Any]:
     return updated_schemas
 
 
+def _normalize_numeric_keywords(schema: dict) -> None:
+    """Rewrite Pydantic numeric constraints into OpenAPI 3.0 (draft-04) form.
+
+    Pydantic emits JSON-Schema 2020-12 keywords: numeric ``exclusiveMinimum`` /
+    ``exclusiveMaximum`` and, for unions, the short ``gt``/``ge``/``lt``/``le``
+    forms. OpenAPI 3.0's Schema Object uses draft-04 semantics instead, where
+    ``minimum``/``maximum`` hold the bound and ``exclusiveMinimum`` /
+    ``exclusiveMaximum`` are booleans.
+    """
+    if "ge" in schema:
+        schema.setdefault("minimum", schema.pop("ge"))
+    if "le" in schema:
+        schema.setdefault("maximum", schema.pop("le"))
+
+    lower = schema.pop("gt", schema.get("exclusiveMinimum"))
+    if lower is not None and not isinstance(lower, bool):
+        schema.pop("exclusiveMinimum", None)
+        schema["minimum"] = lower
+        schema["exclusiveMinimum"] = True
+
+    upper = schema.pop("lt", schema.get("exclusiveMaximum"))
+    if upper is not None and not isinstance(upper, bool):
+        schema.pop("exclusiveMaximum", None)
+        schema["maximum"] = upper
+        schema["exclusiveMaximum"] = True
+
+
 def _convert_to_openapi_nullable(schema: dict) -> dict:
     """Recursively convert Pydantic's anyOf nullable patterns to OpenAPI 3.0 format."""
     if isinstance(schema, dict):
-        # Handle anyOf nullable patterns
+        _normalize_numeric_keywords(schema)
+
+        # Handle anyOf nullable patterns. Pydantic emits ``type: null`` members
+        # inside anyOf for optional fields; OpenAPI 3.0 has no ``null`` type, so
+        # strip the null member and mark the schema ``nullable`` instead. This
+        # covers unions of any arity (e.g. ``str | int | None``), not just
+        # two-member type+null patterns.
         if "anyOf" in schema:
             any_of_items = schema["anyOf"]
-            if isinstance(any_of_items, list) and len(any_of_items) == 2:
-                # Check for type + null pattern
-                type_item = None
-                null_item = None
-                for item in any_of_items:
-                    if isinstance(item, dict):
-                        if item.get("type") == "null":
-                            null_item = item
-                        elif "type" in item:
-                            type_item = item
-                        elif "$ref" in item:
-                            type_item = item
-
-                if null_item and type_item:
+            if isinstance(any_of_items, list):
+                non_null_items = [
+                    item
+                    for item in any_of_items
+                    if not (isinstance(item, dict) and item.get("type") == "null")
+                ]
+                if len(non_null_items) < len(any_of_items) and non_null_items:
                     # Convert to OpenAPI 3.0 nullable format
                     new_schema = {k: v for k, v in schema.items() if k != "anyOf"}
-                    new_schema.update(type_item)
-                    new_schema["nullable"] = True
+                    if len(non_null_items) == 1:
+                        new_schema.update(non_null_items[0])
+                        new_schema["nullable"] = True
+                    else:
+                        # OpenAPI 3.0 only honours ``nullable`` next to a
+                        # ``type``, so mark each typed member rather than
+                        # the (typeless) anyOf wrapper.
+                        new_schema["anyOf"] = [
+                            {**item, "nullable": True}
+                            if isinstance(item, dict) and "type" in item
+                            else item
+                            for item in non_null_items
+                        ]
 
                     # If field has enum, add null to the allowed values
                     if "enum" in new_schema and None not in new_schema["enum"]:
                         new_schema["enum"] = new_schema["enum"] + [None]
 
-                    return new_schema
+                    # Recurse so merged/nested members (e.g. a union with its own
+                    # numeric constraints) are normalized too. The null member is
+                    # gone, so this terminates.
+                    return _convert_to_openapi_nullable(new_schema)
 
         # Handle direct nullable patterns (type + default: null)
         elif (
@@ -1039,7 +1521,24 @@ def _create_method_spec(
 
     # Add responses with better descriptions
     for code, response_type in doc["responses"].items():
-        if response_type:
+        if isinstance(response_type, (str, list)):
+            # A MIME type string (or list of strings) documents a raw (non-JSON) body
+            mime_types = (
+                [response_type] if isinstance(response_type, str) else response_type
+            )
+            content = {}
+            for mime in mime_types:
+                if mime.startswith("text/"):
+                    schema: dict[str, Any] = {"type": "string"}
+                else:
+                    schema = {"type": "string", "format": "binary"}
+                content[mime] = {"schema": schema}
+            description = ", ".join(mime_types) + " body"
+            method_spec["responses"][str(code)] = {
+                "description": description,
+                "content": content,
+            }
+        elif response_type:
             # Get description from response model if available
             response_description = (
                 getattr(response_type, "__doc__", None) or f"HTTP {code}"
@@ -1169,31 +1668,76 @@ def openapi_json():
     return jsonify(generate_openapi_spec())
 
 
+# Swagger UI is loaded from unpkg on the same origin that owns the auth cookie,
+# so every asset is pinned with Subresource Integrity and the page carries a CSP
+# that only allows those pinned assets plus same-origin script (no inline JS).
+# To bump the version, recompute each hash with:
+#   curl -fsSL <url> | openssl dgst -sha384 -binary | openssl base64 -A
+_SWAGGER_UI_BASE = "https://unpkg.com/swagger-ui-dist@5.9.0/"
+_SWAGGER_UI_SRI = {
+    "swagger-ui.css": "sha384-ZJ2d83jl4Lvr6GKYzXpvQUmu+8us6T5frIryNHoLuypLK61jUnnCWZWyyrnifLda",
+    "swagger-ui-bundle.js": "sha384-yrdF3mlUytUBwQyEVFAdwuUKEC9Qqrf+IUCgFgho4O5O6irf77pMjv36FN4eTpQD",
+    "swagger-ui-standalone-preset.js": "sha384-azzkurII4f+bjmZvm3hWhj7JezshyXtwobwneRyWCCIksK61Xi0Ry3xA2am9/TWp",
+}
+_SWAGGER_UI_CSP = "; ".join(
+    [
+        "default-src 'none'",
+        f"script-src 'self' {_SWAGGER_UI_BASE}",
+        # Swagger UI sets inline style attributes at runtime.
+        f"style-src 'unsafe-inline' {_SWAGGER_UI_BASE}",
+        "img-src 'self' data:",
+        "font-src 'self' data:",
+        "connect-src 'self'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+    ]
+)
+
+
+def _swagger_asset(name: str) -> str:
+    return (
+        f'src="{_SWAGGER_UI_BASE}{name}" integrity="{_SWAGGER_UI_SRI[name]}" '
+        'crossorigin="anonymous"'
+    )
+
+
 @docs_api.route("/")
 def swagger_ui():
     """Serve Swagger UI."""
-    return """
-<!DOCTYPE html>
+    css = _SWAGGER_UI_BASE + "swagger-ui.css"
+    html = f"""<!DOCTYPE html>
 <html>
 <head>
     <title>gptme API Documentation</title>
-    <link rel="stylesheet" type="text/css" href="https://unpkg.com/swagger-ui-dist@5.9.0/swagger-ui.css" />
+    <link rel="stylesheet" type="text/css" href="{css}" integrity="{_SWAGGER_UI_SRI["swagger-ui.css"]}" crossorigin="anonymous" />
 </head>
 <body>
     <div id="swagger-ui"></div>
-    <script src="https://unpkg.com/swagger-ui-dist@5.9.0/swagger-ui-bundle.js"></script>
-    <script src="https://unpkg.com/swagger-ui-dist@5.9.0/swagger-ui-standalone-preset.js"></script>
-    <script>
-        window.onload = function() {
-            SwaggerUIBundle({
-                url: '/api/docs/openapi.json',
-                dom_id: '#swagger-ui',
-                deepLinking: true,
-                presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
-                layout: "StandaloneLayout"
-            });
-        };
-    </script>
+    <script {_swagger_asset("swagger-ui-bundle.js")}></script>
+    <script {_swagger_asset("swagger-ui-standalone-preset.js")}></script>
+    <script src="/api/docs/swagger-init.js"></script>
 </body>
 </html>
-    """
+"""
+    response = Response(html, mimetype="text/html")
+    response.headers["Content-Security-Policy"] = _SWAGGER_UI_CSP
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
+
+
+@docs_api.route("/swagger-init.js")
+def swagger_init():
+    """Bootstrap script for the Swagger UI page (kept out of line for the CSP)."""
+    js = """window.onload = function () {
+    SwaggerUIBundle({
+        url: '/api/docs/openapi.json',
+        dom_id: '#swagger-ui',
+        deepLinking: true,
+        validatorUrl: null,
+        presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
+        layout: 'StandaloneLayout'
+    });
+};
+"""
+    return Response(js, mimetype="text/javascript")

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "gptme-tauri",
+  "productName": "gptme",
   "version": "0.31.0",
   "identifier": "org.gptme.tauri",
   "build": {
@@ -15,16 +15,20 @@
       {
         "title": "gptme",
         "width": 800,
-        "height": 600
+        "height": 600,
+        "create": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+      "csp": "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'self' blob:; frame-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "DeveloperTool",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -33,8 +37,20 @@
       "icons/icon.ico"
     ],
     "externalBin": ["../bins/gptme-server"],
+    "linux": {
+      "deb": {
+        "desktopTemplate": "gptme.desktop"
+      },
+      "rpm": {
+        "desktopTemplate": "gptme.desktop"
+      }
+    },
     "macOS": {
       "infoPlist": "./Info.plist"
+    },
+    "windows": {
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.sectigo.com"
     },
     "createUpdaterArtifacts": false
   },

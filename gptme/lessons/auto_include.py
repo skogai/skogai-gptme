@@ -1,5 +1,6 @@
 """Automatic lesson inclusion based on context."""
 
+import hashlib
 import json
 import logging
 import math
@@ -10,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .index import LessonIndex
+from .index import LessonIndex, active_matches
 from .matcher import LessonMatcher, MatchContext
 
 if TYPE_CHECKING:
@@ -146,7 +147,7 @@ def _get_dropout_log_dir() -> Path:
 # --- Lesson policy manifest (Stage 1 shadow logging) ---
 
 _policy_manifest_cache: "dict[str, Any] | None" = None
-_policy_manifest_cache_key: "tuple[str, Path, int | None, int | None, int | None] | None" = None
+_policy_manifest_cache_key: "tuple[str, Path, int | None, int | None, int | None, str | None] | None" = None
 
 
 def _get_policy_manifest_path() -> Path:
@@ -188,16 +189,21 @@ def _load_policy_manifest() -> "dict[str, Any]":
         manifest_mtime_ns = stat.st_mtime_ns
         manifest_ctime_ns = stat.st_ctime_ns
         manifest_size = stat.st_size
+        # Include content hash to detect changes with preserved mtime
+        with open(manifest_abs_path, "rb") as f:
+            manifest_hash = hashlib.sha256(f.read()).hexdigest()[:16]
     except OSError:
         manifest_mtime_ns = None
         manifest_ctime_ns = None
         manifest_size = None
+        manifest_hash = None
     cache_key = (
         configured_path,
         manifest_abs_path,
         manifest_mtime_ns,
         manifest_ctime_ns,
         manifest_size,
+        manifest_hash,
     )
     if _policy_manifest_cache is not None and _policy_manifest_cache_key == cache_key:
         return _policy_manifest_cache
@@ -261,7 +267,9 @@ def _load_policy_manifest() -> "dict[str, Any]":
     return _policy_manifest_cache
 
 
-def _classify_lesson(lesson_path: str) -> tuple[str, int]:
+def _classify_lesson(
+    lesson_path: str, manifest: dict[str, Any] | None = None
+) -> tuple[str, int]:
     """Classify a lesson by its path against the policy manifest.
 
     Args:
@@ -276,7 +284,8 @@ def _classify_lesson(lesson_path: str) -> tuple[str, int]:
         - ``"holdout"``: under evaluation (default)
         - ``"unknown"``: not in manifest (created after manifest timestamp)
     """
-    manifest = _load_policy_manifest()
+    if manifest is None:
+        manifest = _load_policy_manifest()
     try:
         policy_version = int(manifest.get("version", 1))
     except (TypeError, ValueError):
@@ -449,11 +458,12 @@ def _apply_lesson_dropout(matches: list) -> list:
     if epsilon <= 0.0:
         return matches
 
+    manifest = _load_policy_manifest()
     kept: list = []
     withheld: list[dict] = []
     for match in matches:
         lesson = match.lesson
-        policy_class, _ = _classify_lesson(str(lesson.path))
+        policy_class, _ = _classify_lesson(str(lesson.path), manifest)
         eff_epsilon = _get_dropout_epsilon_for_class(policy_class, epsilon)
         if eff_epsilon > 0.0 and random.random() < eff_epsilon:
             withheld.append(
@@ -466,12 +476,17 @@ def _apply_lesson_dropout(matches: list) -> list:
         else:
             kept.append(match)
 
-    _log_dropout(epsilon, kept, withheld)
+    _log_dropout(epsilon, kept, withheld, manifest)
 
     return kept
 
 
-def _log_dropout(epsilon: float, kept: list, withheld: list[dict]) -> None:
+def _log_dropout(
+    epsilon: float,
+    kept: list,
+    withheld: list[dict],
+    manifest: dict[str, Any] | None = None,
+) -> None:
     """Append a randomized-dropout record for causal LOO analysis.
 
     Stage 1 shadow logging: includes ``policy_class``, ``policy_version``, and
@@ -487,10 +502,14 @@ def _log_dropout(epsilon: float, kept: list, withheld: list[dict]) -> None:
         log_dir = _get_dropout_log_dir()
         log_dir.mkdir(parents=True, exist_ok=True)
 
+        if manifest is None:
+            manifest = _load_policy_manifest()
         # Enrich withheld entries with policy classification (Stage 1 shadow).
         enriched_withheld = []
         for entry in withheld:
-            policy_class, policy_version = _classify_lesson(entry.get("path", ""))
+            policy_class, policy_version = _classify_lesson(
+                entry.get("path", ""), manifest
+            )
             enriched_withheld.append(
                 {
                     **entry,
@@ -506,7 +525,7 @@ def _log_dropout(epsilon: float, kept: list, withheld: list[dict]) -> None:
         enriched_matched = []
         for match in kept:
             lesson = match.lesson
-            policy_class, policy_version = _classify_lesson(str(lesson.path))
+            policy_class, policy_version = _classify_lesson(str(lesson.path), manifest)
             enriched_matched.append(
                 {
                     "path": str(lesson.path),
@@ -526,7 +545,7 @@ def _log_dropout(epsilon: float, kept: list, withheld: list[dict]) -> None:
             "withheld": enriched_withheld,
             "matched": enriched_matched,
         }
-        with open(log_dir / f"{session_id}.jsonl", "a") as f:
+        with open(log_dir / f"{session_id}.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
         logger.debug(
             "Lesson dropout: withheld %d lesson(s) at epsilon=%s (session %s)",
@@ -570,7 +589,7 @@ def auto_include_lessons(
     # Get last user message
     user_msg = None
     for msg in reversed(messages):
-        if msg.role == "user":
+        if msg.role == "user" and not (msg.metadata or {}).get("context_only"):
             user_msg = msg
             break
 
@@ -578,8 +597,13 @@ def auto_include_lessons(
         logger.debug("No user message found, skipping lesson inclusion")
         return messages
 
-    # Build match context
-    context = MatchContext(message=user_msg.content)
+    # Build match context. A slash-queued skill prompt's header names the
+    # skill whose body it already carries, so it must not re-match that skill.
+    from .skill_commands import parse_skill_prompt
+
+    parsed = parse_skill_prompt(user_msg)
+    context = MatchContext(message=parsed[1] if parsed else user_msg.content)
+    invoked_skill = parsed[0].lower() if parsed else None
 
     # Find matching lessons
     try:
@@ -601,7 +625,13 @@ def auto_include_lessons(
             logger.debug("Using keyword-only lesson matcher")
             matcher = LessonMatcher()
 
-        matches = matcher.match(index.lessons, context)
+        matches = active_matches(index, matcher.match(index.lessons, context))
+        if invoked_skill:
+            matches = [
+                m
+                for m in matches
+                if (m.lesson.metadata.name or "").strip().lower() != invoked_skill
+            ]
 
         # Limit to top N (matcher may already limit, but ensure it)
         matches = matches[:max_lessons]
@@ -612,10 +642,6 @@ def auto_include_lessons(
         if not matches:
             logger.debug("No matching lessons found (or all withheld by dropout)")
             return messages
-
-        for match in matches:
-            if match.lesson.is_stub:
-                match.lesson = index.materialize_lesson(match.lesson)
 
         # Format lessons for inclusion, respecting token budget
         lesson_content, dropped_count, subsequent_tokens = _format_with_budget(

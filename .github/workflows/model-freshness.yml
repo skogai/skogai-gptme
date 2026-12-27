@@ -10,8 +10,9 @@ permissions:
 
 jobs:
   check:
-    name: Check OpenRouter model IDs
+    name: Check model IDs
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -21,6 +22,8 @@ jobs:
           python-version: "3.11"
 
       - name: Check model freshness
-        env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: python3 scripts/check_model_freshness.py
+
+      - name: Check the models gptme picks by itself
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check_default_models.py

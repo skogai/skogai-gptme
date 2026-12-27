@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import uuid
+import warnings
 from pathlib import Path
 
 import pytest
@@ -29,7 +30,8 @@ from gptme.init import init
 from gptme.llm.models import set_default_model
 from gptme.logmanager import LogManager
 from gptme.message import Message, set_output_format
-from gptme.tools import init_tools
+from gptme.tools import _copy_hook_registry, _restore_hook_registry, init_tools
+from gptme.tools import python as python_tool
 from gptme.tui.app import (
     AssistantMessage,
     ChatInput,
@@ -70,7 +72,13 @@ async def wait_for(pilot, condition, timeout=GENERATION_TIMEOUT, what="condition
         await pilot.pause()
         if condition():
             return
-    raise AssertionError(f"Timed out waiting for {what}")
+    app = pilot.app
+    shown = [str(getattr(w, "content", w)) for w in app.query(SystemMessage)][-3:]
+    log = [f"{m.role}: {m.content[:200]}" for m in app.manager.log[-3:]]
+    raise AssertionError(
+        f"Timed out waiting for {what}; state={app.state!r}, "
+        f"generating={app.generating}, shown={shown}, log={log}"
+    )
 
 
 @pytest.mark.asyncio
@@ -97,6 +105,7 @@ async def test_e2e_generation_streams_and_renders(mock_app):
         )
 
 
+@pytest.mark.slow
 @pytest.mark.asyncio
 async def test_e2e_tool_confirm_execute(mock_app, tmp_path):
     """A tool call raises the confirm dialog; confirming executes it."""
@@ -125,6 +134,287 @@ async def test_e2e_tool_confirm_execute(mock_app, tmp_path):
         assert app.query(SystemMessage), "tool output should be rendered"
 
 
+@pytest.fixture
+def watch_hooks():
+    """The watch tool's hooks, as an earlier test that loaded it leaves them.
+
+    They stay registered when other tools are loaded, so a ``sleep`` meets the
+    watch tool's guard in any test order. Removed again for the tests after.
+    """
+    before = _copy_hook_registry()
+    init_tools(["shell", "watch"])
+    yield
+    _restore_hook_registry(before)
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_ctrl_c_stops_shell_slash_command(watch_hooks, mock_app, tmp_path):
+    mock_app.auto_confirm = True
+    started = tmp_path / "slash-started"
+    late = tmp_path / "slash-late"
+    following = tmp_path / "slash-following"
+    async with mock_app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        inp = mock_app.query_one("#input", ChatInput)
+        inp.text = f"/shell touch {started}; sleep 30; touch {late}"
+        await pilot.press("enter")
+        await wait_for(pilot, started.exists, what="slash command to start")
+        await pilot.press("ctrl+c")
+        await wait_for(
+            pilot,
+            lambda: not mock_app.generating,
+            timeout=5,
+            what="slash command to stop",
+        )
+        assert not late.exists()
+        assert mock_app.state == "idle"
+        inp.text = f"/shell touch {following}"
+        await pilot.press("enter")
+        await wait_for(pilot, following.exists, what="next slash command")
+        await wait_for(pilot, lambda: not mock_app.generating)
+
+
+@pytest.fixture
+def mock_app_ipython(tmp_path, monkeypatch):
+    """mock_app with the ipython tool too."""
+    # These tests assert the in-process interrupt contract: Ctrl+C raises
+    # KeyboardInterrupt into the TUI worker thread and the traceback is logged.
+    # The kernel backend stops the cell too but reports an "Interrupted" turn
+    # instead, so pin the backend here. Auto-detection would otherwise switch
+    # CI (which runs `uv run`, so VIRTUAL_ENV / `.venv` are present) to the
+    # kernel backend and make this in-process contract untestable.
+    monkeypatch.setattr(python_tool, "_IPYTHON_BACKEND", "inprocess")
+    monkeypatch.setenv("GPTME_MAX_STEPS", "1")
+    init(
+        "mock/echo",
+        interactive=True,
+        tool_allowlist=["shell", "ipython"],
+        tool_format="markdown",
+        no_confirm=False,
+    )
+    set_default_model("mock/echo")
+    init_tools(["shell", "ipython"])
+    set_output_format("quiet")
+    manager = LogManager([], logdir=tmp_path / "conv", lock=False)
+    return GptmeApp(manager, tool_format="markdown", workspace=tmp_path)
+
+
+def _sleepers(marker: str) -> list[str]:
+    out = subprocess.run(
+        ["pgrep", "-f", marker], capture_output=True, text=True, check=False
+    )
+    return out.stdout.split()
+
+
+async def _run_and_interrupt(app, pilot, block: str) -> float:
+    """Send a prompt whose echo runs ``block``, confirm it, press Ctrl+C once
+    it runs; return how long the turn took to stop."""
+    inp = app.query_one("#input", ChatInput)
+    inp.text = f"run this:\n{block}"
+    await pilot.press("enter")
+    await wait_for(
+        pilot,
+        lambda: isinstance(app.screen_stack[-1], ConfirmScreen),
+        what="confirmation dialog",
+    )
+    await pilot.press("y")
+    await asyncio.sleep(1.0)  # let the tool start blocking
+    await pilot.pause()
+    assert app.generating
+    start = time.monotonic()
+    await pilot.press("ctrl+c")
+    await wait_for(
+        pilot,
+        lambda: not app.generating and app.state == "idle",
+        timeout=10,
+        what="interrupted turn to end",
+    )
+    return time.monotonic() - start
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process handling")
+@pytest.mark.asyncio
+async def test_e2e_ctrl_c_stops_running_shell_command(mock_app):
+    app = mock_app
+    marker = f"sleep 3{uuid.uuid4().int % 1000:03d}"
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        took = await _run_and_interrupt(app, pilot, f"```shell\n{marker}\n```")
+    assert took < 5
+    assert not _sleepers(marker)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process handling")
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import time\ntime.sleep({n})",
+        "import subprocess\nsubprocess.run(['sleep', '{n}'])",
+    ],
+)
+@pytest.mark.asyncio
+async def test_e2e_ctrl_c_stops_running_ipython_cell(mock_app_ipython, code):
+    """ipython runs in-process on the TUI worker thread: Ctrl+C must still
+    stop a cell blocked in time.sleep or a subprocess."""
+    app = mock_app_ipython
+    n = 300 + uuid.uuid4().int % 600
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        took = await _run_and_interrupt(
+            app, pilot, "```ipython\n" + code.format(n=n) + "\n```"
+        )
+    assert took < 5
+    assert not _sleepers(f"sleep {n}")
+    assert any("KeyboardInterrupt" in m.content for m in app.manager.log)
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_e2e_running_tool_is_shown(mock_app, tmp_path):
+    """While a slow tool runs, its parsed call and a running line are shown
+    instead of the raw stream preview and a bare "generating" status."""
+    from gptme.tui.app import StreamingMessage, ToolPlaceholder
+
+    app = mock_app
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        inp = app.query_one("#input", ChatInput)
+        inp.text = "run this:\n```shell\nsleep 2 && echo slept-ok\n```"
+        await pilot.press("enter")
+        await wait_for(
+            pilot,
+            lambda: isinstance(app.screen_stack[-1], ConfirmScreen),
+            what="confirmation dialog",
+        )
+        await pilot.press("y")
+        await wait_for(
+            pilot,
+            lambda: app.state == "running shell" and app.query(ToolPlaceholder),
+            what="running tool line",
+        )
+        assert app.generating
+        assert not app.query(StreamingMessage)
+        assert len(app.query(AssistantMessage)) == 1
+        (placeholder,) = app.query(ToolPlaceholder)
+        assert "sleep 2 && echo slept-ok" in str(placeholder._body.render())
+        await wait_for(
+            pilot,
+            lambda: not app.generating and app.state == "idle",
+            what="generation to finish",
+        )
+        assert len(app.query(AssistantMessage)) == 1
+        # the turn stopped after the tool (max steps): its line stays as a
+        # record of what ran, rather than vanish and shrink the chat
+        (placeholder,) = app.query(ToolPlaceholder)
+        assert "Ran shell" in str(placeholder._body.render())
+        assert any("slept-ok" in m.content for m in app.manager.log)
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_e2e_queued_prompt_steers_running_turn(mock_app, monkeypatch):
+    """A prompt queued while a tool runs joins the turn at the next step,
+    instead of waiting for the whole turn to finish."""
+    monkeypatch.setenv("GPTME_MAX_STEPS", "3")
+    app = mock_app
+    generations: list[bool] = []
+    real_start = app._start_generation
+
+    def counting_start() -> None:
+        generations.append(True)
+        real_start()
+
+    monkeypatch.setattr(app, "_start_generation", counting_start)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        inp = app.query_one("#input", ChatInput)
+        # the tool runs until the test releases it, after queuing
+        release = Path(app.workspace) / f"release-{uuid.uuid4().hex[:8]}"
+        inp.text = (
+            f"run this:\n```shell\nwhile [ ! -e {release} ]; do sleep 0.1; done\n```"
+        )
+        await pilot.press("enter")
+        await wait_for(
+            pilot,
+            lambda: isinstance(app.screen_stack[-1], ConfirmScreen),
+            what="confirmation dialog",
+        )
+        await pilot.press("y")
+        await pilot.pause()
+        inp.text = "steer this way"
+        await pilot.press("enter")
+        inp.text = "and this too"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.prompt_queue == ["steer this way", "and this too"]
+        release.touch()
+        await wait_for(
+            pilot,
+            lambda: not app.generating and app.state == "idle",
+            what="generation to finish",
+        )
+        roles = [(m.role, m.content) for m in app.manager.log if not m.hide]
+        users = [c for r, c in roles if r == "user"]
+        # both joined the same next step, in order
+        assert users[-2:] == ["steer this way", "and this too"]
+        # which answered them (mock/echo echoes the last one back)
+        assert roles[-1][0] == "assistant" and "and this too" in roles[-1][1]
+        assert app.prompt_queue == []
+        assert len(generations) == 1  # one turn, not a second one after it
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_e2e_queued_url_prompt_confirms_at_queue_time(mock_app, monkeypatch):
+    """Queuing a prompt with URLs asks about fetching right away; the prompt
+    then steers the running turn like any other."""
+    from gptme.tui.app import UrlConfirmScreen
+
+    monkeypatch.setenv("GPTME_MAX_STEPS", "3")
+    app = mock_app
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        inp = app.query_one("#input", ChatInput)
+        # the tool runs until the test releases it, after queuing
+        release = Path(app.workspace) / f"release-{uuid.uuid4().hex[:8]}"
+        inp.text = (
+            f"run this:\n```shell\nwhile [ ! -e {release} ]; do sleep 0.1; done\n```"
+        )
+        await pilot.press("enter")
+        await wait_for(
+            pilot,
+            lambda: isinstance(app.screen_stack[-1], ConfirmScreen),
+            what="confirmation dialog",
+        )
+        await pilot.press("y")
+        await pilot.pause()
+        inp.text = "also see https://example.invalid/page"
+        await pilot.press("enter")
+        await wait_for(
+            pilot,
+            lambda: isinstance(app.screen_stack[-1], UrlConfirmScreen),
+            what="URL dialog at queue time",
+        )
+        assert app.generating
+        await pilot.press("n")  # don't fetch
+        await pilot.pause()
+        assert len(app.prompt_queue) == 1
+        release.touch()
+        await wait_for(
+            pilot,
+            lambda: not app.generating and app.state == "idle",
+            what="generation to finish",
+        )
+        users = [m.content for m in app.manager.log if m.role == "user"]
+        assert users[-1] == "also see https://example.invalid/page"
+        assert app.prompt_queue == []
+        assert not isinstance(app.screen_stack[-1], UrlConfirmScreen)  # asked once
+
+
+@pytest.mark.slow
 @pytest.mark.asyncio
 async def test_e2e_tool_skip(mock_app, tmp_path):
     """Declining the confirm dialog skips execution and returns to idle."""
@@ -150,6 +440,34 @@ async def test_e2e_tool_skip(mock_app, tmp_path):
         assert not (tmp_path / marker).exists(), "skipped tool must not execute"
 
 
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_e2e_ctrl_c_cancels_tool_confirm(mock_app, tmp_path):
+    """Ctrl+C at the confirm dialog declines the tool and interrupts the turn."""
+    app = mock_app
+    marker = f"marker_{uuid.uuid4().hex[:8]}"
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        inp = app.query_one("#input", ChatInput)
+        inp.text = f"run this:\n```shell\ntouch {tmp_path / marker}\n```"
+        await pilot.press("enter")
+        await wait_for(
+            pilot,
+            lambda: isinstance(app.screen_stack[-1], ConfirmScreen),
+            what="confirmation dialog",
+        )
+        await pilot.press("ctrl+c")
+        await wait_for(
+            pilot,
+            lambda: not app.generating and app.state == "idle",
+            what="generation to finish",
+        )
+        assert not isinstance(app.screen_stack[-1], ConfirmScreen)
+        assert not (tmp_path / marker).exists(), "cancelled tool must not execute"
+        assert app.is_running, "Ctrl+C at a dialog must not quit the app"
+
+
+@pytest.mark.slow
 @pytest.mark.asyncio
 async def test_e2e_queue_dispatches_after_turn(mock_app, monkeypatch):
     """Prompts queued while generating are submitted when the turn ends."""
@@ -217,6 +535,78 @@ async def test_e2e_queue_dispatches_after_turn(mock_app, monkeypatch):
         )
 
 
+@pytest.mark.slow
+@pytest.mark.asyncio
+@pytest.mark.timeout(180)
+async def test_e2e_tools_still_run_after_subagent(tmp_path, monkeypatch):
+    """Regression: after the assistant spawns a thread-mode subagent from
+    ipython, later tool calls in the session must still execute.
+
+    The subagent's nested chat() used to reset the process-global tool format
+    to "markdown", so the parent's native ``@tool(id): {...}`` calls were no
+    longer parsed and silently never ran.
+    """
+    pytest.importorskip("IPython")
+    import json
+
+    monkeypatch.setenv("GPTME_MAX_STEPS", "1")
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
+    from gptme.config import ChatConfig, get_config
+    from gptme.tools import clear_tools
+
+    # This test checks tool-format isolation, not automatic continuation.
+    # mock/echo repeats the spawning prompt on every completion wake, so
+    # leaving autowake enabled would create an endless chain of children.
+    monkeypatch.setattr(get_config(), "chat", ChatConfig(watch_autowake=False))
+
+    tools = ["shell", "ipython", "subagent"]
+    init("mock/echo", interactive=True, tool_allowlist=tools, tool_format="tool")
+    set_default_model("mock/echo")
+    # fresh load so ipython registers the subagent functions
+    clear_tools()
+    init_tools(tools)
+    set_output_format("quiet")
+    manager = LogManager([], logdir=tmp_path / "conv", lock=False)
+    app = GptmeApp(manager, tool_format="tool", workspace=tmp_path, auto_confirm=True)
+
+    code = (
+        'subagent("t1", "hi\\n```complete\\nSUB-DONE\\n```")\n'
+        'print("STATUS", subagent_wait("t1", timeout=60)["status"])'
+    )
+    calls = [
+        "@ipython(c1): " + json.dumps({"code": code}),
+        "@shell(c2): " + json.dumps({"command": "echo after-subagent"}),
+        "@ipython(c3): " + json.dumps({"code": "print(40 + 2)"}),
+    ]
+
+    def tool_results() -> list[str]:
+        return [
+            m.content
+            for m in manager.log
+            if m.role == "system"
+            and ("Executed code block" in m.content or "echo" in m.content)
+        ]
+
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        for i, call in enumerate(calls):
+            inp = app.query_one("#input", ChatInput)
+            # leading line keeps the call at line-start after the "Echo: " prefix
+            inp.text = f"step {i}\n{call}"
+            await pilot.press("enter")
+            await wait_for(
+                pilot,
+                lambda n=i + 1: not app.generating and len(tool_results()) >= n,
+                timeout=90,
+                what=f"tool result for step {i}",
+            )
+
+    results = tool_results()
+    assert "STATUS success" in results[0]
+    assert "after-subagent" in results[1]
+    assert "42" in results[2]
+
+
 # ---------------------------------------------------------------------------
 # Real-TTY tests via tmux
 # ---------------------------------------------------------------------------
@@ -252,39 +642,55 @@ class TmuxTUI:
             f"env {env} {sys.executable} -m gptme.tui.main "
             f"-m mock/echo -w {tmp_path} {extra_args}"
         )
-        subprocess.run(
-            [
-                "tmux",
-                "new-session",
-                "-d",
-                "-s",
-                self.session,
-                "-x",
-                str(size[0]),
-                "-y",
-                str(size[1]),
-                cmd,
-            ],
-            check=True,
-        )
+        try:
+            subprocess.run(
+                [
+                    "tmux",
+                    "new-session",
+                    "-d",
+                    "-s",
+                    self.session,
+                    "-x",
+                    str(size[0]),
+                    "-y",
+                    str(size[1]),
+                    cmd,
+                ],
+                check=True,
+                timeout=15,
+            )
+        except BaseException:
+            # new-session can create the detached session before the client
+            # returns. If we raise here the fixture never records us, so
+            # kill best-effort before propagating.
+            self.kill()
+            raise
 
     def send(self, keys: str, literal: bool = True) -> None:
         args = ["tmux", "send-keys", "-t", self.session]
         if literal:
             args.append("-l")
         args.append(keys)
-        subprocess.run(args, check=True)
+        subprocess.run(args, check=True, timeout=10)
 
     def send_key(self, key: str) -> None:
         """Send a named key (Enter, Escape, Tab, …)."""
-        subprocess.run(["tmux", "send-keys", "-t", self.session, key], check=True)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", self.session, key], check=True, timeout=10
+        )
 
     def capture(self) -> str:
+        # pytest-timeout cannot interrupt a blocked tmux subprocess
+        # (gptme/gptme#4009 hung TestTmuxRealTerminal until the 6h job cap).
+        # Bound the call so a wedged tmux fails this test instead of hanging
+        # the job. Do not translate timeout into "" — negative assertions
+        # (assert_no_escape_garbage) would then pass on an unread pane.
         result = subprocess.run(
             ["tmux", "capture-pane", "-t", self.session, "-p"],
             check=True,
             capture_output=True,
             text=True,
+            timeout=5,
         )
         return result.stdout
 
@@ -295,6 +701,7 @@ class TmuxTUI:
             check=True,
             capture_output=True,
             text=True,
+            timeout=5,
         )
         return result.stdout
 
@@ -316,7 +723,7 @@ class TmuxTUI:
         Right after first paint, Textual is still negotiating terminal
         protocols and can drop the first keypress.
         """
-        self.wait_for("Type a message")
+        self.wait_for("Ctrl+J newline")
         time.sleep(0.7)
 
     def resume(self, expect: str, timeout: float = 10.0) -> str:
@@ -335,17 +742,96 @@ class TmuxTUI:
         )
 
     def alive(self) -> bool:
-        return (
-            subprocess.run(
-                ["tmux", "has-session", "-t", self.session],
-                capture_output=True,
-                check=False,
-            ).returncode
-            == 0
-        )
+        try:
+            return (
+                subprocess.run(
+                    ["tmux", "has-session", "-t", self.session],
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                ).returncode
+                == 0
+            )
+        except subprocess.TimeoutExpired:
+            return False
 
     def kill(self) -> None:
-        subprocess.run(["tmux", "kill-session", "-t", self.session], check=False)
+        # timeout_func_only leaves teardown unguarded; a wedged kill-session
+        # previously held the xdist worker until GitHub cancelled the job.
+        try:
+            subprocess.run(
+                ["tmux", "kill-session", "-t", self.session],
+                check=False,
+                timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            warnings.warn(
+                f"tmux kill-session timed out for {self.session}; session may leak",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+
+def test_tmux_kill_returns_when_tmux_blocks(monkeypatch):
+    """Regression: unbounded kill-session hung an xdist worker for 6h (#4009)."""
+
+    def fake_run(*args, **kwargs):
+        timeout = kwargs.get("timeout")
+        if timeout is None:
+            raise AssertionError("tmux kill-session must pass timeout=")
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=timeout)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    tui = TmuxTUI.__new__(TmuxTUI)
+    tui.session = "tuie2e_fake"
+    with pytest.warns(RuntimeWarning, match="kill-session timed out"):
+        tui.kill()
+
+
+def test_tmux_capture_timeout_is_not_empty_pane(monkeypatch):
+    """Timed-out capture must not look like an empty pane (false-pass)."""
+
+    def fake_run(*args, **kwargs):
+        timeout = kwargs.get("timeout")
+        if timeout is None:
+            raise AssertionError("tmux capture-pane must pass timeout=")
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=timeout)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    tui = TmuxTUI.__new__(TmuxTUI)
+    tui.session = "tuie2e_fake"
+    with pytest.raises(subprocess.TimeoutExpired):
+        tui.capture()
+
+
+def test_tmux_init_kills_session_if_startup_times_out(tmp_path, monkeypatch):
+    """If new-session times out after creating the session, kill it.
+
+    Distinguishes the cleanup-success path from kill() itself timing out
+    (covered by test_tmux_kill_returns_when_tmux_blocks). A fake that times
+    out on every tmux call would only prove we *attempted* kill-session.
+    """
+    calls: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        calls.append(list(args))
+        timeout = kwargs.get("timeout")
+        if timeout is None:
+            raise AssertionError("tmux calls must pass timeout=")
+        if list(args)[:2] == ["tmux", "new-session"]:
+            raise subprocess.TimeoutExpired(cmd=args, timeout=timeout)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(subprocess.TimeoutExpired):
+            TmuxTUI(tmp_path)
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)], (
+        "kill-session succeeded; kill() must not warn"
+    )
+    assert any(c[:2] == ["tmux", "new-session"] for c in calls)
+    assert any(c[:2] == ["tmux", "kill-session"] for c in calls)
 
 
 @pytest.fixture
@@ -386,6 +872,7 @@ def assert_no_escape_garbage(pane: str) -> None:
 @pytest.mark.skipif(not TMUX, reason="tmux not available")
 @pytest.mark.timeout(120)
 class TestTmuxRealTerminal:
+    @pytest.mark.slow
     def test_renders_and_responds(self, tmux_tui):
         """The TUI starts in a real terminal, accepts input, renders response."""
         tui = tmux_tui()
@@ -398,6 +885,7 @@ class TestTmuxRealTerminal:
         assert "mock/echo" in pane
         assert "idle" in pane
 
+    @pytest.mark.slow
     def test_confirm_dialog_keys_work(self, tmux_tui, tmp_path):
         """Type a multiline tool-call prompt live (Ctrl+J for newlines); the
         dialog answers with a single keypress (regression: cooked-mode tty
@@ -419,6 +907,7 @@ class TestTmuxRealTerminal:
         assert marker.exists(), "y keypress should confirm and execute the tool"
         assert_no_escape_garbage(tui.capture())
 
+    @pytest.mark.slow
     def test_ipython_does_not_corrupt_tty(self, tmux_tui, tmp_path):
         """Regression: ipython init resets the tty to cooked/echo mode, which
         echoed typed chars and mouse reports as garbage and broke input."""
@@ -450,6 +939,7 @@ class TestTmuxRealTerminal:
 class TestTmuxInlineMode:
     """--inline: native-scrollback rendering (no alternate screen)."""
 
+    @pytest.mark.slow
     def test_inline_prints_to_scrollback(self, tmux_tui, tmp_path):
         tui = tmux_tui(extra_args="-t shell --inline")
         tui.wait_ready()
@@ -457,7 +947,7 @@ class TestTmuxInlineMode:
         tui.send_key("Enter")
         tui.wait_for("Echo: hello inline")
         # Wait for the input prompt to confirm rendering is complete.
-        tui.wait_for("Type a message")
+        tui.wait_for("Ctrl+J newline")
         # In --inline mode the response is emitted to native scrollback (above
         # the live input region). tmux capture-pane without -S only shows the
         # current 30-line visible screen, so "Echo: hello inline" can scroll
@@ -470,8 +960,32 @@ class TestTmuxInlineMode:
         # input region which contains the prompt (higher index). Use rindex so
         # we compare against the re-rendered prompt AFTER the echo, not the
         # initial startup prompt that appears earlier in the scrollback.
-        assert pane.index("Echo: hello inline") < pane.rindex("Type a message")
+        assert pane.index("Echo: hello inline") < pane.rindex("Ctrl+J newline")
 
+    @pytest.mark.slow
+    def test_inline_approval_shows_whole_command(self, tmp_path):
+        """On a full screen, neither the dialog nor the call above loses lines."""
+        command = [f"touch file{i}" for i in range(1, 13)]
+        tui = TmuxTUI(tmp_path, "-t shell --inline", size=(80, 24))
+        try:
+            tui.wait_ready()
+            for i, line in enumerate(["run this:", "```shell", *command, "```"]):
+                if i:
+                    tui.send_key("C-j")
+                tui.send(line)
+            tui.send_key("Enter")
+            tui.wait_for("Execute shell?")
+            time.sleep(0.7)  # the dialog settles
+            pane = tui.capture_scrollback()
+        finally:
+            tui.kill()
+        above, dialog = pane.rsplit("Execute shell?", 1)
+        # without its title, which names the first line, too
+        call = above[above.rindex("shell: touch file1") :].split("\n", 1)[1]
+        for part in (call, dialog):
+            assert [line for line in command if f"{line} " not in part] == [], pane
+
+    @pytest.mark.slow
     def test_inline_tool_flow(self, tmux_tui, tmp_path):
         marker = tmp_path / "inline_marker"
         tui = tmux_tui(extra_args="-t shell --inline")

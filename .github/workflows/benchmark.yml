@@ -3,8 +3,37 @@ name: Benchmark
 on:
   push:
     branches: [ master ]
+    # No `paths` on master pushes: release.yml judges only the runs on the release
+    # commit itself, and a path-filtered workflow creates no run at all, so an
+    # earlier commit's failure here would go unseen at a later docs-only HEAD.
   pull_request:
     branches: [ master ]
+    # Drafts skip this workflow; ready_for_review starts it when one is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
+    # startup/size benchmarks only depend on the Python package and its deps
+    paths:
+      - 'gptme/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'gptme.toml'
+      # files and lessons the repo's gptme.toml loads in the start/exit cycle
+      - 'README.md'
+      - 'AGENTS.md'
+      - 'docs/glossary.md'
+      - 'docs/lessons/**'
+      - 'scripts/**'
+      - 'Makefile'
+      - '.github/workflows/benchmark.yml'
+
+# Cancel a PR's older runs when it gets a new push (they're superseded).
+# Master pushes share one group without cancel-in-progress: a running master
+# run finishes, but a queued one is replaced by the newer push, so a burst of
+# merges runs once on the latest commit instead of once per commit. Test keeps
+# one group per master commit (its slow suite attributes regressions); every
+# other run (release, dispatch, schedule) gets its own group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   pull-requests: write
@@ -12,39 +41,38 @@ permissions:
 jobs:
   benchmark:
     name: Startup Benchmark
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@v7
 
-    - name: Install poetry
-      run: pipx install poetry
-
-    - name: Set up Python
-      uses: actions/setup-python@v7
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
+        version: latest-known
+        prune-cache: true
         python-version: '3.12'
-        cache: 'poetry'
 
     - name: Install dependencies
-      run: |
-        poetry install
+      run: uv sync --frozen
 
     - name: Install hyperfine
-      run: |
-        sudo apt-get install -y hyperfine
+      uses: ./.github/actions/apt-install
+      with:
+        packages: hyperfine
 
     - name: Benchmark cold startup
       id: cold
       run: |
         # Get virtualenv path so we can clear .pyc files in dependencies too
-        VENV_PATH=$(poetry env info --path)
+        VENV_PATH=$(uv run python -c "import sys, os; print(os.path.dirname(os.path.dirname(sys.executable)))")
 
         # Cold startup: --prepare clears .pyc in repo AND virtualenv, drops OS page cache
         hyperfine \
           --runs 10 \
           --prepare "find . '$VENV_PATH' -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null; sudo sh -c 'sync && echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null; true" \
           --export-json cold.json \
-          'poetry run python -c "from gptme.cli.main import main"'
+          'uv run python -c "from gptme.cli.main import main"'
 
         COLD_TIME=$(python3 -c "import json; print(f'{json.load(open(\"cold.json\"))[\"results\"][0][\"median\"]:.3f}')")
         echo "cold_time=$COLD_TIME" >> $GITHUB_OUTPUT
@@ -58,7 +86,7 @@ jobs:
           --runs 10 \
           --warmup 3 \
           --export-json warm.json \
-          'poetry run python -c "from gptme.cli.main import main"'
+          'uv run python -c "from gptme.cli.main import main"'
 
         WARM_TIME=$(python3 -c "import json; print(f'{json.load(open(\"warm.json\"))[\"results\"][0][\"median\"]:.3f}')")
         echo "warm_time=$WARM_TIME" >> $GITHUB_OUTPUT
@@ -69,7 +97,7 @@ jobs:
       run: |
         # --help renders the dynamic help (tool/command discovery) but skips
         # config/LLM/prompt init — an in-between of import-only and full cycle.
-        VENV_PATH=$(poetry env info --path)
+        VENV_PATH=$(uv run python -c "import sys, os; print(os.path.dirname(os.path.dirname(sys.executable)))")
         hyperfine \
           --runs 10 \
           --warmup 3 \
@@ -88,10 +116,9 @@ jobs:
         OPENAI_API_KEY: sk-dummy-benchmark
       run: |
         # Full cycle: config load, plugin/tool init, prompt build, /exit.
-        # Invokes the venv binary directly — `poetry run` adds substantial
-        # wrapper overhead that would drown out what we're measuring.
+        # Invokes the venv binary directly to avoid uv run wrapper overhead.
         # stdin from /dev/null so the piped-stdin grace period isn't hit.
-        VENV_PATH=$(poetry env info --path)
+        VENV_PATH=$(uv run python -c "import sys, os; print(os.path.dirname(os.path.dirname(sys.executable)))")
         hyperfine \
           --runs 10 \
           --warmup 3 \
@@ -170,3 +197,33 @@ jobs:
           echo "Performance regression detected! Please investigate."
           exit 1
         fi
+
+    - name: Benchmark headless tool turn
+      # Runs even if a startup threshold failed, so both signals are visible,
+      # but not after a setup failure (the cold step never started).
+      if: ${{ !cancelled() && steps.cold.outcome != 'skipped' }}
+      # A fresh `gptme -n` per sample against a local streaming stub: three
+      # parallel reads, a final answer and (default mode) a completion turn,
+      # plus a tool-less control. Request counts, tool results and zero egress
+      # are hard assertions; timings are reported as medians with no
+      # thresholds until runner variance is understood (#6315).
+      run: |
+        VENV_PATH=$(uv run python -c "import sys, os; print(os.path.dirname(os.path.dirname(sys.executable)))")
+        "$VENV_PATH/bin/python" scripts/bench_headless_tool_turn.py \
+          --samples 5 \
+          --timeout 30 \
+          --output headless.json \
+          --markdown "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload benchmark measurements
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: benchmark-results
+        path: |
+          cold.json
+          warm.json
+          help.json
+          cycle.json
+          headless.json
+        if-no-files-found: ignore

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import importlib
 import logging
 import os
 import re
 import stat
+import sys
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -16,7 +19,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 from .policy import POLICY_FILENAME, IndexPolicy
-from .roots import MemoryRoot, default_write_root, resolve_roots
+from .roots import (
+    MemoryLookupError,
+    MemoryRoot,
+    default_write_root,
+    resolve_roots,
+)
 from .schema import (
     TYPE_ORDER,
     MemoryEntry,
@@ -32,16 +40,40 @@ logger = logging.getLogger(__name__)
 
 INDEX_FILENAME = "MEMORY.md"
 INDEX_HEADER = "# Persistent Memory"
+# Claude Code loads only the first 200 lines of MEMORY.md into a new session.
+CC_INDEX_LINE_LIMIT = 200
 LOCK_FILENAME = ".memory.lock"
 
 
 def _preserve_mode(tmp: Path, dest: Path) -> None:
-    """Copy dest's permission bits onto tmp so ``os.replace`` does not widen access."""
+    """Copy ownership, access ACL and mode; fail closed on preservation errors."""
     try:
-        mode = stat.S_IMODE(dest.stat().st_mode)
+        original = dest.stat()
     except FileNotFoundError:
         return
-    os.chmod(tmp, mode)
+    if os.name == "posix":
+        staged = tmp.stat()
+        if (staged.st_uid, staged.st_gid) != (original.st_uid, original.st_gid):
+            # chown can clear permission bits, so do it before ACL/mode copying.
+            os.chown(tmp, original.st_uid, original.st_gid)
+    if sys.platform == "linux":
+        try:
+            acl = os.getxattr(dest, "system.posix_acl_access")
+        except OSError as exc:
+            if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+                raise
+            # A temp can inherit its directory's default ACL even when dest
+            # has none. Remove it before chmod could enable named-user access.
+            try:
+                os.removexattr(tmp, "system.posix_acl_access")
+            except OSError as remove_exc:
+                if remove_exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+                    raise
+        else:
+            # Apply the ACL before chmod: stat's group bits are the ACL mask,
+            # not the owning group's permissions. chmod alone can widen access.
+            os.setxattr(tmp, "system.posix_acl_access", acl)
+    os.chmod(tmp, stat.S_IMODE(original.st_mode))
 
 
 def _atomic_write(path: Path, text: str | bytes) -> None:
@@ -70,8 +102,13 @@ def _atomic_write(path: Path, text: str | bytes) -> None:
         raise
 
 
-def _commit_replacements(pairs: list[tuple[Path, str]]) -> None:
+def _commit_replacements(
+    pairs: list[tuple[Path, str]], *, delete: Path | None = None
+) -> None:
     """Replace each destination with staged content; restore on failure.
+
+    ``delete`` is removed last, so a file that cannot be deleted (open in
+    another program on Windows) also restores the replaced destinations.
 
     All payloads land in sibling temp files before any destination is renamed
     into place, so a disk-full error during staging leaves originals untouched.
@@ -94,6 +131,8 @@ def _commit_replacements(pairs: list[tuple[Path, str]]) -> None:
         for dest, tmp, original in staged:
             os.replace(tmp, dest)
             replaced.append((dest, original))
+        if delete is not None:
+            delete.unlink()
     except OSError:
         for _dest, tmp, _original in staged:
             tmp.unlink(missing_ok=True)
@@ -133,36 +172,27 @@ except ImportError:  # pragma: no cover - POSIX
     _msvcrt = None
 
 
-def _lock_exclusive(f) -> None:
-    """Lock ``MEMORY.md`` for in-place upserts. Unix flock only.
-
-    Windows first-save opens an empty index; byte-range locking that file is
-    unreliable, so concurrent ``save`` stays best-effort there. ``supersede``
-    serializes through ``_locked_root`` instead.
-    """
-    if _fcntl is not None:
-        _fcntl.flock(f, _fcntl.LOCK_EX)
-
-
-def _unlock(f) -> None:
-    if _fcntl is not None:
-        _fcntl.flock(f, _fcntl.LOCK_UN)
+def _fold(name: str) -> str:
+    """A name in comparison form: the same text in composed or decomposed spelling matches."""
+    return unicodedata.normalize("NFC", name).casefold()
 
 
 @contextmanager
-def _locked_root(root_path: Path):
+def _locked_root(root_path: Path, *, lock_name: str = LOCK_FILENAME):
     """Exclusive lock covering one memory root's read-validate-commit window.
 
-    ``update_index_line`` already flocks ``MEMORY.md`` for single-line upserts.
-    ``supersede`` mutates two entries plus the index and cannot use that file as
-    the lock target: ``os.replace`` of ``MEMORY.md`` would drop the flock onto
-    a replaced inode. A dedicated lock file stays put for the whole window.
+    Index updates and paired entry/index saves replace ``MEMORY.md`` atomically,
+    so it cannot be the lock target: ``os.replace`` would leave the flock on a
+    replaced inode. A dedicated lock file stays put for the whole window.
 
     Unix uses ``fcntl.flock``; Windows uses ``msvcrt.locking`` on a 1-byte
     sidecar (same pattern as ``gptme.logmanager.eventlog``).
     """
     root_path.mkdir(parents=True, exist_ok=True)
-    with open(root_path / LOCK_FILENAME, "a+b") as lock:
+    lock_path = root_path / lock_name
+    if lock_path.is_symlink():
+        raise ValueError(f"memory lock {lock_path} must not be a symlink")
+    with open(lock_path, "a+b") as lock:
         if _fcntl is not None:
             _fcntl.flock(lock, _fcntl.LOCK_EX)
         elif _msvcrt is not None:  # pragma: no cover - Windows
@@ -181,11 +211,39 @@ def _locked_root(root_path: Path):
                 _msvcrt.locking(lock.fileno(), _msvcrt.LK_UNLCK, 1)
 
 
+@contextmanager
+def _locked_legacy_index(index_path: Path):
+    """Lock the resolved target across rendering, publication and rollback.
+
+    Different roots can share an index through symlinks. Its stable sidecar,
+    rather than the replaced index inode or either root lock, serializes them.
+    Callers acquire their root lock first; this lock never acquires a root lock.
+    """
+    target = index_path.resolve()
+    with _locked_root(target.parent, lock_name=f".{target.name}.memory.lock"):
+        yield target
+
+
+def _refuse_links_out_of_project(root: MemoryRoot, *paths: Path) -> None:
+    """Fail when a checked-in link would make a change touch a file outside the project.
+
+    Changes follow a linked index, so that roots of the user's own can share one.
+    In a project the link comes with the repository.
+    """
+    if root.scope != "project":
+        return
+    project = root.path.parent.resolve()
+    for path in paths:
+        if not path.resolve().is_relative_to(project):
+            raise ValueError(f"{path} links to a file outside the project")
+
+
 def update_index_line(memory_dir: Path, entry: MemoryEntry) -> None:
     """Update a legacy pointer, or regenerate a policy-managed root's view.
 
     **Legacy root (no .memory-index.json)**: upserts a ``- [title](file) —
-    description`` pointer in ``MEMORY.md``, identical to the old behaviour.
+    description`` pointer in ``MEMORY.md`` for living entries, or removes the
+    pointer for retired entries without rewriting unrelated index prose.
 
     **Policy-managed root**: regenerates the full selected view from
     ``.memory-index.json``.  Only the explicitly selected entries appear in the
@@ -206,39 +264,131 @@ def update_index_line(memory_dir: Path, entry: MemoryEntry) -> None:
 
 
 def _upsert_index_line(memory_dir: Path, entry: MemoryEntry) -> None:
-    """Upsert one ``- [title](file) — description`` line in ``MEMORY.md``.
+    """Upsert a living entry's pointer, or remove a retired entry's pointer.
 
     This is the Claude Code convention: append a pointer line, never rewrite
     the whole index. It is what ``save`` does so a hand-curated index is never
     clobbered; full regeneration is the explicit ``index --write`` path.
 
     The file name is the key, so renaming an entry's title updates the same
-    line instead of adding a duplicate. An exclusive lock serialises
-    concurrent writers.
+    line instead of adding a duplicate. The caller holds the root lock; the
+    target sidecar also serialises roots sharing a symlinked index.
     """
-    index_path = memory_dir / INDEX_FILENAME
+    with _locked_legacy_index(memory_dir / INDEX_FILENAME) as index_path:
+        index_text = _legacy_index_text(index_path, entry)
+        if index_text is not None:
+            _atomic_write(index_path, index_text)
+
+
+def _legacy_index_text(index_path: Path, entry: MemoryEntry) -> str | None:
+    """Render one legacy pointer update without publishing it.
+
+    Callers hold the root and resolved-target locks so reading the curated index
+    and committing its replacement are serialized even when its inode changes.
+    """
+    try:
+        content = index_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if not entry.is_living:
+            return None
+        content = ""
     line = entry.index_line()
-    pattern = rf"^- \[[^\]]*\]\({re.escape(entry.filename)}\).*$"
-    with open(index_path, "a+", encoding="utf-8") as f:
-        _lock_exclusive(f)
-        try:
-            f.seek(0)
-            content = f.read()
-            if not content:
-                new_content = f"{INDEX_HEADER}\n\n{line}\n"
-            elif re.search(pattern, content, re.MULTILINE):
-                new_content = re.sub(
-                    pattern, lambda _: line, content, flags=re.MULTILINE
-                )
-            else:
-                if not content.endswith("\n"):
-                    content += "\n"
-                new_content = content + line + "\n"
-            f.seek(0)
-            f.truncate()
-            f.write(new_content)
-        finally:
-            _unlock(f)
+    if not content and entry.is_living:
+        return f"{INDEX_HEADER}\n\n{line}\n"
+    matched = False
+    updated = []
+    for old_line in content.split("\n"):
+        if _is_legacy_pointer(old_line, entry.filename):
+            matched = True
+            if entry.is_living:
+                updated.append(line)
+        else:
+            updated.append(old_line)
+    if matched or not entry.is_living:
+        return "\n".join(updated)
+    if not content.endswith("\n"):
+        content += "\n"
+    lines = content.split("\n")[:-1]
+    if len(lines) < CC_INDEX_LINE_LIMIT:
+        return content + line + "\n"
+    # Appending would put the pointer past Claude Code's always-on window, so a
+    # new memory would be invisible to the next CC session. Insert it at the top
+    # of the first pointer list instead (or after the title when no pointer is
+    # inside the window). Existing lines keep their order.
+    position = next(
+        (
+            i
+            for i, old_line in enumerate(lines[: CC_INDEX_LINE_LIMIT - 1])
+            if _is_legacy_pointer(old_line, None)
+        ),
+        min(2, len(lines)),
+    )
+    logger.info(
+        "MEMORY.md has %d lines; inserted %s at line %d so Claude Code still loads it",
+        len(lines),
+        entry.filename,
+        position + 1,
+    )
+    lines.insert(position, line)
+    return "\n".join(lines) + "\n"
+
+
+def _is_legacy_pointer(line: str, filename: str | None) -> bool:
+    """Match the leading pointer in linear time, including nested title brackets.
+
+    ``filename=None`` matches a pointer to a local entry filename, not a
+    checklist item or a link to a URL or another directory.
+    """
+    if not line.startswith("- ["):
+        return False
+    depth = 1
+    escaped = False
+    has_escape = False
+    for pos in range(3, len(line)):
+        char = line[pos]
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            has_escape = True
+            continue
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                # Stop at the outer title boundary; description links are not keys.
+                if filename is None and not has_escape:
+                    if not line.startswith("(", pos + 1):
+                        return False
+                    destination, separator, _ = line[pos + 2 :].partition(")")
+                    return bool(separator) and _is_memory_filename(destination)
+                if not has_escape and line.startswith("(", pos + 1):
+                    return line.startswith(f"({filename})", pos + 1)
+                break
+    # index_line() writes raw titles, including unmatched or mixed escaped
+    # brackets. Recover only an unambiguous destination at a record boundary.
+    # A separator in the title/description can create multiple candidates; leave
+    # those lines alone rather than overwrite another memory's pointer.
+    candidates = []
+    for fragment in line.split("](")[1:]:
+        destination, separator, _ = fragment.partition(") — ")
+        if separator:
+            candidates.append(destination)
+    if filename is None:
+        return len(candidates) == 1 and _is_memory_filename(candidates[0])
+    return candidates == [filename]
+
+
+def _is_memory_filename(destination: str) -> bool:
+    """Entry pointers name sibling Markdown files, not paths or URLs."""
+    return re.fullmatch(r"[^/\\:?#()\s]+\.md", destination) is not None
+
+
+def _is_typed_path(wanted: str) -> bool:
+    """Whether ``wanted`` is written as a path; "/" counts on Windows too."""
+    return "/" in wanted or os.sep in wanted or wanted.startswith("~")
 
 
 class MemoryStore:
@@ -263,7 +413,9 @@ class MemoryStore:
             if r.scope == scope:
                 return r
         available = ", ".join(r.scope for r in self.roots) or "none"
-        raise KeyError(f"no memory root for scope {scope!r} (available: {available})")
+        raise MemoryLookupError(
+            f"no memory root for scope {scope!r} (available: {available})"
+        )
 
     def _entries_from_roots(
         self, roots: Iterable[MemoryRoot], *, deduplicate: bool = True
@@ -275,6 +427,12 @@ class MemoryStore:
                 continue
             for path in sorted(r.path.glob("*.md")):
                 if is_index_file(path):
+                    continue
+                # A project entry that is a symlink out of the root would read
+                # an arbitrary file into the prompt.
+                if r.scope == "project" and not path.resolve().is_relative_to(
+                    r.path.resolve()
+                ):
                     continue
                 try:
                     entry = parse_entry(path, scope=r.scope)
@@ -322,19 +480,45 @@ class MemoryStore:
         return self._entries_from_roots([root], deduplicate=not has_policy)
 
     def get(self, name: str, scope: str | None = None) -> MemoryEntry | None:
+        """The first entry whose name, slug or file stem matches ``name``, or None."""
         wanted = {name, slugify(name)}
         for e in self.entries(scope=scope):
             if e.name in wanted or e.path is not None and e.path.stem in wanted:
+                return e
+        # The name as typed: an older gptme kept only its ASCII letters.
+        typed = _fold(name.strip())
+        for e in self.entries(scope=scope):
+            if _fold(str(e.metadata.get("source_name") or "")) == typed != "":
                 return e
         return None
 
     # -- writes ------------------------------------------------------------
 
+    def _existing_path(self, root: MemoryRoot, name: str, path: Path) -> Path:
+        """The file an older gptme wrote for ``name`` when ``path`` is not there."""
+        if path.exists():
+            return path
+        folded = _fold(name)
+        matches = [
+            e
+            for e in self._entries_from_roots([root], deduplicate=False)
+            if e.path is not None
+            and _fold(str(e.metadata.get("source_name") or "")) == folded
+        ]
+        return matches[0].path if len(matches) == 1 and matches[0].path else path
+
+    def destination(self, name: str, scope: str | None = None) -> Path:
+        """The file a save of ``name`` writes, so a prompt can name the real one."""
+        root = self.root(scope)
+        return self._existing_path(
+            root, name.strip(), root.path / f"{slugify(name)}.md"
+        )
+
     def save(
         self,
         name: str,
         description: str,
-        body: str = "",
+        body: str | None = None,
         *,
         type: str | None = None,
         scope: str | None = None,
@@ -346,14 +530,19 @@ class MemoryStore:
 
         A policy-managed root regenerates its selected view within the stored
         budget, committing entry and index together. New entries remain available
-        to recall but are not selected automatically. Legacy roots upsert a line.
+        to recall but are not selected automatically. Legacy roots upsert living
+        pointers and remove retired pointers, preserving unrelated index prose
+        and committing the curated index and the entry together as well.
 
-        The root lock serialises this write against concurrent ``supersede`` calls.
-        ``supersede`` replaces ``MEMORY.md`` via ``os.replace``, which would drop
-        a POSIX flock held on the old inode by a concurrent ``update_index_line``.
-        Acquiring ``_locked_root`` here prevents that interleaving.
+        The root lock serialises this write against concurrent ``supersede`` and
+        ``update_index_line`` calls. It stays valid across index inode replacement.
         """
+        requested_name = name.strip()
         slug = slugify(name)
+        if not any(c.isalnum() for c in name):
+            raise ValueError(
+                f"memory name {name!r} has no letters or digits; choose another name"
+            )
         if slug.upper().startswith("MEMORY"):
             raise ValueError(
                 f"memory name {name!r} is reserved for memory indexes; "
@@ -362,27 +551,49 @@ class MemoryStore:
         root = self.root(scope)
         root.path.mkdir(parents=True, exist_ok=True)
         path = root.path / f"{slug}.md"
+        _refuse_links_out_of_project(root, path, self.index_path(scope))
         with _locked_root(root.path):
             policy = IndexPolicy.read(root.path)
-            previous = (
-                parse_entry(path, scope=root.scope, strict=True)
-                if path.exists()
-                else MemoryEntry(name=slug, path=path, scope=root.scope)
-            )
+            path = self._existing_path(root, requested_name, path)
+            if path.exists():
+                previous = parse_entry(path, scope=root.scope, strict=True)
+                existing_source = previous.metadata.get("source_name")
+                # Allow updating via:
+                # 1. the explicit canonical filename stem (requested_name == slug), or
+                # 2. the same original name (case-insensitively, so case-only updates work).
+                # Entries without a recorded source_name default to their canonical slug.
+                effective_source = str(existing_source or slug)
+                if requested_name != slug and _fold(requested_name) != _fold(
+                    effective_source
+                ):
+                    raise ValueError(
+                        f"memory slug {slug!r} already exists for {effective_source!r}; "
+                        f"cannot overwrite with distinct name {requested_name!r} "
+                        f"(update it via {slug!r})"
+                    )
+            else:
+                previous = MemoryEntry(name=slug, path=path, scope=root.scope)
+            merged_metadata = {**previous.metadata, **(metadata or {})}
+            if requested_name != slug:
+                merged_metadata.setdefault("source_name", requested_name)
             entry = replace(
                 previous,
                 description=description.strip(),
-                body=body,
+                body=body if body is not None else previous.body,
                 type=type if type is not None else previous.type,
                 title=title if title is not None else previous.title,
-                metadata={**previous.metadata, **(metadata or {})},
+                metadata=merged_metadata,
                 keywords=keywords if keywords is not None else previous.keywords,
             )
             text = entry.to_markdown()
             entry = entry_from_text(text, path=path, scope=root.scope, strict=True)
             if policy is None:
-                _atomic_write(path, text)
-                _upsert_index_line(root.path, entry)
+                with _locked_legacy_index(self.index_path(scope)) as index_path:
+                    index_text = _legacy_index_text(index_path, entry)
+                    replacements = [(path, text)]
+                    if index_text is not None:
+                        replacements.append((index_path, index_text))
+                    _commit_replacements(replacements)
             else:
                 entries = [e for e in self.index_entries(scope) if e.path != path]
                 entries.append(entry)
@@ -410,17 +621,21 @@ class MemoryStore:
             old = self.get(old_name, scope=root.scope)
             new = self.get(new_name, scope=root.scope)
             if old is None:
-                raise KeyError(f"no memory entry named {old_name!r} in {root.scope}")
+                raise MemoryLookupError(
+                    f"no memory entry named {old_name!r} in {root.scope}"
+                )
             if new is None:
-                raise KeyError(f"no memory entry named {new_name!r} in {root.scope}")
+                raise MemoryLookupError(
+                    f"no memory entry named {new_name!r} in {root.scope}"
+                )
             # Reject cross-root supersession: both entries must live in the locked root.
             assert old.path is not None and new.path is not None
             if old.path.parent != root.path:
-                raise KeyError(
+                raise MemoryLookupError(
                     f"entry {old_name!r} lives in {old.path.parent}, not the locked root {root.path}"
                 )
             if new.path.parent != root.path:
-                raise KeyError(
+                raise MemoryLookupError(
                     f"entry {new_name!r} lives in {new.path.parent}, not the locked root {root.path}"
                 )
             if old.path == new.path:
@@ -474,6 +689,106 @@ class MemoryStore:
             replacements.append((self.index_path(root.scope), index_text))
             _commit_replacements(replacements)
             return old, new
+
+    def find_exact(self, name: str, *, scope: str | None = None) -> MemoryEntry:
+        """The one entry ``name`` stands for, for changes that can't be undone.
+
+        Unlike :meth:`get`, a name that only shares its slug with an entry does
+        not match ("C# tips" is not "C++ tips"), and a name that several files
+        use is refused. The path of the file always works as ``name``, its file
+        name too when only one root has it.
+        """
+        if scope is not None:
+            self.root(scope)  # an unknown scope is an error, not "not found"
+        wanted = name.strip()
+        wanted_folded = _fold(wanted)
+        # A typed path may be relative or start with "~"; entry paths are absolute.
+        as_path = None
+        if _is_typed_path(wanted):
+            as_path = os.path.realpath(os.path.expanduser(wanted))
+        found: list[MemoryEntry] = []
+        roots = [r for r in self.roots if scope in (None, r.scope)]
+        for e in self._entries_from_roots(roots, deduplicate=False):
+            source = str(e.metadata.get("source_name") or "")
+            if (
+                wanted_folded == _fold(e.name)
+                or (
+                    e.path is not None
+                    and (
+                        wanted in (e.path.stem, e.path.name, str(e.path))
+                        or (as_path is not None and os.path.realpath(e.path) == as_path)
+                    )
+                )
+                or (wanted_folded and wanted_folded == _fold(source))
+            ):
+                found.append(e)
+        if len(found) > 1:
+            where = ", ".join(f"{e.path} ({e.scope})" for e in found)
+            raise ValueError(
+                f"{name!r} names {len(found)} memories, "
+                f"pass the path of one instead: {where}"
+            )
+        if not found:
+            similar = self.get(name, scope=scope)
+            hint = f"; did you mean {similar.name!r}?" if similar else ""
+            raise ValueError(f"no memory entry named {name!r}{hint}")
+        return found[0]
+
+    def delete(self, entry: MemoryEntry) -> None:
+        """Remove an entry's file, its index line and its place in the policy.
+
+        ``entry`` is what the user was shown: a file that changed since then is
+        left alone. An entry that replaced others stays until those are deleted:
+        without it they would point nowhere, and their outdated text would look
+        current.
+        """
+        path = entry.path
+        root = next((r for r in self.roots if path and r.path == path.parent), None)
+        if path is None or root is None:
+            raise ValueError(f"memory {entry.name!r} is not in this store")
+        _refuse_links_out_of_project(root, root.path / INDEX_FILENAME)
+        with _locked_root(root.path):
+            entries = self._entries_from_roots([root], deduplicate=False)
+            if entry not in entries:
+                raise ValueError(
+                    f"{path} changed since it was read, nothing deleted; try again"
+                )
+            others = [e for e in entries if e.path != path]
+            twins = [e for e in others if e.name == entry.name]
+            replaced = [e.name for e in others if e.superseded_by == entry.name]
+            # A file of the same name takes over only if it lists what this one replaced.
+            if replaced and not any(set(replaced) <= set(e.supersedes) for e in twins):
+                raise ValueError(
+                    f"{entry.name!r} replaced {', '.join(map(repr, replaced))}; "
+                    "delete the replaced memory first"
+                )
+            replacements: list[tuple[Path, str]] = []
+            for i, other in enumerate(others):
+                if entry.name not in other.supersedes or other.path is None:
+                    continue
+                # The claim stays only if a remaining namesake points back to it.
+                if any(t.superseded_by == other.name for t in twins):
+                    continue
+                other = parse_entry(other.path, scope=root.scope, strict=True)
+                kept = [n for n in other.supersedes if n != entry.name]
+                others[i] = other = replace(other, supersedes=kept)
+                assert other.path is not None
+                replacements.append((other.path, other.to_markdown()))
+            policy = IndexPolicy.read(root.path)
+            if policy is None:
+                with _locked_legacy_index(root.path / INDEX_FILENAME) as index_path:
+                    index_text = _legacy_index_text(
+                        index_path, replace(entry, status="historical")
+                    )
+                    if index_text is not None:
+                        replacements.append((index_path, index_text))
+                    _commit_replacements(replacements, delete=path)
+            else:
+                policy = policy.without(path.name)
+                replacements.append((root.path / POLICY_FILENAME, policy.to_json()))
+                index_text = self._render_with_policy(others, policy)
+                replacements.append((root.path / INDEX_FILENAME, index_text))
+                _commit_replacements(replacements, delete=path)
 
     def audit(self, *, scope: str | None = None) -> list[AuditIssue]:
         """Return parse and supersession consistency issues for one root."""

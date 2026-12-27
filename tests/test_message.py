@@ -1,3 +1,4 @@
+import io
 import json
 from datetime import datetime, timezone
 from io import StringIO
@@ -128,6 +129,47 @@ def test_format_msgs_oneline_escapes_rich_markup():
     # Verify no Rich markup interpretation error
 
 
+def test_format_oneline_short_message_has_no_ellipsis(monkeypatch):
+    """A short message that fits is shown verbatim, not marked as truncated."""
+    from os import terminal_size
+
+    from gptme.message import Message
+
+    monkeypatch.setattr(
+        "shutil.get_terminal_size", lambda *args, **kwargs: terminal_size((200, 24))
+    )
+    assert Message("user", "second turn").format(max_length=100) == "User: second turn"
+    assert Message("assistant", "done").format(max_length=100) == "Assistant: done"
+
+
+def test_format_oneline_truncation_ellipsis_not_doubled(monkeypatch):
+    """Truncating at the first newline adds exactly one ellipsis."""
+    from os import terminal_size
+
+    from gptme.message import Message
+
+    monkeypatch.setattr(
+        "shutil.get_terminal_size", lambda *args, **kwargs: terminal_size((200, 24))
+    )
+    out = Message("assistant", "Hi there\n```python\nprint(1)\n```").format(
+        max_length=100
+    )
+    assert out == "Assistant: Hi there..."
+
+
+def test_format_oneline_unbreakable_long_word_still_truncated(monkeypatch):
+    """A single word longer than the terminal width falls back to a hard cut."""
+    from os import terminal_size
+
+    from gptme.message import Message, format_msgs
+
+    monkeypatch.setattr(
+        "shutil.get_terminal_size", lambda *args, **kwargs: terminal_size((40, 24))
+    )
+    out = format_msgs([Message("user", "x" * 500)], oneline=True)[0]
+    assert out == f"User: {'x' * 36}..."
+
+
 def test_format_msgs_oneline_no_highlight_preserves_path_like_bracket():
     """Oneline plaintext formatting must preserve path-like brackets verbatim."""
     from gptme.message import Message, format_msgs
@@ -176,15 +218,78 @@ def test_print_msg_highlight_path_like_bracket_is_escaped(monkeypatch):
     assert mock_console.print.call_args.kwargs == {"markup": True, "emoji": False}
 
 
-def test_format_msgs_preserves_codeblocks():
-    """Test that code blocks are not escaped (for syntax highlighting)."""
-    from gptme.message import Message, format_msgs
+@pytest.mark.parametrize(
+    ("lang", "code"),
+    [
+        ("python", "[1, 2, 3]"),
+        ("python", r're.compile(r"\[a-z]+\[/0-9]")'),
+        ("stdout", r"regex: \[a-z]+ and \[red]RED\[/red]"),
+        ("stdout", r"\[0-9] \[A-Z] \\[red] \["),
+        ("stdout", r"\[link=https://example.org/]visit\[/link]"),
+        ("stdout", "[bold]literal[/bold]\\"),
+        (r"save C:\new\[0]", "x = 1"),
+        (r"txt \[0-9]", "plain"),
+    ],
+)
+def test_print_msg_highlight_preserves_codeblocks(
+    monkeypatch: pytest.MonkeyPatch, lang: str, code: str
+) -> None:
+    """Print literal code through Rich while still styling the fence label."""
+    from rich.console import Console
+    from rich.text import Text
 
-    msg = Message("user", "```python\n[1, 2, 3]\n```")
+    from gptme.message import print_msg
 
-    outputs = format_msgs([msg], highlight=True)
-    assert len(outputs) == 1
-    # Code blocks should still work with syntax highlighting
+    # The link fits before escaping, but not if escapes are added before Syntax.
+    monkeypatch.setenv("COLUMNS", "42")
+
+    captured = StringIO()
+    console = Console(file=captured, force_terminal=True, no_color=False, width=120)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("gptme.message.console", console)
+
+    block = f"```{lang}\n{code}\n```"
+    assert print_msg(Message("system", block), highlight=True) == 1
+    rendered = Text.from_ansi(captured.getvalue())
+    assert block in rendered.plain
+    assert rendered.get_style_at_offset(console, rendered.plain.index(lang)).underline
+
+
+@pytest.mark.parametrize("oneline", [False, True])
+@pytest.mark.parametrize(
+    "text",
+    [
+        r"C:\new\[0]",
+        r"\[0-9] \[A-Z] \\[red] \[",
+        r"keep \[red]tags\[/red] literal",
+        "[bold]literal[/bold]",
+        "save to C:\\",
+    ],
+)
+def test_print_msg_highlight_preserves_prose(
+    monkeypatch: pytest.MonkeyPatch, text: str, oneline: bool
+) -> None:
+    """Replayed prose must equal the stored text, backslashes included."""
+    from rich.console import Console
+    from rich.text import Text
+
+    from gptme.message import print_msg
+
+    # One-line mode shortens to the terminal width, which is not the console's.
+    monkeypatch.setenv("COLUMNS", "200")
+    captured = StringIO()
+    console = Console(file=captured, force_terminal=True, no_color=False, width=200)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("gptme.message.console", console)
+
+    print_msg(Message("assistant", f"see {text} here"), oneline=oneline, highlight=True)
+    assert f"see {text} here" in Text.from_ansi(captured.getvalue()).plain
+
+    # Also when the text ends the message.
+    captured.truncate(0)
+    captured.seek(0)
+    print_msg(Message("assistant", f"see {text}"), oneline=oneline, highlight=True)
+    assert Text.from_ansi(captured.getvalue()).plain.rstrip().endswith(f"see {text}")
 
 
 def test_format_msgs_strips_think_sig():
@@ -375,6 +480,19 @@ def test_native_save_keeps_path_argument_and_projects_content():
     assert "def x():" in display
     assert '"content":' not in display
     assert msg.content == raw
+
+
+@pytest.mark.parametrize(("tool", "key"), [("patch", "patch"), ("morph", "edit")])
+def test_native_edit_is_shown_as_lines_of_code(tool, key):
+    """An edit reads as code, not as one JSON string with escaped newlines."""
+    from gptme.message import format_msgs
+
+    edit = "\n".join(f'step_{i} = "{i}"' for i in range(400))
+    raw = f"@{tool}(call_edit): " + json.dumps({"path": "steps.py", key: edit})
+    rendered = format_msgs([Message("assistant", raw)], echo_limits=True)[0]
+
+    assert 'arguments: {"path": "steps.py"}' in rendered
+    assert edit in rendered
 
 
 def test_native_read_without_body_uses_json_fallback():
@@ -924,6 +1042,43 @@ def test_message_metadata_reasoning_fields_roundtrip():
     assert restored.metadata["usage"]["reasoning_tokens"] == 25
 
 
+@pytest.mark.parametrize("wire_format", ["jsonl", "toml"])
+def test_message_opaque_metadata_roundtrip(tmp_path: Path, wire_format: str) -> None:
+    """Opaque metadata retains nested and unknown fields across persistence."""
+    from gptme.logmanager import Log
+    from gptme.message import MessageMetadata
+
+    metadata: MessageMetadata = {
+        "voice_call": {
+            "call_sid": "CA_test",
+            "duration_seconds": 1.5,
+            "future_field": {"enabled": True, "channels": [1, 2]},
+        },
+        "panel_hints": [
+            {
+                "id": "panel_test",
+                "kind": "iframe",
+                "bootstrap": {"options": {"enabled": True, "labels": ["one"]}},
+            }
+        ],
+        "anthropic_compaction_block": {
+            "type": "compaction",
+            "signature": "opaque-signature",
+            "future_provider_field": {"items": [{"id": 1}]},
+        },
+    }
+    message = Message("assistant", "Saved metadata", metadata=metadata)
+
+    if wire_format == "jsonl":
+        logfile = tmp_path / "metadata.jsonl"
+        Log([message]).write_jsonl(logfile)
+        restored = Log.read_jsonl(logfile).messages[0]
+    else:
+        restored = Message.from_toml(message.to_toml())
+
+    assert restored.metadata == metadata
+
+
 def test_message_metadata_migration_nests_reasoning_tokens():
     from gptme.message import _migrate_metadata
 
@@ -932,3 +1087,548 @@ def test_message_metadata_migration_nests_reasoning_tokens():
     )
     assert migrated["usage"] == {"output_tokens": 40, "reasoning_tokens": 25}
     assert "reasoning_tokens" not in migrated
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        'Text\n@shell(call_1): {"command": "printf \\\n"}',
+        "Text\n@shell(call_1): "
+        + json.dumps(
+            {
+                "command": "printf '<think>keep</think>'\n<!-- think-sig: literal\nvalue -->"
+            }
+        ),
+        r"literal \n and \\n plus \t and C:\new\notes",
+    ],
+)
+def test_toml_preserves_literal_backslashes_and_real_newlines(content: str) -> None:
+    """Escaped JSON newlines are data, not TOML line-continuation markers."""
+    msg = Message("assistant", content)
+    assert Message.from_toml(msg.to_toml()).content == content
+    assert toml_to_msgs(msgs_to_toml([msg]))[0].content == content
+
+
+def test_toml_roundtrip_metadata_non_string_scalars():
+    """Boolean and ``None`` metadata must serialize to valid TOML.
+
+    Metadata reaches the TOML editor with booleans (``chat.py`` writes
+    ``max_steps_stop: True`` when ``GPTME_MAX_STEPS`` ends a turn, the checkpoint
+    hook writes ``compaction_checkpoint_needs_continuation``) and with ``None``
+    (``PanelHint`` fields are typed ``str | None``). ``str()`` renders those as
+    the Python literals ``True``/``False``/``None``, which TOML cannot parse, so
+    ``/edit`` rejected the file it had just generated and re-opened the editor on
+    "Failed to parse TOML" forever.
+
+    Only declared ``MessageMetadata`` keys are used (both producers above write
+    them), so the test doubles as a check against the declared schema.
+    """
+    msg = Message(
+        "system",
+        "max steps reached",
+        metadata={
+            "max_steps_stop": True,
+            "compaction_checkpoint_needs_continuation": False,
+            "panel_hints": [{"id": "p1", "src": "/panel", "status_message": None}],
+        },
+    )
+
+    toml_str = msgs_to_toml([msg])
+    # Baseline: tomlkit raises UnexpectedCharError on "True"/"False"/"None".
+    restored = toml_to_msgs(toml_str)[0]
+
+    assert '"max_steps_stop" = true' in toml_str
+    assert '"compaction_checkpoint_needs_continuation" = false' in toml_str
+    assert "None" not in toml_str
+    assert restored.metadata is not None
+    assert restored.metadata["max_steps_stop"] is True
+    assert restored.metadata["compaction_checkpoint_needs_continuation"] is False
+    # TOML has no null literal: the key is dropped, which reads back as None.
+    assert restored.metadata["panel_hints"] == [{"id": "p1", "src": "/panel"}]
+
+
+def test_toml_roundtrip_bool_inside_metadata_array():
+    """A boolean inside a metadata array must stay a JSON/TOML-safe bool.
+
+    tomlkit cannot subclass ``bool``, so array members remain ``tomlkit.Bool``
+    after a shallow ``dict(table)``. That breaks ``/edit``: ``json.dumps``
+    raises, and ``str(Bool)`` writes invalid TOML ``True``.
+    """
+    msg = Message(
+        "assistant",
+        "ok",
+        metadata={
+            "panel_hints": [
+                {
+                    "id": "p",
+                    "kind": "live_app",
+                    "bootstrap": {"features": [True, False]},
+                }
+            ]
+        },
+    )
+
+    toml_str = msgs_to_toml([msg])
+    restored = toml_to_msgs(toml_str)[0]
+    expected_hints = [
+        {
+            "id": "p",
+            "kind": "live_app",
+            "bootstrap": {"features": [True, False]},
+        }
+    ]
+
+    assert restored.metadata is not None
+    assert restored.metadata["panel_hints"] == expected_hints
+    assert "True" not in toml_str
+    assert "False" not in toml_str
+    payload = json.loads(json.dumps(restored.to_dict()))
+    assert payload["metadata"]["panel_hints"][0]["bootstrap"]["features"] == [
+        True,
+        False,
+    ]
+    again = toml_to_msgs(msgs_to_toml([restored]))[0]
+    assert again.metadata is not None
+    assert again.metadata["panel_hints"] == expected_hints
+
+
+def test_msgs_to_toml_roundtrip_preserves_ephemeral_ttl():
+    """A whole-file round-trip keeps ephemeral_ttl, which /edit relies on.
+
+    ``msgs_to_toml``/``toml_to_msgs`` are the pair behind ``/edit``: the editor
+    gets every message, parses the result back and replaces the log. Dropping
+    the ttl there would silently stop ephemeral messages (thinking blocks) from
+    being pruned later.
+    """
+    ts = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    msgs = [
+        Message("user", "hello", timestamp=ts),
+        Message("assistant", "thinking out loud", timestamp=ts, ephemeral_ttl=2),
+    ]
+
+    toml_str = msgs_to_toml(msgs)
+    assert "ephemeral_ttl = 2" in toml_str
+
+    restored = toml_to_msgs(toml_str)
+
+    assert [m.ephemeral_ttl for m in restored] == [None, 2]
+
+
+def test_msgs_to_toml_keeps_literal_message_header_in_content():
+    """A message that mentions ``[message]`` must come back unchanged.
+
+    ``msgs_to_toml`` renames the per-message table header from ``[message]`` to
+    ``[[messages]]``.  Replacing every occurrence also rewrote the same text
+    inside the content, so a conversation about this format lost the thing it
+    was describing.
+    """
+    content = "The single form is [message] and the list form is [[messages]]."
+    msgs = [Message("user", content)]
+
+    toml_str = msgs_to_toml(msgs)
+
+    assert toml_str.startswith("[[messages]]")
+    assert toml_to_msgs(toml_str)[0].content == content
+
+
+@pytest.mark.parametrize("cost", [1.23456e-05, 3e-07, 0.1 + 0.2, 1e20])
+def test_toml_roundtrip_preserves_float_metadata_precision(cost: float) -> None:
+    """Metadata floats such as per-message cost survive a TOML round trip exactly.
+
+    Fixed-point formatting truncated cheap-model costs to 1.2e-05 or 0.0 on every
+    `/edit` save.
+    """
+    msg = Message("assistant", "x", metadata={"cost": cost})
+    restored = toml_to_msgs(msgs_to_toml([msg]))[0]
+    assert restored.metadata is not None
+    assert restored.metadata["cost"] == cost
+
+
+def test_toml_roundtrip_escapes_call_id_and_metadata_keys() -> None:
+    """call_id and inline-table keys are escaped like every other TOML string."""
+    msg = Message(
+        "assistant",
+        "x",
+        call_id='call"1\\x',
+        metadata={
+            "voice_call": {'he said "hi"': 1},
+            "thought_signatures": {"C:\\x": "s"},
+        },
+    )
+    restored = Message.from_toml(msg.to_toml())
+    assert restored.call_id == msg.call_id
+    assert restored.metadata == msg.metadata
+
+
+@pytest.mark.parametrize(
+    "langtag", ["save app/[id]/page.tsx", "txt [bold]", "python [/x]", "save C:\\x\\"]
+)
+def test_format_highlight_shows_codeblock_langtag_verbatim(langtag: str) -> None:
+    """A code block's info string is not interpreted as Rich markup."""
+    from gptme.message import format_msgs
+    from gptme.util.rich_text import rich_to_str
+
+    msg = Message("user", f"see:\n```{langtag}\nprint(1)\n```\n")
+    rendered = format_msgs([msg], highlight=True)[0]
+    # Match the whole label line: a trailing backslash must not be doubled.
+    assert f"```{langtag}\n" in rich_to_str(rendered, width=120)
+
+
+@pytest.mark.parametrize("prefix", ["\n", "\n\n", "\r\n", " \n\t\n", "  \r\n\n"])
+def test_format_max_length_skips_leading_blank_lines(monkeypatch, prefix: str) -> None:
+    """A message starting with blank lines still shows its first line of text."""
+    from os import terminal_size
+
+    monkeypatch.setattr(
+        "shutil.get_terminal_size", lambda *args, **kwargs: terminal_size((200, 24))
+    )
+    msg = Message("user", f"{prefix}Please fix the login bug in auth.py")
+    assert "Please fix the login bug" in msg.format(max_length=100)
+
+
+@pytest.mark.parametrize(
+    "content", ["\n", "\n\n", " \n\t\n", "\r\n", " \n  ", "\n\n ", "\r\n\t"]
+)
+def test_format_max_length_all_blank_keeps_sender(monkeypatch, content: str) -> None:
+    """An all-blank message still previews as its sender plus a placeholder."""
+    from os import terminal_size
+
+    monkeypatch.setattr(
+        "shutil.get_terminal_size", lambda *args, **kwargs: terminal_size((200, 24))
+    )
+    preview = Message("assistant", content).format(max_length=100)
+    assert preview.startswith("Assistant:")
+    assert preview.endswith("...")
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("a<!-- think-sig: S1 -->\n  b", "ab"),
+        ("<!--think-sig: x\ny-->z<!-- think-sig: w -->", "z"),
+        ("keep <!-- other --> comment", "keep <!-- other --> comment"),
+        # an opener with no closer is left untouched
+        ("a<!-- think-sig: S1 --> b <!-- think-sig: tail", "ab <!-- think-sig: tail"),
+    ],
+)
+def test_strip_think_sig_cases(content: str, expected: str) -> None:
+    from gptme.message import _strip_think_sig
+
+    assert _strip_think_sig(content) == expected
+
+
+def test_strip_think_sig_unterminated_openers_are_linear() -> None:
+    """Pasted text with many ``<!-- think-sig:`` openers and no closer
+    (240 KB took ~10 s with the lazy regex)."""
+    import time
+
+    from gptme.message import _strip_think_sig
+
+    content = "<!-- think-sig:" * 20000
+    start = time.perf_counter()
+    assert _strip_think_sig(content) == content
+    assert time.perf_counter() - start < 2.0
+
+
+@pytest.mark.parametrize("projection", [False, True])
+@pytest.mark.timeout(3)
+def test_print_msg_bounds_large_console_echo(monkeypatch, projection: bool) -> None:
+    """Clip before formatting/highlighting, without changing stored content."""
+    from rich.console import Console
+
+    from gptme.message import print_msg
+
+    content = "x" * 300_000
+    msg = Message(
+        "user",
+        "stored content" if projection else content,
+        terminal_display_content=content if projection else None,
+    )
+    original = msg.to_dict()
+    captured = StringIO()
+    monkeypatch.setattr("gptme.message.console", Console(file=captured, width=120))
+    assert print_msg(msg) == 1
+    output = captured.getvalue()
+    assert len(output) < 10_000
+    assert "more chars]" in output
+    assert msg.to_dict() == original
+    assert msg.terminal_display_content == (content if projection else None)
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["hello world\n" * 100, "x" * 4096, "", "```python\nprint('hello')\n```"],
+)
+def test_echo_clipping_preserves_normal_content(content: str) -> None:
+    from gptme.message import _clip_for_echo
+
+    assert _clip_for_echo(content) == content
+
+
+@pytest.mark.parametrize("content", ["x" * 200_001, "x\n" * 150_000, "x" * 4097 + "\n"])
+def test_echo_clipping_respects_total_budget(content: str) -> None:
+    from gptme.message import _clip_for_echo
+
+    clipped = _clip_for_echo(content)
+    assert len(clipped) <= 200_000
+    assert "... [" in clipped
+
+
+@pytest.mark.parametrize("repeats", [100_000, 150_000])
+def test_echo_clipping_ignores_empty_assistant_tail(repeats: int) -> None:
+    from gptme.message import _ECHO_MAX_CHARS, _ECHO_TRUNCATED, format_msgs
+
+    content = "x\n" * repeats
+    output = format_msgs([Message("assistant", content)], echo_limits=True)[0]
+    body = output.removeprefix("Assistant: \n")
+    assert len(body) <= _ECHO_MAX_CHARS
+    assert body.count(_ECHO_TRUNCATED) == (repeats > 100_000)
+
+
+@pytest.mark.parametrize("budget", range(35))
+def test_echo_clipping_skips_notice_that_cannot_fit(budget: int) -> None:
+    from gptme.message import _clip_for_echo
+
+    assert _clip_for_echo("x" * 50, max_chars=budget) == ""
+    assert _clip_for_echo("x" * budget, max_chars=budget) == "x" * budget
+
+
+def test_print_msg_large_json_is_not_clipped(capsys, monkeypatch) -> None:
+    from gptme.message import print_msg
+
+    monkeypatch.setattr("gptme.message.is_output_json", lambda: True)
+    content = "x" * 300_000
+    assert print_msg(Message("user", content, terminal_display_content="preview")) == 1
+    assert json.loads(capsys.readouterr().out)["content"] == content
+
+
+def test_echo_clipping_does_not_claim_exact_count_for_partial_line() -> None:
+    from gptme.message import _clip_for_echo
+
+    assert "[904 more chars]" in _clip_for_echo("x" * 5000)
+    clipped = _clip_for_echo("x" * 300_000)
+    assert "[at least 195904 more chars]" in clipped
+    assert "output truncated for display" in clipped
+
+
+@pytest.mark.parametrize("projection", [False, True])
+def test_print_msg_projects_long_native_call_before_clipping(monkeypatch, projection):
+    from rich.console import Console
+
+    from gptme.message import print_msg
+
+    code = "value = 123\n" * 500
+    raw = "@ipython(call_long): " + json.dumps({"code": code})
+    msg = Message(
+        "assistant",
+        "stored" if projection else raw,
+        terminal_display_content=raw if projection else None,
+    )
+    original = msg.to_dict()
+    captured = StringIO()
+    monkeypatch.setattr("gptme.message.console", Console(file=captured, width=120))
+    print_msg(msg, highlight=False)
+    output = captured.getvalue()
+    assert code.rstrip() in output
+    assert '"code":' not in output
+    assert msg.to_dict() == original
+
+
+@pytest.mark.parametrize("signature", ["s" * 5000, "s" * 210_000])
+def test_print_msg_strips_signature_before_clipping(monkeypatch, signature):
+    from rich.console import Console
+
+    from gptme.message import print_msg
+
+    captured = StringIO()
+    monkeypatch.setattr("gptme.message.console", Console(file=captured, width=120))
+    print_msg(Message("assistant", f"Before<!-- think-sig:{signature}-->After"))
+    output = captured.getvalue()
+    assert "BeforeAfter" in output
+    assert "think-sig" not in output
+    assert "sss" not in output
+
+
+@pytest.mark.timeout(3)
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("ipython", {"code": "x" * 300_000}),
+        ("unknown", {"value": "x" * 300_000}),
+        ("save", {"path": "x" * 300_000, "content": "small"}),
+    ],
+)
+def test_print_msg_bounds_projected_native_content(monkeypatch, tool, arguments):
+    from rich.console import Console
+
+    from gptme.message import print_msg
+
+    captured = StringIO()
+    monkeypatch.setattr("gptme.message.console", Console(file=captured, width=120))
+    raw = f"@{tool}(call_big): " + json.dumps(arguments)
+    msg = Message("assistant", raw)
+    print_msg(msg)
+    assert len(captured.getvalue()) < 15_000
+    assert "more chars]" in captured.getvalue()
+    assert msg.content == raw
+
+
+def test_echo_clipping_notes_part_dropped_after_budget_nearly_spent() -> None:
+    from gptme.message import _ECHO_MAX_CHARS, _ECHO_TRUNCATED, format_msgs
+
+    prose = "x\n" * 99_990  # 199,980 chars: leaves under a notice's worth of budget
+    call = '@shell(call_1): {"command": "echo hi"}'
+    output = format_msgs([Message("assistant", prose + call)], echo_limits=True)[0]
+    body = output.removeprefix("Assistant: \n")
+    assert len(body) <= _ECHO_MAX_CHARS
+    assert _ECHO_TRUNCATED.strip() in body
+
+
+def test_echo_clipping_never_shows_tool_call_with_empty_command() -> None:
+    """A tool part squeezed below a notice's width must say it was truncated."""
+    from gptme.message import _ECHO_MAX_CHARS, _ECHO_TRUNCATED, format_msgs
+
+    prose = "x\n" * 99_960  # 199,920 chars: ~80 chars of budget left
+    call = '@shell(call_1): {"command": "' + "y" * 200 + '"}'
+    content = prose + call + "\nshort trailing line"
+    output = format_msgs([Message("assistant", content)], echo_limits=True)[0]
+    body = output.removeprefix("Assistant: \n")
+    assert len(body) <= _ECHO_MAX_CHARS
+    assert _ECHO_TRUNCATED.strip() in body
+
+
+def _pipe_stdout(
+    monkeypatch: pytest.MonkeyPatch, errors: str = "strict", encoding: str = "cp1252"
+) -> io.BytesIO:
+    """Replace stdout and the shared console with a pipe, cp1252 as on Windows."""
+    from rich.console import Console
+
+    raw = io.BytesIO()
+    monkeypatch.setattr(
+        "sys.stdout",
+        io.TextIOWrapper(raw, encoding=encoding, errors=errors, write_through=True),
+    )
+    monkeypatch.setattr("gptme.message.console", Console(width=120))
+    return raw
+
+
+def test_print_msg_survives_unencodable_character(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gptme.message import print_msg
+
+    raw = _pipe_stdout(monkeypatch)
+
+    assert print_msg(Message("system", "\u2705 Saved caf\u00e9.txt")) == 1
+    # Rich must not retry the failed text, or every later message fails as well.
+    assert print_msg(Message("system", "next message")) == 1
+
+    output = raw.getvalue().decode("cp1252")
+    assert output.count("\\u2705 Saved caf\u00e9.txt") == 1
+    assert output.count("next message") == 1
+
+
+def test_print_msg_survives_closed_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from gptme.message import print_msg
+
+    class BrokenStdout(StringIO):
+        def write(self, s: str) -> int:
+            raise OSError(9, "Bad file descriptor")
+
+    _pipe_stdout(monkeypatch)
+    monkeypatch.setattr("sys.stdout", BrokenStdout())
+    assert print_msg(Message("system", "hello")) == 1
+
+
+@pytest.mark.parametrize(
+    ("errors", "expected"),
+    [
+        ("strict", b"\\u2705"),
+        ("surrogateescape", b"\\u2705"),  # the default on Windows
+        ("replace", b"?"),
+    ],
+)
+def test_init_logging_lets_stdout_escape_unencodable_characters(
+    monkeypatch: pytest.MonkeyPatch, errors: str, expected: bytes
+) -> None:
+    """The CLI and server escape on stdout, but keep an explicit error handler."""
+    from gptme.init import init_logging
+
+    raw = _pipe_stdout(monkeypatch, errors)
+    init_logging(verbose=False)
+    print("\u2705", end="")
+    assert raw.getvalue() == expected
+
+
+def test_init_logging_keeps_surrogateescape_on_utf8_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In the C.UTF-8 locale an undecodable file name prints as its own bytes."""
+    from gptme.init import init_logging
+
+    raw = _pipe_stdout(monkeypatch, "surrogateescape", encoding="UTF-8")
+    init_logging(verbose=False)
+    print("\u2705 \udcff", end="")
+    assert raw.getvalue() == "\u2705 ".encode() + b"\xff"
+
+
+def test_echo_clipping_preserves_highlighting_for_multiline_tool_args(
+    monkeypatch,
+) -> None:
+    """Multi-line tool arguments >4 KB but within budget keep Syntax highlighting."""
+    from gptme.message import _ECHO_MAX_LINE, format_msgs
+    from gptme.util.tool_display import ToolCodeDisplay
+
+    arguments = {f"key_{i:03d}": f"value_{i:03d}" for i in range(400)}
+    assert len(json.dumps(arguments, indent=2)) > 10_000
+    assert len(json.dumps(arguments)) > _ECHO_MAX_LINE
+
+    raw = "@mcp_tool(call_multi): " + json.dumps(arguments)
+    msg = Message("assistant", raw)
+
+    orig_render = ToolCodeDisplay.render
+    render_calls: list[bool] = []
+
+    def spy_render(self, highlight: bool = True):
+        render_calls.append(highlight)
+        return orig_render(self, highlight=highlight)
+
+    monkeypatch.setattr(ToolCodeDisplay, "render", spy_render)
+
+    highlighted_limited = format_msgs([msg], highlight=True, echo_limits=True)[0]
+    assert render_calls == [True]
+
+    highlighted_unlimited = format_msgs([msg], highlight=True, echo_limits=False)[0]
+    assert highlighted_limited == highlighted_unlimited
+    assert "more chars]" not in highlighted_limited
+    assert "output truncated for display" not in highlighted_limited
+
+
+def test_echo_clipping_falls_back_for_single_long_line_tool_args() -> None:
+    """Tool arguments with a single line > _ECHO_MAX_LINE still fall back and clip."""
+    from gptme.message import _ECHO_MAX_LINE, format_msgs
+
+    raw = "@mcp_tool(call_long_line): " + json.dumps(
+        {"value": "x" * (_ECHO_MAX_LINE + 500)}
+    )
+    msg = Message("assistant", raw)
+    output = format_msgs([msg], highlight=True, echo_limits=True)[0]
+
+    assert "more chars]" in output
+    assert "x" * (_ECHO_MAX_LINE + 100) not in output
+
+
+def test_echo_clipping_falls_back_for_multiline_tool_args_over_budget() -> None:
+    """Multi-line tool arguments exceeding total budget still fall back and truncate."""
+    from gptme.message import _ECHO_MAX_CHARS, _ECHO_TRUNCATED, format_msgs
+
+    arguments = {f"key_{i:05d}": "value_" * 5 for i in range(5_000)}
+    assert len(json.dumps(arguments, indent=2)) > _ECHO_MAX_CHARS
+
+    raw = "@mcp_tool(call_over_budget): " + json.dumps(arguments)
+    msg = Message("assistant", raw)
+    output = format_msgs([msg], echo_limits=True)[0]
+    body = output.removeprefix("Assistant: ")
+
+    assert len(body) <= _ECHO_MAX_CHARS
+    assert _ECHO_TRUNCATED.strip() in body

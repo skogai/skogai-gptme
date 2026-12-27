@@ -1,23 +1,15 @@
-import {
-  MessageSquare,
-  Kanban,
-  History,
-  Settings,
-  Bot,
-  FolderOpen,
-  Search,
-  Layers,
-  ChevronRight,
-  ChevronLeft,
-  Shield,
-} from 'lucide-react';
+import { Settings, Search, ChevronRight, ChevronLeft } from 'lucide-react';
+import { getNavItems, type NavSection } from './navItems';
+import { useEmbeddedContext } from '@/contexts/EmbeddedContext';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { appRoute } from '@/utils/routes';
+import { useChatReturnPath } from '@/contexts/ChatNavigationContext';
 import { toggleLeftSidebarCollapsed } from '@/stores/sidebar';
 import { commandPaletteOpen$ } from '@/stores/commandPalette';
 import { SettingsModal } from './SettingsModal';
+import { AccountRow } from './AccountRow';
 import { useProviderHealth } from '@/hooks/useProviderHealth';
 import { allProvidersDown } from '@/stores/providerHealth';
 import type { Task } from '@/types/task';
@@ -26,13 +18,6 @@ import { useState, useEffect } from 'react';
 
 const NAV_SIDEBAR_KEY = 'nav-sidebar-expanded';
 
-interface NavItem {
-  id: string;
-  icon: React.ComponentType<{ className?: string }>;
-  label: string;
-  section: 'chat' | 'tasks' | 'history' | 'agents' | 'workspaces' | 'external-sessions' | 'admin';
-}
-
 interface Props {
   tasks: Task[];
 }
@@ -40,6 +25,7 @@ interface Props {
 export const SidebarIcons: FC<Props> = ({ tasks }) => {
   const navigate = useNavigate();
   const location = useLocation();
+  const chatReturnPath = useChatReturnPath();
 
   // User's manual preference for nav sidebar expansion
   const [prefExpanded, setPrefExpanded] = useState<boolean>(() => {
@@ -80,26 +66,26 @@ export const SidebarIcons: FC<Props> = ({ tasks }) => {
       ? 'history'
       : location.pathname.startsWith('/agents')
         ? 'agents'
-        : location.pathname.startsWith('/workspaces')
-          ? 'workspaces'
-          : location.pathname.startsWith('/external-sessions')
-            ? 'external-sessions'
-            : location.pathname.startsWith('/admin')
-              ? 'admin'
-              : location.pathname.startsWith('/settings')
-                ? 'settings'
-                : 'chat';
+        : location.pathname.startsWith('/skills')
+          ? 'skills'
+          : location.pathname.startsWith('/workspaces')
+            ? 'workspaces'
+            : location.pathname.startsWith('/external-sessions')
+              ? 'external-sessions'
+              : location.pathname.startsWith('/admin')
+                ? 'admin'
+                : location.pathname.startsWith('/settings')
+                  ? 'settings'
+                  : 'chat';
 
-  const handleNavigateToSection = (
-    section: 'chat' | 'tasks' | 'history' | 'agents' | 'workspaces' | 'external-sessions' | 'admin'
-  ) => {
+  const handleNavigateToSection = (section: NavSection) => {
     // Clicking the already-active Chat button toggles the conversation sidebar
     // (VS Code activity-bar pattern) instead of being a no-op re-navigation.
     if (section === 'chat' && currentSection === 'chat') {
       toggleLeftSidebarCollapsed();
       return;
     }
-    navigate(appRoute(`/${section === 'chat' ? 'chat' : section}`));
+    navigate(section === 'chat' ? chatReturnPath : appRoute(`/${section}`));
   };
 
   const activeTasks = tasks.filter((t) => t.status === 'active' && !t.archived);
@@ -107,15 +93,8 @@ export const SidebarIcons: FC<Props> = ({ tasks }) => {
   const { data: providerHealthData } = useProviderHealth();
   const hasProviderError = allProvidersDown(providerHealthData);
 
-  const navItems: NavItem[] = [
-    { id: 'chat', icon: MessageSquare, label: 'Chat', section: 'chat' },
-    { id: 'agents', icon: Bot, label: 'Agents', section: 'agents' },
-    { id: 'workspaces', icon: FolderOpen, label: 'Workspaces', section: 'workspaces' },
-    { id: 'tasks', icon: Kanban, label: 'Tasks', section: 'tasks' },
-    { id: 'history', icon: History, label: 'History', section: 'history' },
-    { id: 'external-sessions', icon: Layers, label: 'External', section: 'external-sessions' },
-    { id: 'admin', icon: Shield, label: 'Admin', section: 'admin' },
-  ];
+  const { hideAdminNav, account } = useEmbeddedContext();
+  const navItems = getNavItems({ hideAdmin: hideAdminNav });
 
   return (
     <div
@@ -130,7 +109,7 @@ export const SidebarIcons: FC<Props> = ({ tasks }) => {
         {navItems.map(({ id, icon: Icon, label, section }) => {
           const isActive = currentSection === section;
           const badge = id === 'tasks' && activeTasks.length > 0 ? activeTasks.length : null;
-          const actionLabel = id === 'chat' && isActive ? 'Toggle conversations sidebar' : label;
+          const actionLabel = id === 'chat' && isActive ? `${label}: show or hide the list` : label;
 
           return (
             <TooltipProvider key={id}>
@@ -179,7 +158,7 @@ export const SidebarIcons: FC<Props> = ({ tasks }) => {
                 variant="ghost"
                 className="h-8 w-full min-w-0 justify-start gap-2 px-2"
                 onClick={() => commandPaletteOpen$.set(true)}
-                aria-label="Search"
+                aria-keyshortcuts="Meta+K Control+K"
               >
                 <Search className="h-4 w-4 flex-shrink-0" />
                 <span
@@ -188,7 +167,12 @@ export const SidebarIcons: FC<Props> = ({ tasks }) => {
                   }`}
                 >
                   <span className="truncate">Search</span>
-                  <span className="ml-auto flex-shrink-0 text-xs text-muted-foreground">⌘K</span>
+                  <span
+                    aria-hidden="true"
+                    className="ml-auto flex-shrink-0 text-xs text-muted-foreground"
+                  >
+                    ⌘K
+                  </span>
                 </span>
               </Button>
             </TooltipTrigger>
@@ -286,6 +270,8 @@ export const SidebarIcons: FC<Props> = ({ tasks }) => {
           </Tooltip>
         </TooltipProvider>
       </div>
+
+      {account && <AccountRow account={account} isExpanded={isExpanded} />}
     </div>
   );
 };

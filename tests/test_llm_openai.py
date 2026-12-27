@@ -1,11 +1,17 @@
 import logging
+import threading
+import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, Mock, patch
 
+import httpx2
 import openai  # warm import cache before per-test 10s timeout
 import openai._types  # warm openai._types (NOT_GIVEN) before per-test 10s timeout
 import pytest
+from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel
 
 from gptme.config import get_config
@@ -23,7 +29,8 @@ from gptme.llm.llm_openai import (
 from gptme.llm.models import get_default_model, get_model, set_default_model
 from gptme.llm.openai_responses import _tool_spec_to_responses_tool
 from gptme.message import Message
-from gptme.tools import ToolSpec, get_tool, init_tools
+from gptme.tools import ToolSpec, clear_tools, get_tool, init_tools
+from gptme.tools.base import MAX_TOOL_DESCRIPTION_LENGTH
 
 EXPECTED_SAVE_TOOL_DESCRIPTION = (
     "Create or overwrite a file with the given content.\n\n"
@@ -62,6 +69,220 @@ def _collect_stream_result(generator):
             chunks.append(next(generator))
         except StopIteration as exc:
             return "".join(chunks), exc.value
+
+
+def test_openai_request_timeout_respects_subagent_deadline(monkeypatch) -> None:
+    from gptme.llm.subagent_deadline import set_subagent_request_deadline
+
+    now = 1000.0
+    monkeypatch.setattr(llm_openai.time, "time", lambda: now)
+    client = SimpleNamespace(timeout=60.0)
+    set_subagent_request_deadline(now + 30.0)
+    try:
+        assert llm_openai._subagent_timeout_kwargs(client) == {"timeout": 30.0}
+        now += 20.0
+        assert llm_openai._subagent_timeout_kwargs(client) == {"timeout": 10.0}
+    finally:
+        set_subagent_request_deadline(None)
+
+
+def test_openai_request_timeout_keeps_shorter_client_timeout(monkeypatch) -> None:
+    from gptme.llm.subagent_deadline import set_subagent_request_deadline
+
+    now = 1000.0
+    monkeypatch.setattr(llm_openai.time, "time", lambda: now)
+    client = SimpleNamespace(timeout=5.0)
+    set_subagent_request_deadline(now + 30.0)
+    try:
+        assert llm_openai._subagent_timeout_kwargs(client) == {"timeout": 5.0}
+    finally:
+        set_subagent_request_deadline(None)
+
+
+def test_openai_request_timeout_caps_each_httpx_phase(monkeypatch) -> None:
+    from gptme.llm.subagent_deadline import set_subagent_request_deadline
+
+    now = 1000.0
+    monkeypatch.setattr(llm_openai.time, "time", lambda: now)
+    client = SimpleNamespace(
+        timeout=httpx2.Timeout(connect=2.0, read=15.0, write=5.0, pool=12.0)
+    )
+    set_subagent_request_deadline(now + 10.0)
+    try:
+        timeout = llm_openai._subagent_timeout_kwargs(client)["timeout"]
+    finally:
+        set_subagent_request_deadline(None)
+
+    assert isinstance(timeout, httpx2.Timeout)
+    assert timeout.connect == 2.0
+    assert timeout.read == 10.0
+    assert timeout.write == 5.0
+    assert timeout.pool == 10.0
+
+
+def test_subagent_timeout_caps_none_httpx_phases(monkeypatch) -> None:
+    from gptme.llm.subagent_deadline import (
+        set_subagent_request_deadline,
+        subagent_request_timeout,
+    )
+
+    now = 1000.0
+    monkeypatch.setattr(llm_openai.time, "time", lambda: now)
+    set_subagent_request_deadline(now + 10.0)
+    try:
+        timeout = subagent_request_timeout(
+            httpx2.Timeout(connect=2.0, read=None, write=5.0, pool=12.0)
+        )
+    finally:
+        set_subagent_request_deadline(None)
+
+    assert isinstance(timeout, httpx2.Timeout)
+    assert (timeout.connect, timeout.read, timeout.write, timeout.pool) == (
+        2.0,
+        10.0,
+        5.0,
+        10.0,
+    )
+
+
+def test_subagent_request_timeout_without_deadline() -> None:
+    from gptme.llm.subagent_deadline import (
+        set_subagent_request_deadline,
+        subagent_request_timeout,
+    )
+
+    set_subagent_request_deadline(None)
+    try:
+        assert subagent_request_timeout(60.0) is None
+    finally:
+        set_subagent_request_deadline(None)
+
+
+def test_stalled_openai_subagent_request_releases_worker(monkeypatch) -> None:
+    from gptme.llm.subagent_deadline import set_subagent_request_deadline
+
+    max_time = 0.2
+    request_started = threading.Event()
+    request_calls = 0
+
+    def stalled_response(**kwargs):
+        nonlocal request_calls
+        request_calls += 1
+        timeout = kwargs["timeout"]
+        assert 0 < timeout <= max_time
+        request_started.set()
+        threading.Event().wait(timeout)
+        raise httpx2.ReadTimeout("fake provider stalled")
+
+    mock_client = SimpleNamespace(
+        responses=SimpleNamespace(create=stalled_response),
+        timeout=60.0,
+    )
+    monkeypatch.setattr(llm_openai, "get_client", lambda _provider: mock_client)
+    monkeypatch.setattr(llm_openai, "_is_proxy", lambda _client: False)
+
+    def subagent_request():
+        set_subagent_request_deadline(time.time() + max_time)
+        try:
+            return llm_openai.chat(
+                [Message(role="user", content="Say hello.")],
+                "openai/gpt-5",
+                None,
+            )
+        finally:
+            set_subagent_request_deadline(None)
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(subagent_request)
+        assert request_started.wait(timeout=1.0)
+        with pytest.raises(httpx2.ReadTimeout, match="fake provider stalled"):
+            future.result(timeout=1.0)
+
+    assert future.done()
+    assert request_calls == 1
+    assert time.monotonic() - started < 1.0
+
+
+def test_openai_request_timeout_rejects_expired_deadline(monkeypatch) -> None:
+    from gptme.llm.subagent_deadline import set_subagent_request_deadline
+
+    monkeypatch.setattr(llm_openai.time, "time", lambda: 1000.0)
+    client = SimpleNamespace(timeout=60.0)
+    set_subagent_request_deadline(999.0)
+    try:
+        with pytest.raises(TimeoutError, match="deadline expired"):
+            llm_openai._subagent_timeout_kwargs(client)
+    finally:
+        set_subagent_request_deadline(None)
+
+
+def test_openai_request_timeout_is_omitted_without_subagent_deadline() -> None:
+    assert llm_openai._subagent_timeout_kwargs(SimpleNamespace()) == {}
+
+
+@pytest.mark.parametrize("consume_all", [False, True], ids=["early-close", "eof"])
+def test_chat_completion_stream_closes_http_body(
+    monkeypatch: pytest.MonkeyPatch, consume_all: bool
+) -> None:
+    class ResponseBody(httpx2.SyncByteStream):
+        closed = False
+        read_tail = False
+
+        def __iter__(self) -> Iterator[bytes]:
+            yield (
+                b'data: {"id":"chat-1","object":"chat.completion.chunk",'
+                b'"created":1,"model":"gpt-4o-mini","choices":[{"index":0,'
+                b'"delta":{"content":"hello"},"finish_reason":null}]}\n\n'
+            )
+            self.read_tail = True
+            yield (
+                b'data: {"id":"chat-1","object":"chat.completion.chunk",'
+                b'"created":1,"model":"gpt-4o-mini","choices":[{"index":0,'
+                b'"delta":{},"finish_reason":"stop"}]}\n\n'
+            )
+            yield b"data: [DONE]\n\n"
+
+        def close(self) -> None:
+            self.closed = True
+
+    body = ResponseBody()
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/chat/completions"
+        return httpx2.Response(200, stream=body)
+
+    with httpx2.Client(transport=httpx2.MockTransport(respond)) as http_client:
+        sdk = openai.OpenAI(
+            api_key="test", base_url="https://example.test/v1", http_client=http_client
+        )
+        create = sdk.chat.completions.create
+        sdk_streams: list[openai.Stream[ChatCompletionChunk]] = []
+
+        def retain_sdk_stream(**kwargs: Any) -> openai.Stream[ChatCompletionChunk]:
+            # Keep the SDK iterator alive so collection cannot close the body.
+            sdk_stream = cast(openai.Stream[ChatCompletionChunk], create(**kwargs))
+            sdk_streams.append(sdk_stream)
+            return sdk_stream
+
+        monkeypatch.setattr(sdk.chat.completions, "create", retain_sdk_stream)
+        monkeypatch.setattr(llm_openai, "get_client", lambda _provider: sdk)
+        stream = llm_openai.stream(
+            [Message("user", "Hello")], "openai/gpt-4o-mini", None
+        )
+        try:
+            assert next(stream) == "hello"
+            assert not body.closed
+            if consume_all:
+                assert list(stream) == []
+            else:
+                stream.close()
+            assert body.closed
+            assert body.read_tail is consume_all
+        finally:
+            stream.close()
+            for sdk_stream in sdk_streams:
+                sdk_stream.close()
 
 
 def test_message_conversion():
@@ -551,6 +772,45 @@ def test_message_conversion_tool_response_with_image():
         image_path.unlink(missing_ok=True)
 
 
+@pytest.mark.parametrize(
+    ("name", "size", "reason"),
+    [
+        ("scan.tiff", 4, "only local PNG, JPEG, GIF and WebP"),
+        ("scan.png", 20 * 1024 * 1024 + 1, "Image size exceeds 20MB"),
+    ],
+)
+def test_message_conversion_tool_response_says_why_a_file_is_not_shown(
+    tmp_path, name, size, reason
+):
+    """A vision model must learn why a picture did not arrive, and not that it lacks vision."""
+    init_tools(allowlist=["save"])
+    scan = tmp_path / name
+    with scan.open("wb") as f:
+        f.truncate(size)
+    call = '@ipython(call1): {"code": "view_image(\'scan\')"}'
+    messages = [
+        Message(role="user", content="Can you view this image?"),
+        Message(role="assistant", content=call),
+        Message("system", "Viewing image", call_id="call1", files=[scan]),
+    ]
+    tool_save = get_tool("save")
+    assert tool_save
+    model = get_model("openai/gpt-4o")
+    messages_dicts, _ = _prepare_messages_for_api(messages, model.full, [tool_save])
+    assert messages_dicts[-1]["role"] == "user"
+    content = str(messages_dicts[-1]["content"])
+    assert reason in content
+    assert name in content
+    assert "Model doesn't support" not in content
+
+    # The same file attached to a user message gets the same reason
+    attached = [Message(role="user", content="What is this?", files=[scan])]
+    messages_dicts, _ = _prepare_messages_for_api(attached, model.full, None)
+    content = str(messages_dicts[-1]["content"])
+    assert reason in content
+    assert "Model doesn't support" not in content
+
+
 def test_message_conversion_tool_response_with_image_no_vision():
     """Tool responses with images on non-vision models should not generate follow-up messages."""
     import tempfile
@@ -589,6 +849,12 @@ def test_message_conversion_tool_response_with_image_no_vision():
             "Non-vision model should not generate follow-up image message"
         )
         assert messages_dicts[2]["role"] == "tool"
+        # The model must learn that the picture did not arrive.
+        assert "doesn't support viewing" in str(messages_dicts[2]["content"])
+        content = messages_dicts[2]["content"]
+        assert isinstance(content, list)
+        text = "".join(part["text"] for part in content if isinstance(part, dict))
+        assert str(image_path) in text
     finally:
         image_path.unlink(missing_ok=True)
 
@@ -855,19 +1121,28 @@ def test_chat_uses_responses_api_for_gpt5_by_default(monkeypatch):
     mock_client = SimpleNamespace(
         responses=SimpleNamespace(create=responses_create),
         chat=SimpleNamespace(completions=SimpleNamespace(create=Mock())),
+        timeout=60.0,
     )
 
     monkeypatch.setattr(llm_openai, "get_client", lambda provider: mock_client)
     monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
 
-    result, metadata = llm_openai.chat(
-        [
-            Message(role="system", content="You are concise."),
-            Message(role="user", content="Say hello."),
-        ],
-        "openai/gpt-5",
-        None,
-    )
+    from gptme.llm.subagent_deadline import set_subagent_request_deadline
+
+    now = 1000.0
+    monkeypatch.setattr(llm_openai.time, "time", lambda: now)
+    set_subagent_request_deadline(now + 30.0)
+    try:
+        result, metadata = llm_openai.chat(
+            [
+                Message(role="system", content="You are concise."),
+                Message(role="user", content="Say hello."),
+            ],
+            "openai/gpt-5",
+            None,
+        )
+    finally:
+        set_subagent_request_deadline(None)
 
     # Reasoning summary is embedded as a <think> block, consistent with the
     # streaming path and the Anthropic provider (instead of being dropped).
@@ -881,7 +1156,33 @@ def test_chat_uses_responses_api_for_gpt5_by_default(monkeypatch):
     assert kwargs["instructions"] == "You are concise."
     assert kwargs["input"] == [{"role": "user", "content": "Say hello."}]
     assert kwargs["store"] is False
+    assert kwargs["timeout"] == pytest.approx(30.0, abs=0.1)
     mock_client.chat.completions.create.assert_not_called()
+
+
+def test_chat_does_not_send_after_subagent_deadline_expires(monkeypatch) -> None:
+    from gptme.llm.subagent_deadline import set_subagent_request_deadline
+
+    responses_create = Mock()
+    mock_client = SimpleNamespace(
+        responses=SimpleNamespace(create=responses_create),
+        timeout=60.0,
+    )
+    monkeypatch.setattr(llm_openai, "get_client", lambda _provider: mock_client)
+    monkeypatch.setattr(llm_openai, "_is_proxy", lambda _client: False)
+    monkeypatch.setattr(llm_openai.time, "time", lambda: 1000.0)
+    set_subagent_request_deadline(999.0)
+    try:
+        with pytest.raises(TimeoutError, match="deadline expired"):
+            llm_openai.chat(
+                [Message(role="user", content="Say hello.")],
+                "openai/gpt-5",
+                None,
+            )
+    finally:
+        set_subagent_request_deadline(None)
+
+    responses_create.assert_not_called()
 
 
 def test_chat_responses_api_formats_function_calls(monkeypatch):
@@ -943,20 +1244,32 @@ def test_chat_completions_embeds_reasoning_content(monkeypatch):
             completions=SimpleNamespace(
                 with_raw_response=SimpleNamespace(create=completions_create)
             )
-        )
+        ),
+        timeout=60.0,
     )
 
     monkeypatch.setattr(llm_openai, "get_client", lambda provider: mock_client)
     monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
     monkeypatch.setattr(llm_openai, "_should_use_responses_api", lambda *args: False)
 
-    result, _ = llm_openai.chat(
-        [Message(role="user", content="What is 2+2?")],
-        "openai/gpt-4o",
-        None,
-    )
+    from gptme.llm.subagent_deadline import set_subagent_request_deadline
+
+    now = 1000.0
+    monkeypatch.setattr(llm_openai.time, "time", lambda: now)
+    set_subagent_request_deadline(now + 30.0)
+    try:
+        result, _ = llm_openai.chat(
+            [Message(role="user", content="What is 2+2?")],
+            "openai/gpt-4o",
+            None,
+        )
+    finally:
+        set_subagent_request_deadline(None)
 
     assert result == "<think>\nAdding 2 and 2 gives 4.\n</think>\n\nThe answer is 4."
+    assert completions_create.call_args.kwargs["timeout"] == pytest.approx(
+        30.0, abs=0.1
+    )
 
 
 def test_extract_responses_reasoning_prefers_summary_over_content():
@@ -1037,23 +1350,43 @@ def test_messages_dicts_to_responses_input_collects_instructions_and_tool_events
             "call_id": "call_123",
             "output": "Saved to note.txt",
         },
-        {
-            "type": "function_call_output",
-            "call_id": "call_123",
-            "output": "User edited file",
-        },
         {"role": "user", "content": "What next?"},
     ]
 
 
 def test_tool_spec_to_responses_tool_warns_on_truncated_description(caplog):
-    spec = ToolSpec(name="save", desc="x" * 1100)
+    spec = ToolSpec(name="save", desc="x" * (MAX_TOOL_DESCRIPTION_LENGTH + 100))
 
     with caplog.at_level(logging.WARNING, logger="gptme.llm.openai_responses"):
         tool = _tool_spec_to_responses_tool(spec)
 
-    assert tool["description"] == "x" * 1024
+    assert tool["description"] == "x" * MAX_TOOL_DESCRIPTION_LENGTH
     assert "Description for tool `save` is too long" in caplog.text
+
+
+def test_tool_spec_to_responses_tool_preserves_optional_shell_background() -> None:
+    from gptme.tools.shell import tool as shell_tool
+
+    result = _tool_spec_to_responses_tool(shell_tool)
+
+    assert result["parameters"]["required"] == ["command"]
+    assert result["parameters"]["properties"]["background"]["type"] == "boolean"
+    assert result["strict"] is False
+
+
+def test_tool_spec_to_responses_tool_preserves_all_required_behavior() -> None:
+    from gptme.tools.base import Parameter
+
+    spec = ToolSpec(
+        name="test",
+        desc="A test tool",
+        parameters=[Parameter(name="command", type="string", required=True)],
+    )
+
+    result = _tool_spec_to_responses_tool(spec)
+
+    assert result["parameters"]["required"] == ["command"]
+    assert "strict" not in result
 
 
 def test_llm_openai_all_excludes_private_responses_helpers():
@@ -1117,6 +1450,15 @@ def test_make_responses_text_config_includes_schema_and_verbosity(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("model_id", ["openai/gpt-6-sol", "openai/gpt-6.1-sol"])
+def test_make_responses_text_config_includes_verbosity_for_gpt6(monkeypatch, model_id):
+    monkeypatch.setattr(llm_openai, "OPENAI_VERBOSITY", "low")
+
+    config = _make_responses_text_config(None, get_model(model_id))
+
+    assert config == {"verbosity": "low"}
+
+
 def test_stream_forwards_output_schema_to_responses_path(monkeypatch):
     class OutputSchema(BaseModel):
         answer: str
@@ -1176,24 +1518,35 @@ def test_stream_responses_includes_output_schema_in_text_config(monkeypatch):
         ),
     ]
     responses_create = Mock(return_value=events)
-    mock_client = SimpleNamespace(responses=SimpleNamespace(create=responses_create))
+    mock_client = SimpleNamespace(
+        responses=SimpleNamespace(create=responses_create), timeout=60.0
+    )
 
     monkeypatch.setattr(llm_openai, "get_client", lambda provider: mock_client)
     monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
 
-    text, metadata = _collect_stream_result(
-        llm_openai._stream_responses(
-            [Message(role="user", content="Return structured output.")],
-            "openai/gpt-5",
-            None,
-            get_model("openai/gpt-5"),
-            output_schema=OutputSchema,
+    from gptme.llm.subagent_deadline import set_subagent_request_deadline
+
+    now = 1000.0
+    monkeypatch.setattr(llm_openai.time, "time", lambda: now)
+    set_subagent_request_deadline(now + 30.0)
+    try:
+        text, metadata = _collect_stream_result(
+            llm_openai._stream_responses(
+                [Message(role="user", content="Return structured output.")],
+                "openai/gpt-5",
+                None,
+                get_model("openai/gpt-5"),
+                output_schema=OutputSchema,
+            )
         )
-    )
+    finally:
+        set_subagent_request_deadline(None)
 
     assert text == ""
     assert metadata is None
     responses_create.assert_called_once()
+    assert responses_create.call_args.kwargs["timeout"] == pytest.approx(30.0, abs=0.1)
     assert responses_create.call_args.kwargs["text"] == {
         "format": {
             "type": "json_schema",
@@ -1734,6 +2087,7 @@ def test_transform_msgs_for_deepseek_chat_no_think_unchanged():
 class TestOpenAIRetryLogic:
     """Tests for OpenAI API retry logic."""
 
+    @pytest.mark.slow
     def test_handle_openai_transient_error_rate_limit(self):
         """Test that rate limit errors trigger retry."""
         from unittest.mock import MagicMock, patch
@@ -1758,15 +2112,15 @@ class TestOpenAIRetryLogic:
         """Rate-limit retries use the provider's requested cooldown."""
         from unittest.mock import patch
 
-        import httpx
+        import httpx2
         from openai import RateLimitError
 
         from gptme.llm.llm_openai import _handle_openai_transient_error
 
-        response = httpx.Response(
+        response = httpx2.Response(
             429,
             headers={"Retry-After": "12"},
-            request=httpx.Request("POST", "https://example.test/v1/chat"),
+            request=httpx2.Request("POST", "https://example.test/v1/chat"),
         )
         error = RateLimitError("Rate limit exceeded", response=response, body=None)
 
@@ -1776,8 +2130,11 @@ class TestOpenAIRetryLogic:
             _handle_openai_transient_error(
                 error, attempt=0, max_retries=3, base_delay=0.1
             )
-        mock_wait.assert_called_once_with(12, None)
+        from gptme.llm.recovery import retry_wait_aborted
 
+        mock_wait.assert_called_once_with(12, None, retry_wait_aborted)
+
+    @pytest.mark.slow
     def test_handle_openai_transient_error_server_error(self):
         """Test that 5xx server errors trigger retry."""
         from unittest.mock import MagicMock, patch
@@ -1795,6 +2152,32 @@ class TestOpenAIRetryLogic:
 
         with patch("time.sleep"):
             # Should retry on 500 error
+            _handle_openai_transient_error(
+                error, attempt=0, max_retries=3, base_delay=0.1
+            )
+
+    @pytest.mark.parametrize(
+        "error_name",
+        [
+            "RemoteProtocolError",
+            "ReadError",
+            "ConnectError",
+            "ReadTimeout",
+            "WriteTimeout",
+            "PoolTimeout",
+        ],
+    )
+    def test_handle_openai_transient_error_retries_httpx2_transport(self, error_name):
+        """openai 3 streams over httpx2: its mid-stream transport errors retry."""
+        from unittest.mock import patch
+
+        import httpx2
+
+        from gptme.llm.llm_openai import _handle_openai_transient_error
+
+        error = getattr(httpx2, error_name)("peer closed connection")
+        with patch("time.sleep"):
+            # A non-retryable error is re-raised; returning means it will retry.
             _handle_openai_transient_error(
                 error, attempt=0, max_retries=3, base_delay=0.1
             )
@@ -1891,6 +2274,46 @@ class TestOpenAIRetryLogic:
             # On last attempt, should not back off (no retry)
             mock_wait.assert_not_called()
 
+    def test_handle_openai_transient_error_plain_apierror_retried(self):
+        """A plain openai.APIError from an in-stream error event is retried.
+
+        OpenAI-compatible providers can send an error inside an HTTP-200 stream
+        body ({"error": {...}}); the SDK raises openai.APIError rather than
+        APIStatusError, so it must still hit the transient keyword check.
+        """
+        from unittest.mock import patch
+
+        import httpx2
+        from openai import APIError
+
+        from gptme.llm.llm_openai import _handle_openai_transient_error
+
+        request = httpx2.Request("POST", "https://example.test/v1/chat")
+        error = APIError("Overloaded", request=request, body={"code": 502})
+
+        with patch(
+            "gptme.llm.llm_openai.backoff_wait", return_value=False
+        ) as mock_wait:
+            _handle_openai_transient_error(
+                error, attempt=0, max_retries=3, base_delay=0.1
+            )
+        mock_wait.assert_called_once()
+
+    def test_handle_openai_transient_error_plain_apierror_non_transient(self):
+        """A non-transient plain openai.APIError is raised immediately."""
+        import httpx2
+        from openai import APIError
+
+        from gptme.llm.llm_openai import _handle_openai_transient_error
+
+        request = httpx2.Request("POST", "https://example.test/v1/chat")
+        error = APIError("Invalid request", request=request, body={"code": 400})
+
+        with pytest.raises(APIError):
+            _handle_openai_transient_error(
+                error, attempt=0, max_retries=3, base_delay=0.1
+            )
+
     def test_handle_openai_transient_error_openrouter_402_diagnostic(self, caplog):
         """Test that OpenRouter 402 'insufficient credits' errors surface an
         actionable diagnostic before re-raising.
@@ -1944,6 +2367,52 @@ class TestOpenAIRetryLogic:
         ), (
             f"Expected an actionable 402 diagnostic mentioning max_tokens, got: {warning_messages}"
         )
+
+    @staticmethod
+    def _warnings_for(
+        caplog, status: int, message: str, text: str | None = None
+    ) -> list[str]:
+        import httpx2
+        from openai import APIStatusError
+
+        from gptme.llm.llm_openai import _handle_openai_transient_error
+
+        response = httpx2.Response(status, request=httpx2.Request("POST", "http://x"))
+        error = APIStatusError(
+            text or f"Error code: {status} - {message}",
+            response=response,
+            body={"detail" if text else "message": message},
+        )
+        with caplog.at_level("WARNING"), pytest.raises(APIStatusError):
+            _handle_openai_transient_error(
+                error, attempt=0, max_retries=3, base_delay=0.1
+            )
+        return [r.getMessage() for r in caplog.records]
+
+    def test_out_of_credits_says_the_reason_once(self, caplog):
+        reason = "Insufficient credits. Add more at https://example.com/Credits"
+        (warning,) = self._warnings_for(caplog, 402, reason)
+        assert warning.count(reason) == 1
+        assert "{" not in warning
+
+    def test_out_of_credits_reason_only_in_the_body(self, caplog):
+        """openai 3 leaves just the code in the text for some body shapes."""
+        (warning,) = self._warnings_for(
+            caplog, 402, "Insufficient credits", text="Error code: 402"
+        )
+        assert "Insufficient credits" in warning
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "registry.ollama.ai/library/gemma:2b does not support tools",
+            '"auto" tool choice requires --enable-auto-tool-choice and '
+            "--tool-call-parser to be set",
+        ],
+    )
+    def test_server_without_tool_calls_names_the_way_out(self, caplog, message):
+        (warning,) = self._warnings_for(caplog, 400, message)
+        assert "--tool-format markdown" in warning
 
     def test_handle_openai_transient_error_generic_402_no_diagnostic(self, caplog):
         """Test that a generic 402 (no OpenRouter hint keywords) does NOT emit the
@@ -2030,6 +2499,7 @@ class TestOpenAIRetryLogic:
             f"reservation cause, got: {warning_messages}"
         )
 
+    @pytest.mark.slow
     def test_retry_decorator_retries_on_transient_error(self, monkeypatch):
         """Test that the retry decorator properly retries on transient errors."""
         from unittest.mock import MagicMock, patch
@@ -2061,6 +2531,7 @@ class TestOpenAIRetryLogic:
         assert result == "success"
         assert call_count == 3
 
+    @pytest.mark.slow
     def test_retry_generator_decorator_retries_on_transient_error(self, monkeypatch):
         """Test that the generator retry decorator properly retries on transient errors."""
         from unittest.mock import MagicMock, patch
@@ -2094,6 +2565,7 @@ class TestOpenAIRetryLogic:
         assert results == ["chunk1", "chunk2"]
         assert call_count == 2
 
+    @pytest.mark.slow
     def test_retry_generator_only_retries_before_yield(self, monkeypatch):
         """Test that retry_generator_on_openai_error only retries if no content has been yielded.
 
@@ -2198,7 +2670,11 @@ class TestOpenAIRetryLogic:
         assert return_value == {"metadata": "value"}
 
 
-def test_prepare_kimi_k3_preserves_reasoning_across_turns():
+@pytest.mark.parametrize(
+    "model",
+    ["moonshot/kimi-k3", "moonshot/kimi-k3.1-pro", "moonshot/kimi-k3.2-flash"],
+)
+def test_prepare_kimi_k3_preserves_reasoning_across_turns(model):
     """K3 requires historical reasoning content even without a tool call."""
     messages = [
         Message(role="user", content="Solve this."),
@@ -2209,13 +2685,17 @@ def test_prepare_kimi_k3_preserves_reasoning_across_turns():
         Message(role="user", content="Check that answer."),
     ]
 
-    result, _ = _prepare_messages_for_api(messages, "moonshot/kimi-k3", None)
+    result, _ = _prepare_messages_for_api(messages, model, None)
 
     assert result[1]["reasoning_content"] == "Work through it."
     assert result[1]["content"] == "The answer is 42."
 
 
-def test_prepare_kimi_k3_preserves_reasoning_for_tool_calls():
+@pytest.mark.parametrize(
+    "model",
+    ["moonshot/kimi-k3", "moonshot/kimi-k3.1-pro", "moonshot/kimi-k3.2-flash"],
+)
+def test_prepare_kimi_k3_preserves_reasoning_for_tool_calls(model):
     """K3 requires complete historical assistant messages on tool turns."""
     init_tools(allowlist=["shell"])
     shell = get_tool("shell")
@@ -2232,7 +2712,7 @@ def test_prepare_kimi_k3_preserves_reasoning_for_tool_calls():
         Message(role="system", content="README.md", call_id="call_123"),
     ]
 
-    result, _ = _prepare_messages_for_api(messages, "moonshot/kimi-k3", [shell])
+    result, _ = _prepare_messages_for_api(messages, model, [shell])
 
     assert result[1]["reasoning_content"] == "Inspect the directory first."
     assert result[1].get("content") is None
@@ -2941,15 +3421,41 @@ class TestExtraBody:
         result = extra_body("openrouter", meta)
         assert result["provider"]["quantizations"] == ["int4"]
 
+    def test_openrouter_quantization_all_openrouter_values_accepted(
+        self, monkeypatch, caplog
+    ):
+        """Every level OpenRouter accepts passes through without a warning."""
+        from gptme.llm.llm_openai import extra_body
+
+        levels = "int4,int8,fp4,mxfp4,nvfp4,fp6,fp8,mxfp8,fp16,bf16,fp32,unknown"
+        monkeypatch.setenv("OPENROUTER_QUANTIZATION", levels)
+        monkeypatch.delenv("GPTME_OPENROUTER_QUANTIZATION", raising=False)
+        meta = self._make_model("anthropic/claude-sonnet-4-20250514")
+        with caplog.at_level("WARNING", logger="gptme.llm.llm_openai"):
+            result = extra_body("openrouter", meta)
+        assert result["provider"]["quantizations"] == levels.split(",")
+        assert "Unknown OPENROUTER_QUANTIZATION" not in caplog.text
+
+    def test_openrouter_quantization_unknown_value_warns(self, monkeypatch, caplog):
+        from gptme.llm.llm_openai import extra_body
+
+        monkeypatch.setenv("OPENROUTER_QUANTIZATION", "fp16,fp12")
+        monkeypatch.delenv("GPTME_OPENROUTER_QUANTIZATION", raising=False)
+        meta = self._make_model("anthropic/claude-sonnet-4-20250514")
+        with caplog.at_level("WARNING", logger="gptme.llm.llm_openai"):
+            result = extra_body("openrouter", meta)
+        assert result["provider"]["quantizations"] == ["fp16", "fp12"]
+        assert "Unknown OPENROUTER_QUANTIZATION value(s): fp12" in caplog.text
+
 
 def _make_api_status_error(message: str, status_code: int, body: object = None):
     """Build an openai.APIStatusError without a real httpx.Response."""
-    import httpx
+    import httpx2
     from openai import APIStatusError
 
-    response = httpx.Response(
+    response = httpx2.Response(
         status_code,
-        request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"),
+        request=httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions"),
     )
     return APIStatusError(message, response=response, body=body)
 
@@ -3031,6 +3537,12 @@ class TestOpenRouterPrivacyFallbackRetry:
     relaxed retry (never silently route to a training host), and only retry on
     the OpenRouter backend.
     """
+
+    @pytest.fixture(autouse=True)
+    def _clear_relaxed_memo(self):
+        llm_openai._openrouter_relaxed_until.clear()
+        yield
+        llm_openai._openrouter_relaxed_until.clear()
 
     @staticmethod
     def _success_completion():
@@ -3165,6 +3677,15 @@ class TestOpenRouterPrivacyFallbackRetry:
                         )
                     ],
                 )
+                yield SimpleNamespace(
+                    usage=None,
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            delta=SimpleNamespace(content=None, tool_calls=None),
+                        )
+                    ],
+                )
 
         def _create(**kwargs):
             calls.append(kwargs.get("extra_body", {}))
@@ -3197,6 +3718,702 @@ class TestOpenRouterPrivacyFallbackRetry:
         assert "require_parameters" not in calls[1]["provider"]
         assert calls[1]["provider"]["data_collection"] == "deny"
         assert result == "Hello"
+
+    def test_chat_remembers_relaxed_routing_for_next_request(self, monkeypatch):
+        """After one no-endpoints 404, the next chat() goes straight to relaxed."""
+        completion = self._success_completion()
+        raw_ok = SimpleNamespace(parse=lambda: completion, headers={})
+        err = self._chat_error()
+        calls = []
+
+        def _create(**kwargs):
+            calls.append(kwargs.get("extra_body", {}))
+            if len(calls) == 1:
+                raise err
+            return raw_ok
+
+        self._setup_openrouter_chat(monkeypatch, _create)
+        model = "openrouter/deepseek/deepseek-v4-flash-0731"
+        llm_openai.chat([Message(role="user", content="Hi")], model, None)
+        llm_openai.chat([Message(role="user", content="Again")], model, None)
+
+        # strict (404), relaxed (ok), then relaxed directly: no second strict attempt
+        assert len(calls) == 3
+        assert calls[0]["provider"]["require_parameters"] is True
+        assert "require_parameters" not in calls[2]["provider"]
+        assert calls[2]["provider"]["data_collection"] == "deny"
+
+    @pytest.mark.parametrize("next_request_fails", [False, True])
+    def test_stream_remembers_relaxed_routing_for_next_request(
+        self, monkeypatch, next_request_fails
+    ):
+        """A remembered stream starts relaxed and does not repeat its fallback."""
+        from gptme.message import Message
+
+        err = self._chat_error()
+        calls = []
+
+        class _FakeStream:
+            response = SimpleNamespace(headers={})
+
+            def __iter__(self):
+                yield SimpleNamespace(
+                    usage=None,
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            delta=SimpleNamespace(
+                                reasoning_content=None,
+                                reasoning=None,
+                                content="Hello",
+                                tool_calls=None,
+                            ),
+                        )
+                    ],
+                )
+
+        def _create(**kwargs):
+            calls.append(kwargs.get("extra_body", {}))
+            if len(calls) == 1 or (next_request_fails and len(calls) >= 3):
+                raise err
+            return _FakeStream()
+
+        monkeypatch.setenv("GPTME_TEST_MAX_RETRIES", "1")
+        mock_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=_create))
+        )
+        monkeypatch.setattr(llm_openai, "get_client", lambda provider: mock_client)
+        monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+        monkeypatch.setattr(
+            llm_openai, "_should_use_responses_api", lambda *args: False
+        )
+
+        model = "openrouter/deepseek/deepseek-v4-flash-0731"
+        assert (
+            "".join(
+                llm_openai.stream([Message(role="user", content="Hi")], model, None)
+            )
+            == "Hello"
+        )
+        if next_request_fails:
+            with pytest.raises(openai.APIStatusError) as excinfo:
+                list(
+                    llm_openai.stream(
+                        [Message(role="user", content="Again")], model, None
+                    )
+                )
+            assert excinfo.value is err
+        else:
+            assert (
+                "".join(
+                    llm_openai.stream(
+                        [Message(role="user", content="Again")], model, None
+                    )
+                )
+                == "Hello"
+            )
+
+        # strict (404), relaxed (ok), then relaxed directly: no second strict attempt
+        assert len(calls) == 3
+        assert calls[0]["provider"]["require_parameters"] is True
+        assert "require_parameters" not in calls[2]["provider"]
+        assert calls[2]["provider"]["data_collection"] == "deny"
+
+    def test_stream_abandoned_early_still_remembers_relaxed_routing(self, monkeypatch):
+        """A consumer that stops reading early must still seed the memo.
+
+        gptme-server breaks out of the stream once a tool call is complete,
+        before the provider's terminal chunk. The memo must already be written
+        by then, or every server turn repeats the strict 404 (gptme/gptme#5233,
+        row 5).
+        """
+        from gptme.message import Message
+
+        model = "openrouter/deepseek/deepseek-v4-flash-0731"
+        key = "openrouter:deepseek/deepseek-v4-flash-0731"
+        calls = []
+
+        def _chunk(content, finish_reason=None):
+            return SimpleNamespace(
+                usage=None,
+                choices=[
+                    SimpleNamespace(
+                        finish_reason=finish_reason,
+                        delta=SimpleNamespace(
+                            reasoning_content=None,
+                            reasoning=None,
+                            content=content,
+                            tool_calls=None,
+                        ),
+                    )
+                ],
+            )
+
+        class _FakeStream:
+            response = SimpleNamespace(headers={})
+
+            def __iter__(self):
+                yield _chunk("Hello")
+                yield _chunk(" world", finish_reason="stop")
+
+            def close(self):
+                pass
+
+        def _create(**kwargs):
+            calls.append(kwargs.get("extra_body", {}))
+            if len(calls) == 1:
+                raise self._chat_error()
+            return _FakeStream()
+
+        monkeypatch.setenv("GPTME_TEST_MAX_RETRIES", "1")
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=_create))
+        )
+        monkeypatch.setattr(llm_openai, "get_client", lambda provider: client)
+        monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+        monkeypatch.setattr(llm_openai, "_should_use_responses_api", lambda *a: False)
+
+        gen = llm_openai.stream([Message("user", "Hi")], model, None)
+        assert next(gen) == "Hello"
+        gen.close()
+
+        assert llm_openai._openrouter_relaxed_remembered(key)
+        assert len(calls) == 2
+        assert calls[0]["provider"]["require_parameters"] is True
+        assert "require_parameters" not in calls[1]["provider"]
+
+    def test_bounded_request_ignores_relaxed_memo(self, monkeypatch):
+        """Strict request bounds must not start relaxed from the memo."""
+        completion = self._success_completion()
+        raw_ok = SimpleNamespace(parse=lambda: completion, headers={})
+        calls = []
+
+        def _create(**kwargs):
+            calls.append(kwargs.get("extra_body", {}))
+            return raw_ok
+
+        self._setup_openrouter_chat(monkeypatch, _create)
+        model = "openrouter/deepseek/deepseek-v4-flash-0731"
+        key = "openrouter:deepseek/deepseek-v4-flash-0731"
+        llm_openai._remember_openrouter_relaxed(key)
+        assert llm_openai._openrouter_relaxed_remembered(key)
+        monkeypatch.setattr(llm_openai, "strict_request_bounds_active", lambda: True)
+
+        llm_openai.chat([Message(role="user", content="Hi")], model, None)
+
+        # The memo is ignored: the bounded call still tries strict routing first.
+        assert len(calls) == 1
+        assert calls[0]["provider"]["require_parameters"] is True
+
+    @pytest.mark.parametrize("max_requests", [1, 2])
+    def test_bounded_no_endpoints_preserves_error_without_memo(
+        self, monkeypatch, max_requests
+    ):
+        """A bounded strict miss must not relax routing or seed the memo."""
+        from gptme.llm.request_limits import request_limits
+
+        err = self._chat_error()
+        create = self._setup_openrouter_chat(monkeypatch, err)
+        client = llm_openai.get_client("openrouter")
+        monkeypatch.setattr(
+            client, "base_url", "https://openrouter.ai/api/v1", raising=False
+        )
+        monkeypatch.setattr(client, "max_retries", 0, raising=False)
+        monkeypatch.setattr(
+            client, "_client", SimpleNamespace(follow_redirects=False), raising=False
+        )
+        model = "openrouter/deepseek/deepseek-v4-flash-0731"
+        key = "openrouter:deepseek/deepseek-v4-flash-0731"
+
+        with (
+            request_limits(model, 10000, max_requests),
+            pytest.raises(openai.APIStatusError) as excinfo,
+        ):
+            llm_openai.chat([Message(role="user", content="Hi")], model, None)
+
+        assert excinfo.value is err
+        assert create.call_count == 1
+        provider = create.call_args.kwargs["extra_body"]["provider"]
+        assert provider["require_parameters"] is True
+        assert provider["data_collection"] == "deny"
+        assert not llm_openai._openrouter_relaxed_remembered(key)
+
+    @pytest.mark.parametrize("strict_fails", [False, True])
+    @pytest.mark.parametrize("remembered", [False, True])
+    def test_bounded_stream_never_relaxes(self, monkeypatch, strict_fails, remembered):
+        """Even a direct internal stream call must not weaken strict routing."""
+        from gptme.llm.request_limits import request_limits
+
+        model = "openrouter/deepseek/deepseek-v4-flash-0731"
+        key = "openrouter:deepseek/deepseek-v4-flash-0731"
+        if remembered:
+            llm_openai._remember_openrouter_relaxed(key)
+        err = self._chat_error()
+        calls = []
+
+        def _create(**kwargs):
+            calls.append(kwargs["extra_body"])
+            if strict_fails:
+                raise err
+            return iter(
+                [
+                    SimpleNamespace(
+                        usage=None,
+                        choices=[
+                            SimpleNamespace(
+                                finish_reason="stop",
+                                delta=SimpleNamespace(content="Hi", tool_calls=None),
+                            )
+                        ],
+                    )
+                ]
+            )
+
+        client = SimpleNamespace(
+            base_url="https://openrouter.ai/api/v1",
+            max_retries=0,
+            _client=SimpleNamespace(follow_redirects=False),
+            chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+        )
+        monkeypatch.setattr(llm_openai, "get_client", lambda provider: client)
+        monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+        monkeypatch.setattr(llm_openai, "_should_use_responses_api", lambda *a: False)
+        monkeypatch.setenv("GPTME_TEST_MAX_RETRIES", "1")
+
+        with request_limits(model, 10000, 2):
+            if strict_fails:
+                with pytest.raises(openai.APIStatusError) as excinfo:
+                    list(llm_openai.stream([Message("user", "Hi")], model, None))
+                assert excinfo.value is err
+            else:
+                list(llm_openai.stream([Message("user", "Hi")], model, None))
+
+        assert len(calls) == 1
+        assert calls[0]["provider"]["require_parameters"] is True
+        assert calls[0]["provider"]["data_collection"] == "deny"
+        assert llm_openai._openrouter_relaxed_remembered(key) is remembered
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_failed_relaxed_retry_does_not_seed_memo(self, monkeypatch, streaming):
+        """An unsuccessful fallback must not relax the next request."""
+        model = "openrouter/deepseek/deepseek-v4-flash-0731"
+        key = "openrouter:deepseek/deepseek-v4-flash-0731"
+        strict_error = self._chat_error()
+        relaxed_error = _make_api_status_error("Unsupported parameter", 400)
+        calls = []
+
+        def _create(**kwargs):
+            calls.append(kwargs["extra_body"])
+            if len(calls) % 2:
+                raise strict_error
+            raise relaxed_error
+
+        if streaming:
+            client = SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=_create))
+            )
+            monkeypatch.setattr(llm_openai, "get_client", lambda provider: client)
+            monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+            monkeypatch.setattr(
+                llm_openai, "_should_use_responses_api", lambda *a: False
+            )
+        else:
+            self._setup_openrouter_chat(monkeypatch, _create)
+        monkeypatch.setenv("GPTME_TEST_MAX_RETRIES", "1")
+
+        for _ in range(2):
+            with pytest.raises(openai.APIStatusError) as excinfo:
+                if streaming:
+                    list(llm_openai.stream([Message("user", "Hi")], model, None))
+                else:
+                    llm_openai.chat([Message("user", "Hi")], model, None)
+            assert excinfo.value is relaxed_error
+            assert not llm_openai._openrouter_relaxed_remembered(key)
+
+        assert len(calls) == 4
+        for strict, relaxed in zip(calls[::2], calls[1::2]):
+            assert strict["provider"]["require_parameters"] is True
+            assert "require_parameters" not in relaxed["provider"]
+            assert relaxed["provider"]["data_collection"] == "deny"
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_relaxed_response_failure_does_not_seed_memo(self, monkeypatch, streaming):
+        """HTTP success alone does not prove that a fallback response is usable."""
+        import httpx
+
+        model = "openrouter/deepseek/deepseek-v4-flash-0731"
+        key = "openrouter:deepseek/deepseek-v4-flash-0731"
+        err = httpx.RemoteProtocolError("broken response body")
+        calls = []
+
+        def fail_parse():
+            raise err
+
+        class BrokenStream:
+            response = SimpleNamespace(headers={})
+
+            def __iter__(self):
+                raise err
+                yield  # Make the failure occur during iteration, not construction.
+
+        def _create(**kwargs):
+            calls.append(kwargs["extra_body"])
+            if len(calls) % 2:
+                raise self._chat_error()
+            if streaming:
+                return BrokenStream()
+            return SimpleNamespace(parse=fail_parse, headers={})
+
+        if streaming:
+            client = SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=_create))
+            )
+            monkeypatch.setattr(llm_openai, "get_client", lambda provider: client)
+            monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+            monkeypatch.setattr(
+                llm_openai, "_should_use_responses_api", lambda *a: False
+            )
+        else:
+            self._setup_openrouter_chat(monkeypatch, _create)
+        monkeypatch.setenv("GPTME_TEST_MAX_RETRIES", "1")
+
+        for _ in range(2):
+            with pytest.raises(httpx.RemoteProtocolError) as excinfo:
+                if streaming:
+                    list(llm_openai.stream([Message("user", "Hi")], model, None))
+                else:
+                    llm_openai.chat([Message("user", "Hi")], model, None)
+            assert excinfo.value is err
+            assert not llm_openai._openrouter_relaxed_remembered(key)
+        assert len(calls) == 4
+        assert all(c["provider"]["require_parameters"] for c in calls[::2])
+
+    def test_relaxed_routing_memo_expires(self, monkeypatch):
+        """The memo is bounded: after the TTL, strict routing is tried again."""
+        now = [1000.0]
+        monkeypatch.setattr(llm_openai.time, "monotonic", lambda: now[0])
+        model = "deepseek/deepseek-v4-flash-0731"
+        llm_openai._remember_openrouter_relaxed(model)
+        assert llm_openai._openrouter_relaxed_remembered(model)
+        assert not llm_openai._openrouter_relaxed_remembered("other/model")
+        now[0] += llm_openai._OPENROUTER_RELAXED_TTL_S
+        assert not llm_openai._openrouter_relaxed_remembered(model)
+
+    def test_relaxed_routing_memo_serializes_expiry_cleanup(self, monkeypatch):
+        """A reader cannot remove a stale key while a writer is deleting it."""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        deleting = Event()
+        resume = Event()
+        reading = Event()
+        read_finished = Event()
+
+        class PausedCleanup(dict):
+            def __delitem__(self, key):
+                deleting.set()
+                assert resume.wait(5), "cleanup was not released"
+                super().__delitem__(key)
+
+        monkeypatch.setattr(
+            llm_openai, "_openrouter_relaxed_until", PausedCleanup({"expired": 0.0})
+        )
+
+        def read_expired():
+            reading.set()
+            try:
+                return llm_openai._openrouter_relaxed_remembered("expired")
+            finally:
+                read_finished.set()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writer = pool.submit(llm_openai._remember_openrouter_relaxed, "new")
+            try:
+                assert deleting.wait(5), "cleanup did not start"
+                reader = pool.submit(read_expired)
+                assert reading.wait(5), "reader did not start"
+                assert not read_finished.wait(0.1), "reader raced with cleanup"
+            finally:
+                resume.set()
+            writer.result(timeout=5)
+            assert reader.result(timeout=5) is False
+        assert set(llm_openai._openrouter_relaxed_until) == {"new"}
+
+    def test_relaxed_routing_memo_prunes_expired_entries(self, monkeypatch):
+        """Expired entries are dropped when a new key is remembered."""
+        now = [1000.0]
+        monkeypatch.setattr(llm_openai.time, "monotonic", lambda: now[0])
+        llm_openai._remember_openrouter_relaxed("one/model")
+        now[0] += llm_openai._OPENROUTER_RELAXED_TTL_S
+        llm_openai._remember_openrouter_relaxed("two/model")
+        assert set(llm_openai._openrouter_relaxed_until) == {"two/model"}
+
+
+class TestOpenAIStreamMalformedChunk:
+    """stream() must convert an SDK chunk-parsing crash into a retryable
+    provider/protocol error carrying model + provider context, while
+    re-raising real SDK and httpx errors unchanged.
+
+    Regression guard for the minimax-m3 `list index out of range` crash
+    (gptme/llm/llm_openai.py stream(), 2026-09-28) that died opaque and
+    unclassifiable. Wrapping as ValueError was not enough: retry and
+    interactive recovery do not recognize ValueError. See gptme/gptme#3984.
+    """
+
+    @staticmethod
+    def _setup_stream(monkeypatch, stream_obj):
+        from gptme.message import Message
+
+        mock_client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=lambda **kwargs: stream_obj)
+            )
+        )
+        monkeypatch.setattr(llm_openai, "get_client", lambda provider: mock_client)
+        monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+        monkeypatch.setattr(
+            llm_openai, "_should_use_responses_api", lambda *args: False
+        )
+        # Avoid the autouse GPTME_TEST_MAX_RETRIES=2 backoff on retryable errors
+        # unless a test is specifically asserting retry behaviour.
+        monkeypatch.setenv("GPTME_TEST_MAX_RETRIES", "1")
+        return [Message(role="user", content="Hi")]
+
+    @staticmethod
+    def _raising_stream(exc: BaseException):
+        """openai.Stream-shaped stub: parsing crashes on next(), not iter().
+
+        The SDK's Stream.__iter__ is a generator; Stream.__next__ forwards to
+        the internal __stream__ iterator where malformed SSE parsing raises.
+        A generator __iter__ that raises before its first yield happens to
+        exercise next() too, but it hides the real crash site.
+        """
+
+        class _BadStream:
+            response = SimpleNamespace(headers={})
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                raise exc
+
+        return _BadStream()
+
+    def test_malformed_chunk_raises_retryable_protocol_error(self, monkeypatch):
+        """A chunk-parsing IndexError surfaces as httpx.RemoteProtocolError."""
+        import httpx
+
+        from gptme.llm import is_provider_error, mark_llm_reply_origin
+
+        messages = self._setup_stream(
+            monkeypatch, self._raising_stream(IndexError("list index out of range"))
+        )
+        with pytest.raises(
+            httpx.RemoteProtocolError, match="OpenAI stream iteration failed"
+        ) as excinfo:
+            list(
+                llm_openai.stream(
+                    messages,
+                    "openrouter/minimax/minimax-m3",
+                    None,
+                )
+            )
+        err = excinfo.value
+        msg = str(err)
+        assert "OpenAI stream iteration failed" in msg
+        assert "minimax-m3" in msg
+        assert "openrouter" in msg
+        assert "list index out of range" in msg
+        assert isinstance(err.__cause__, IndexError)
+        assert not is_provider_error(err)
+        mark_llm_reply_origin(err)
+        assert is_provider_error(err)
+
+    def test_httpx2_error_during_iteration_reraises_unchanged(self, monkeypatch):
+        """openai 3's httpx2 transport errors keep their type mid-stream."""
+        import httpx2
+
+        err = httpx2.ReadTimeout("read timed out")
+        messages = self._setup_stream(monkeypatch, self._raising_stream(err))
+        with pytest.raises(httpx2.ReadTimeout) as excinfo:
+            list(
+                llm_openai.stream(
+                    messages, "openrouter/deepseek/deepseek-v4-flash-0731", None
+                )
+            )
+        assert excinfo.value is err
+
+    def test_api_error_during_iteration_reraises_unchanged(self, monkeypatch):
+        """A real provider API error mid-stream is not converted."""
+        err = _make_api_status_error(
+            "rate limited", 429, body={"error": "rate limited"}
+        )
+
+        messages = self._setup_stream(monkeypatch, self._raising_stream(err))
+        with pytest.raises(openai.APIStatusError) as excinfo:
+            list(
+                llm_openai.stream(
+                    messages,
+                    "openrouter/deepseek/deepseek-v4-flash-0731",
+                    None,
+                )
+            )
+        assert excinfo.value is err
+
+    def test_httpx_transport_error_during_iteration_reraises_unchanged(
+        self, monkeypatch
+    ):
+        """Raw httpx transport errors keep retry handling; not wrapped."""
+        import httpx
+
+        err = httpx.ConnectError("connection reset")
+
+        messages = self._setup_stream(monkeypatch, self._raising_stream(err))
+        with pytest.raises(httpx.ConnectError) as excinfo:
+            list(
+                llm_openai.stream(
+                    messages,
+                    "openrouter/minimax/minimax-m3",
+                    None,
+                )
+            )
+        assert excinfo.value is err
+
+    def test_malformed_chunk_is_retried_before_output(self, monkeypatch):
+        """Malformed-chunk errors are retried by the stream decorator."""
+        calls = {"n": 0}
+
+        class _GoodStream:
+            response = SimpleNamespace(headers={})
+
+            def __iter__(self):
+                yield SimpleNamespace(
+                    usage=None,
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            delta=SimpleNamespace(content=None, tool_calls=None),
+                        )
+                    ],
+                )
+
+        def create(**_kwargs):
+            calls["n"] += 1
+            return (
+                self._raising_stream(IndexError("list index out of range"))
+                if calls["n"] < 2
+                else _GoodStream()
+            )
+
+        mock_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        monkeypatch.setattr(llm_openai, "get_client", lambda provider: mock_client)
+        monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+        monkeypatch.setattr(
+            llm_openai, "_should_use_responses_api", lambda *args: False
+        )
+        # Pin 2 attempts (one retry). GPTME_TEST_MAX_RETRIES only short-circuits
+        # the backoff; the decorator's loop count comes from get_max_retries(),
+        # so GPTME_LLM_MAX_RETRIES must be pinned too — otherwise a supported
+        # GPTME_LLM_MAX_RETRIES=1 gives the loop a single attempt and
+        # calls["n"]==2 fails.
+        monkeypatch.setenv("GPTME_TEST_MAX_RETRIES", "2")
+        monkeypatch.setenv("GPTME_LLM_MAX_RETRIES", "2")
+        monkeypatch.setattr(llm_openai, "backoff_wait", lambda *a, **k: False)
+
+        from gptme.message import Message
+
+        list(
+            llm_openai.stream(
+                [Message(role="user", content="Hi")],
+                "openrouter/minimax/minimax-m3",
+                None,
+            )
+        )
+        assert calls["n"] == 2
+
+    def test_responses_api_malformed_event_raises_retryable_protocol_error(
+        self, monkeypatch
+    ):
+        """The Responses API stream is guarded too (default for GPT-5/o-series).
+
+        Same class of SDK parsing crash as the Chat Completions path: a
+        malformed SSE event from the provider must not escape as an opaque
+        ``IndexError``, since native OpenAI GPT-5/o-series route through the
+        Responses API.
+        """
+        import httpx
+
+        from gptme.llm import is_provider_error, mark_llm_reply_origin
+
+        mock_client = SimpleNamespace(
+            responses=SimpleNamespace(
+                create=Mock(
+                    return_value=self._raising_stream(
+                        IndexError("list index out of range")
+                    )
+                )
+            )
+        )
+        monkeypatch.setattr(llm_openai, "get_client", lambda provider: mock_client)
+        monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+
+        with pytest.raises(
+            httpx.RemoteProtocolError, match="OpenAI stream iteration failed"
+        ) as excinfo:
+            list(
+                llm_openai._stream_responses(
+                    [Message(role="user", content="Hi")],
+                    "openai/gpt-5",
+                    None,
+                    get_model("openai/gpt-5"),
+                )
+            )
+        err = excinfo.value
+        assert "gpt-5" in str(err)
+        assert "openai" in str(err)
+        assert isinstance(err.__cause__, IndexError)
+        assert not is_provider_error(err)
+        mark_llm_reply_origin(err)
+        assert is_provider_error(err)
+
+    def test_consumer_throw_is_not_converted_to_protocol_error(self):
+        """Only next() is guarded; a consumer .throw() stays the original exception.
+
+        Wrapping ``yield next(iterator)`` in try/except catches exceptions thrown
+        into the generator at the yield point (``.throw()`` or ``yield from``)
+        and would misclassify a genuine consumer bug as a provider protocol
+        error. Regression for gptme/gptme#3984 AI-review P1.
+        """
+        import httpx
+
+        gen = llm_openai._guarded_stream_iter(
+            iter(["chunk"]),
+            model="openrouter/minimax/minimax-m3",
+            provider="openrouter",
+        )
+        assert next(gen) == "chunk"
+        with pytest.raises(IndexError, match="consumer bug") as excinfo:
+            gen.throw(IndexError("consumer bug"))
+        assert not isinstance(excinfo.value, httpx.RemoteProtocolError)
+        assert excinfo.value.__cause__ is None
+
+    def test_guard_converts_indexerror_from_next_not_iter(self):
+        """Directly exercise the next() boundary the SDK crash actually hits."""
+        import httpx
+
+        gen = llm_openai._guarded_stream_iter(
+            self._raising_stream(IndexError("list index out of range")),
+            model="openrouter/minimax/minimax-m3",
+            provider="openrouter",
+        )
+        with pytest.raises(
+            httpx.RemoteProtocolError, match="OpenAI stream iteration failed"
+        ) as excinfo:
+            next(gen)
+        assert isinstance(excinfo.value.__cause__, IndexError)
 
 
 class TestRecordUsageCacheTokens:
@@ -3414,6 +4631,34 @@ class TestRecordUsageCacheTokens:
         assert "cache_creation_tokens" not in metadata["usage"]
 
 
+@pytest.mark.parametrize(
+    ("model_id", "supports_verbosity"),
+    [
+        ("azure/gpt-35-turbo", False),
+        ("azure/gpt-35-turbo-16k", False),
+        ("azure/gpt-35-turbo-instruct", False),
+        ("local/gpt-35-turbo", False),
+        ("openai/gpt-4o", False),
+        ("openai/gpt-5", True),
+        ("openai/gpt-6-sol", True),
+        ("openai/gpt-6.1-sol", True),
+        ("openai/gpt-10", True),
+    ],
+)
+def test_verbosity_request_config_by_model(monkeypatch, model_id, supports_verbosity):
+    monkeypatch.setattr(llm_openai, "OPENAI_VERBOSITY", "low")
+    model = get_model(model_id)
+    assert model.provider != "unknown"
+
+    body = llm_openai.extra_body(model.provider, model)
+    text = _make_responses_text_config(None, model) or {}
+
+    for config in (body, text):
+        assert ("verbosity" in config) is supports_verbosity
+        if supports_verbosity:
+            assert config["verbosity"] == "low"
+
+
 class TestMaybeApplyVerbosity:
     """Tests for OPENAI_VERBOSITY request-body handling on GPT-5+ models."""
 
@@ -3446,6 +4691,17 @@ class TestMaybeApplyVerbosity:
         _maybe_apply_verbosity(body, model)
         assert body["verbosity"] == "low"
 
+    @pytest.mark.parametrize(
+        "model_id",
+        ["openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6-luna"],
+    )
+    def test_valid_level_applied_to_gpt6(self, monkeypatch, model_id):
+        monkeypatch.setattr(llm_openai, "OPENAI_VERBOSITY", "low")
+        body: dict = {}
+        model = get_model(model_id)
+        _maybe_apply_verbosity(body, model)
+        assert body["verbosity"] == "low"
+
     def test_invalid_level_ignored(self, monkeypatch, caplog):
         monkeypatch.setattr(llm_openai, "OPENAI_VERBOSITY", "verbose")
         monkeypatch.setattr(llm_openai, "_verbosity_warned", False)
@@ -3459,20 +4715,23 @@ class TestMaybeApplyVerbosity:
         assert "OPENAI_VERBOSITY" in caplog.text
         assert "verbose" in caplog.text
 
-    def test_invalid_level_warns_only_once(self, monkeypatch, caplog):
+    def test_invalid_level_warns_only_once(self, monkeypatch):
         monkeypatch.setattr(llm_openai, "OPENAI_VERBOSITY", "verbose")
         monkeypatch.setattr(llm_openai, "_verbosity_warned", False)
         model = get_model("openai/gpt-5")
-        import logging
 
-        logger_name = "gptme.llm.llm_openai"
-        with caplog.at_level(logging.WARNING, logger=logger_name):
+        # Patch the module logger directly. caplog record counts are not
+        # isolated under `make test` (`pytest -n 16`): sibling workers leak
+        # OPENAI_VERBOSITY warnings into this test (same class of flake as
+        # gptme/gptme#3896).
+        with patch.object(llm_openai.logger, "warning") as warning:
             _maybe_apply_verbosity({}, model)
             # Verify the flag was persisted (guards against parallel-state interference)
             assert llm_openai._verbosity_warned is True
             _maybe_apply_verbosity({}, model)
-        records = [record for record in caplog.records if record.name == logger_name]
-        assert sum("OPENAI_VERBOSITY" in record.getMessage() for record in records) == 1
+        warning.assert_called_once()
+        assert "OPENAI_VERBOSITY" in warning.call_args.args[0]
+        assert warning.call_args.args[1] == "verbose"
 
 
 class TestOpenrouterModelToModelmeta:
@@ -3486,6 +4745,18 @@ class TestOpenrouterModelToModelmeta:
             "architecture": {"modality": "text->text"},
             "supported_parameters": [],
         }
+
+    @pytest.mark.parametrize(
+        ("parameters", "expected"),
+        [(["tools", "parallel_tool_calls"], True), (["tools"], False), ([], False)],
+    )
+    def test_parallel_tool_calls(self, parameters: list[str], expected: bool) -> None:
+        from gptme.llm.llm_openai import openrouter_model_to_modelmeta
+
+        data = self._model_data("deepseek/deepseek-v4.1-flash-1214")
+        data["supported_parameters"] = parameters
+        meta = openrouter_model_to_modelmeta(data)
+        assert meta.supports_parallel_tool_calls is expected
 
     def test_native_id_no_change(self):
         """Direct OpenRouter API returns bare IDs — full should be openrouter/..."""
@@ -3501,9 +4772,47 @@ class TestOpenrouterModelToModelmeta:
         from gptme.llm.llm_openai import openrouter_model_to_modelmeta
 
         meta = openrouter_model_to_modelmeta(
-            self._model_data("openrouter/anthropic/claude-sonnet-4-20250514")
+            self._model_data("openrouter/anthropic/claude-sonnet-4-20250514"),
+            proxied=True,
         )
         assert meta.full == "openrouter/anthropic/claude-sonnet-4-20250514"
+
+    @pytest.mark.parametrize(
+        ("model_id", "proxied"),
+        [("openrouter/free", False), ("openrouter/openrouter/free", True)],
+    )
+    def test_genuine_openrouter_prefixed_id_is_kept(self, model_id, proxied):
+        """gptme/gptme#6904: "openrouter/free" became model "free", which 404s."""
+        from gptme.llm import _get_base_model
+        from gptme.llm.llm_openai import openrouter_model_to_modelmeta
+
+        meta = openrouter_model_to_modelmeta(
+            self._model_data(model_id), proxied=proxied
+        )
+        assert meta.full == "openrouter/openrouter/free"
+        assert _get_base_model(meta.full) == "openrouter/free"
+
+    @pytest.mark.parametrize("proxied", [False, True])
+    @patch("gptme.llm.llm_openai.requests.get")
+    @patch("gptme.llm.llm_openai.get_config")
+    def test_listing_strips_only_proxy_ids(self, mock_get_config, mock_get, proxied):
+        from gptme.llm.llm_openai import get_available_models
+
+        get_available_models.cache_clear()
+        env = {"OPENROUTER_API_KEY": "sk-or"}
+        if proxied:
+            env |= {"LLM_PROXY_API_KEY": "k", "LLM_PROXY_URL": "https://p/messages"}
+        mock_get_config.return_value.get_env.side_effect = env.get
+        mock_get_config.return_value.get_env_required.side_effect = env.__getitem__
+        model_id = "openrouter/openrouter/free" if proxied else "openrouter/free"
+        mock_get.return_value.json.return_value = {"data": [self._model_data(model_id)]}
+
+        try:
+            models = get_available_models("openrouter")
+        finally:
+            get_available_models.cache_clear()
+
+        assert [m.full for m in models] == ["openrouter/openrouter/free"]
 
 
 class TestGetAvailableModels:
@@ -3538,7 +4847,7 @@ class TestGetAvailableModels:
         mock_requests_get.assert_called_once_with(
             "https://auth.gptme.ai/functions/v1/models",
             headers={"Authorization": "Bearer gptme-token"},
-            timeout=10,
+            timeout=(3, 10),
         )
         assert len(models) == 1
         assert models[0].provider == "gptme"
@@ -3548,6 +4857,65 @@ class TestGetAvailableModels:
 
 class TestResolveMaxTokens:
     """Tests for _resolve_max_tokens — OpenRouter default-max-tokens behavior."""
+
+    @pytest.fixture(autouse=True)
+    def _model_meta(self, monkeypatch):
+        """Pin model metadata so no test fetches the OpenRouter model list.
+
+        Defaults to an unknown output limit, which falls back to 16000.
+        Tests that need metadata set ``self.meta``.
+        """
+        from gptme.llm import models
+        from gptme.llm.models import ModelMeta
+
+        self.meta = ModelMeta("openrouter", "vendor/model", context=200_000)
+        monkeypatch.setattr(models, "get_model", lambda _model: self.meta)
+
+    @pytest.mark.parametrize(
+        ("context", "max_output", "expected"),
+        [
+            # Model's own limit when it leaves room for input and is under the
+            # fixed ceiling.
+            (1_000_000, 24_000, 24_000),
+            # Large limits stop at the 32k ceiling, not 1/8 of the window
+            # (Sonnet 4.6; DeepSeek V4.1 near-window limit).
+            (1_000_000, 64_000, 32_000),
+            (1_048_576, 384_000, 32_000),
+            # Window cap still applies below the ceiling.
+            (200_000, 64_000, 25_000),
+            # Unknown context window falls back to the 16k floor.
+            (None, 64_000, 16_000),
+            # max_output == context (xai/moonshot) on a small window: 16k floor.
+            (100_000, 100_000, 16_000),
+            # A limit below the floor is the model's real maximum.
+            (128_000, 8_192, 8_192),
+            # Unknown output limit keeps the 16k fallback.
+            (1_000_000, None, 16_000),
+        ],
+    )
+    def test_openrouter_default_from_metadata(
+        self, monkeypatch, context, max_output, expected
+    ):
+        """The OpenRouter default comes from model metadata, bounded by the window."""
+        from gptme.llm import _resolve_max_tokens
+        from gptme.llm.models import ModelMeta
+
+        monkeypatch.delenv("GPTME_MAX_TOKENS", raising=False)
+        self.meta = ModelMeta(
+            "openrouter", "vendor/model", context=context, max_output=max_output
+        )
+        assert _resolve_max_tokens("openrouter/vendor/model", None) == expected
+
+    def test_openrouter_default_survives_metadata_lookup_error(self, monkeypatch):
+        """A failing model lookup falls back to 16000 instead of raising."""
+        from gptme.llm import _resolve_max_tokens, models
+
+        def _boom(_model):
+            raise RuntimeError("no metadata")
+
+        monkeypatch.delenv("GPTME_MAX_TOKENS", raising=False)
+        monkeypatch.setattr(models, "get_model", _boom)
+        assert _resolve_max_tokens("openrouter/vendor/model", None) == 16_000
 
     def test_explicit_max_tokens_passthrough(self, monkeypatch):
         """Explicit max_tokens is passed through unchanged."""
@@ -3566,7 +4934,7 @@ class TestResolveMaxTokens:
         assert result is None
 
     def test_openrouter_default_applied(self, monkeypatch):
-        """OpenRouter models get the 16k default when no env var or explicit max_tokens."""
+        """Unknown output limit: OpenRouter falls back to the 16k default."""
         from gptme.llm import _resolve_max_tokens
 
         monkeypatch.delenv("GPTME_MAX_TOKENS", raising=False)
@@ -3634,6 +5002,30 @@ class TestResolveMaxTokens:
             "openrouter/anthropic/claude-sonnet-4-20250514", None
         )
         assert result == 16000
+
+    def test_explicit_arg_is_explicit(self, monkeypatch):
+        from gptme.llm import _max_tokens_is_explicit
+
+        monkeypatch.delenv("GPTME_MAX_TOKENS", raising=False)
+        assert _max_tokens_is_explicit("openrouter/vendor/model", 65536) is True
+
+    def test_env_is_explicit_for_openrouter(self, monkeypatch):
+        from gptme.llm import _max_tokens_is_explicit
+
+        monkeypatch.setenv("GPTME_MAX_TOKENS", "65536")
+        assert _max_tokens_is_explicit("openrouter/vendor/model", None) is True
+
+    def test_env_is_not_explicit_for_openai(self, monkeypatch):
+        from gptme.llm import _max_tokens_is_explicit
+
+        monkeypatch.setenv("GPTME_MAX_TOKENS", "65536")
+        assert _max_tokens_is_explicit("openai/gpt-5", None) is False
+
+    def test_default_is_not_explicit(self, monkeypatch):
+        from gptme.llm import _max_tokens_is_explicit
+
+        monkeypatch.delenv("GPTME_MAX_TOKENS", raising=False)
+        assert _max_tokens_is_explicit("openrouter/vendor/model", None) is False
 
 
 class TestSpec2ToolStrictSchema:
@@ -3773,6 +5165,59 @@ class TestSpec2ToolStrictSchema:
         )
         result = _spec2tool(spec, model)
         assert result["function"]["strict"] is True
+
+
+class TestSpec2ToolProviderCoverage:
+    """Every provider whose models default to the "tool" format must serialize.
+
+    ``OPENAI_COMPAT_PROVIDERS`` stamps each of its models with
+    ``default_tool_format="tool"``, so if ``_spec2tool`` rejects the provider the
+    default configuration crashes with "Provider doesn't support tools API"
+    before a request is sent. gemini, groq, and xai did exactly that — the two
+    lists had silently drifted (dogfood 2026-10-01).
+    """
+
+    def _spec(self) -> "ToolSpec":
+        from gptme.tools.base import Parameter, ToolSpec
+
+        return ToolSpec(
+            name="test",
+            desc="A test tool",
+            parameters=[
+                Parameter(name="x", type="string", description="arg", required=True)
+            ],
+        )
+
+    def test_all_openai_compat_providers_serialize(self):
+        from typing import cast
+
+        from gptme.llm.llm_openai import _spec2tool
+        from gptme.llm.models import OPENAI_COMPAT_PROVIDERS, Provider
+        from gptme.llm.models.types import ModelMeta
+
+        for provider in sorted(OPENAI_COMPAT_PROVIDERS):
+            model = ModelMeta(
+                provider=cast("Provider", provider),
+                model=f"{provider}/test",
+                context=4096,
+            )
+            result = _spec2tool(self._spec(), model)
+            assert result["type"] == "function", provider
+            assert result["function"]["name"] == "test", provider
+
+    def test_registry_gemini_tool_format_matches_serializer(self):
+        """gemini's registry default_tool_format must be serializable.
+
+        Regression: ``gptme -m gemini/… --non-interactive "…"`` with default
+        flags crashed with "Fatal error: Provider doesn't support tools API".
+        """
+        from gptme.llm.llm_openai import _spec2tool
+        from gptme.llm.models import get_model
+
+        model = get_model("gemini/gemini-3-flash-preview")
+        assert model.default_tool_format == "tool"
+        result = _spec2tool(self._spec(), model)
+        assert result["function"]["name"] == "test"
 
 
 class TestSpec2ToolDescription:
@@ -3953,8 +5398,10 @@ class TestIsProxy:
         [
             # no suffix: init() appends /messages, httpx normalizes with trailing slash
             ("http://127.0.0.1:8080", "http://127.0.0.1:8080/messages/"),
-            # trailing slash: double slash preserved in client base_url
-            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080//messages/"),
+            # trailing slash: init() strips it before appending /messages
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080/messages/"),
+            # messages suffix plus trailing slash: do not append another /messages
+            ("http://127.0.0.1:8080/messages/", "http://127.0.0.1:8080/messages/"),
             # already has /messages: init() leaves it unchanged, httpx adds trailing slash
             ("http://127.0.0.1:8080/messages", "http://127.0.0.1:8080/messages/"),
         ],
@@ -3994,6 +5441,7 @@ def test_handle_tools_keeps_pairing_for_unavailable_tool_call():
     strict providers (DeepSeek) 400 every later request: "Messages with role
     'tool' must be a response to a preceding message with 'tool_calls'".
     """
+    clear_tools()  # init_tools() is additive; start without the default set
     init_tools(allowlist=["shell"])
     assert get_tool("read") is None
 
@@ -4059,3 +5507,1821 @@ def test_handle_tools_demotes_orphan_tool_result_to_user_text():
         text = content
     assert isinstance(text, str)
     assert "stale output" in text
+
+
+class TestNonStreamToolCalls:
+    """Non-stream chat() must keep tool calls and text regardless of finish_reason.
+
+    Some OpenAI-compatible backends (Gemini compat, some vLLM/Ollama builds)
+    return tool calls with finish_reason="stop", and a "tool_calls" response can
+    carry assistant text. The streaming path keeps both; non-stream must too.
+    """
+
+    @staticmethod
+    def _completion(
+        finish_reason: str, content: str | None, reasoning: str | None = None
+    ):
+        from openai.types.chat import ChatCompletionMessageToolCall
+        from openai.types.completion_usage import CompletionUsage
+
+        tool_call = ChatCompletionMessageToolCall.model_validate(
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "shell", "arguments": '{"command": "ls"}'},
+            }
+        )
+        return SimpleNamespace(
+            usage=CompletionUsage.model_validate(
+                {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            ),
+            choices=[
+                SimpleNamespace(
+                    finish_reason=finish_reason,
+                    message=SimpleNamespace(
+                        content=content,
+                        tool_calls=[tool_call],
+                        reasoning_content=reasoning,
+                    ),
+                )
+            ],
+        )
+
+    @pytest.mark.parametrize("finish_reason", ["stop", "tool_calls"])
+    @pytest.mark.parametrize("content", [None, "Let me check."])
+    def test_chat_keeps_tool_calls_and_content(
+        self, monkeypatch, finish_reason, content
+    ):
+        completion = self._completion(finish_reason, content)
+        raw = SimpleNamespace(parse=lambda: completion, headers={})
+        mock_client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    with_raw_response=SimpleNamespace(create=Mock(return_value=raw))
+                )
+            )
+        )
+        monkeypatch.setattr(llm_openai, "get_client", lambda provider: mock_client)
+        monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+        monkeypatch.setattr(
+            llm_openai, "_should_use_responses_api", lambda *args: False
+        )
+
+        result, _ = llm_openai.chat(
+            [Message(role="user", content="Hi")],
+            "openrouter/deepseek/deepseek-v4-flash-0731",
+            None,
+        )
+
+        tool_line = '@shell(call_1): {"command": "ls"}'
+        expected = f"{content}\n{tool_line}" if content else tool_line
+        assert result == expected
+
+    @pytest.mark.parametrize("finish_reason", ["stop", "tool_calls"])
+    def test_chat_orders_reasoning_before_content_and_tool_calls(
+        self, monkeypatch, finish_reason
+    ):
+        """Reasoning, text and tool calls together: think block first, tool last."""
+        completion = self._completion(finish_reason, "Let me check.", "Need to list.")
+        raw = SimpleNamespace(parse=lambda: completion, headers={})
+        mock_client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    with_raw_response=SimpleNamespace(create=Mock(return_value=raw))
+                )
+            )
+        )
+        monkeypatch.setattr(llm_openai, "get_client", lambda provider: mock_client)
+        monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+        monkeypatch.setattr(
+            llm_openai, "_should_use_responses_api", lambda *args: False
+        )
+
+        result, _ = llm_openai.chat(
+            [Message(role="user", content="Hi")],
+            "openrouter/deepseek/deepseek-v4-flash-0731",
+            None,
+        )
+
+        assert result == (
+            "<think>\nNeed to list.\n</think>\n\n"
+            "Let me check.\n"
+            '@shell(call_1): {"command": "ls"}'
+        )
+
+
+# ---------------------------------------------------------------------------
+# Degeneration guard tests
+# ---------------------------------------------------------------------------
+
+
+class TestRepetitionDetector:
+    """Unit tests for the _RepetitionDetector sliding-window n-gram guard."""
+
+    def _make_detector(self, **kwargs):
+        from gptme.llm.llm_openai import _RepetitionDetector
+
+        kwargs.setdefault("threshold", 0.8)
+        kwargs.setdefault("check_interval", 50)
+        kwargs.setdefault("min_content", 100)
+        return _RepetitionDetector(**kwargs)
+
+    def test_clean_text_does_not_trip(self):
+        # Sequential number string: "0 1 2 3 ... 499" — every 32-char window is unique.
+        det = self._make_detector()
+        clean = " ".join(str(i) for i in range(500))
+        tripped = det.feed(clean)
+        assert not tripped
+        assert det.score < 0.5
+
+    def test_highly_repetitive_text_trips(self):
+        det = self._make_detector(trip_count=3)
+        # Short repeating pattern: period < ngram_size → every window after the
+        # first period is a duplicate → score near 1.0.
+        repeated = "REPEAT REPEAT REPEAT REPEAT " * 50
+        tripped = det.feed(repeated)
+        assert tripped
+        assert det.score >= 0.8
+
+    def test_trip_count_gate(self):
+        """Guard must see trip_count consecutive checks before tripping."""
+        from gptme.llm.llm_openai import _RepetitionDetector
+
+        # Use trip_count=5 and check_interval=200 so we can control exactly
+        # how many intervals fire by feeding content in known-size batches.
+        det = _RepetitionDetector(
+            threshold=0.7,
+            check_interval=200,
+            min_content=200,
+            trip_count=5,
+        )
+        # Highly repetitive chunk just under (trip_count-1) * check_interval
+        # above min_content: fires exactly (trip_count-1) checks.
+        repeated = "PATTERN " * 100  # 800 chars → (800-200)/200 = 3 full intervals
+        det.feed(repeated)
+        assert not det.tripped
+        assert det._consecutive >= 1  # at least one above-threshold check fired
+
+        # One more large repetitive chunk pushes it over trip_count.
+        det.feed(repeated)
+        assert det.tripped
+
+    def test_feed_is_noop_after_trip(self):
+        det = self._make_detector(trip_count=3)
+        repeated = "SAME SAME SAME SAME SAME SAME " * 50
+        det.feed(repeated)
+        assert det.tripped
+        old_score = det.score
+        det.feed(" ".join(str(i) for i in range(200)))
+        # Score doesn't change after tripping.
+        assert det.score == old_score
+
+    def test_score_zero_for_short_window(self):
+        """No check fires before min_content threshold is reached."""
+        det = self._make_detector(min_content=1000)
+        det.feed("short text")
+        assert det.score == 0.0
+
+    def test_code_block_skips_content(self):
+        """Content inside a code fence should not advance the clean counter."""
+        det = self._make_detector(min_content=200, check_interval=50)
+        code_fence_content = "```\n" + ("x = 1\n" * 100) + "```\n"
+        det.feed(code_fence_content)
+        # Only the closing fence line (4 chars) is counted as clean content
+        # since the opening fence immediately flips the code-block state.
+        assert det._clean_len < 20
+
+    def test_oversized_single_line_still_trips(self):
+        """A line longer than the window must not empty the scoring buffer."""
+        det = self._make_detector(
+            trip_count=3, window=200, check_interval=50, min_content=100
+        )
+        # One newline-free, highly repetitive chunk far larger than the window:
+        # trimming must keep its tail rather than evict the whole chunk.
+        tripped = det.feed("AB" * 5000)
+        assert tripped
+        assert det.score >= 0.8
+
+
+class TestDegenerationThreshold:
+    """Tests for the _degeneration_threshold() env-var parser."""
+
+    def test_default_returns_default_value(self, monkeypatch):
+        from gptme.llm._degeneration import (
+            _DEGEN_THRESHOLD_DEFAULT,
+            _degeneration_threshold,
+        )
+
+        monkeypatch.delenv("GPTME_DEGENERATION_THRESHOLD", raising=False)
+        assert _degeneration_threshold() == _DEGEN_THRESHOLD_DEFAULT
+
+    def test_disabled_via_zero(self, monkeypatch):
+        from gptme.llm.llm_openai import _degeneration_threshold
+
+        monkeypatch.setenv("GPTME_DEGENERATION_THRESHOLD", "0")
+        assert _degeneration_threshold() is None
+
+    def test_disabled_via_false(self, monkeypatch):
+        from gptme.llm.llm_openai import _degeneration_threshold
+
+        monkeypatch.setenv("GPTME_DEGENERATION_THRESHOLD", "false")
+        assert _degeneration_threshold() is None
+
+    def test_custom_float(self, monkeypatch):
+        from gptme.llm.llm_openai import _degeneration_threshold
+
+        monkeypatch.setenv("GPTME_DEGENERATION_THRESHOLD", "0.75")
+        assert _degeneration_threshold() == pytest.approx(0.75)
+
+    def test_invalid_string_returns_default(self, monkeypatch):
+        from gptme.llm._degeneration import (
+            _DEGEN_THRESHOLD_DEFAULT,
+            _degeneration_threshold,
+        )
+
+        monkeypatch.setenv("GPTME_DEGENERATION_THRESHOLD", "not-a-number")
+        assert _degeneration_threshold() == _DEGEN_THRESHOLD_DEFAULT
+
+
+class TestExtraBodyProviderIgnore:
+    """Tests for provider_ignore parameter in extra_body()."""
+
+    @staticmethod
+    def _make_model(model: str, **kwargs):
+        from gptme.llm.models.types import ModelMeta
+
+        return ModelMeta(
+            provider=kwargs.pop("provider", "openrouter"),
+            model=model,
+            context=kwargs.pop("context", 128000),
+            **kwargs,
+        )
+
+    def test_provider_ignore_added_to_openrouter_prefs(self):
+        from gptme.llm.llm_openai import extra_body
+
+        meta = self._make_model("deepseek/deepseek-v4-flash-0731")
+        body = extra_body("openrouter", meta, provider_ignore=["together"])
+        assert body["provider"]["ignore"] == ["together"]
+
+    def test_provider_ignore_none_omits_key(self):
+        from gptme.llm.llm_openai import extra_body
+
+        meta = self._make_model("deepseek/deepseek-v4-flash-0731")
+        body = extra_body("openrouter", meta, provider_ignore=None)
+        assert "ignore" not in body.get("provider", {})
+
+    def test_provider_ignore_empty_list_omits_key(self):
+        from gptme.llm.llm_openai import extra_body
+
+        meta = self._make_model("deepseek/deepseek-v4-flash-0731")
+        body = extra_body("openrouter", meta, provider_ignore=[])
+        assert "ignore" not in body.get("provider", {})
+
+    def test_provider_ignore_lowercases_ids(self):
+        from gptme.llm.llm_openai import extra_body
+
+        meta = self._make_model("deepseek/deepseek-v4-flash-0731")
+        body = extra_body("openrouter", meta, provider_ignore=["Together", "FIREWORKS"])
+        assert body["provider"]["ignore"] == ["together", "fireworks"]
+
+    def test_provider_ignore_not_added_for_non_openrouter(self):
+        from gptme.llm.llm_openai import extra_body
+
+        meta = self._make_model("gpt-4o", provider="openai")
+        body = extra_body("openai", meta, provider_ignore=["together"])
+        # Non-OpenRouter providers have no provider routing prefs at all.
+        assert "provider" not in body
+
+
+class TestDegenerationMetadata:
+    """Verify that degeneration data is populated in MessageMetadata."""
+
+    def test_metadata_field_exists(self):
+        from gptme.message import DegenerationData, MessageMetadata
+
+        meta: MessageMetadata = {
+            "model": "openrouter/deepseek/deepseek-v4-flash-0731",
+            "degeneration": DegenerationData(
+                provider="together",
+                score=0.92,
+                retried=True,
+            ),
+        }
+        assert meta["degeneration"]["provider"] == "together"
+        assert meta["degeneration"]["score"] == pytest.approx(0.92)
+        assert meta["degeneration"]["retried"] is True
+
+
+class TestDegenerationDetectorCodeScoring:
+    """The guard scores only non-code text and tolerates split fences."""
+
+    def _make(self, **kwargs):
+        from gptme.llm.llm_openai import _RepetitionDetector
+
+        kwargs.setdefault("threshold", 0.8)
+        kwargs.setdefault("check_interval", 50)
+        kwargs.setdefault("min_content", 100)
+        return _RepetitionDetector(**kwargs)
+
+    def test_repetitive_code_block_does_not_trip(self):
+        det = self._make()
+        # Unique non-code prefix so the check cadence advances.
+        prefix = " ".join(str(i) for i in range(300)) + "\n"
+        code = "```python\n" + ("x = x + 1\n" * 100) + "```\n"
+        det.feed(prefix + code)
+        assert det.checks_performed >= 1
+        assert not det.tripped
+        # The repetitive code never reaches the scored buffer.
+        assert det.score < 0.5
+
+    def test_fence_split_across_chunks_is_excluded(self):
+        det = self._make()
+        prefix = " ".join(str(i) for i in range(300)) + "\n``"
+        det.feed(prefix)
+        det.feed("`\n")
+        det.feed("x = x + 1\n" * 200)
+        assert not det.tripped
+        assert det.score < 0.5
+
+    def test_scored_buffer_is_bounded_to_window(self):
+        det = self._make(window=200, min_content=100_000)
+        det.feed("alpha beta gamma delta\n" * 500)
+        # Buffer holds at most the window (plus one final line).
+        assert det._window_len <= 200 + len("alpha beta gamma delta\n")
+
+    def test_stream_without_final_newline_is_scored(self):
+        det = self._make(threshold=0.7)
+        det.feed("REPEAT REPEAT REPEAT " * 60)
+        assert det.tripped
+
+    def test_carried_line_rollback_preserves_check_cadence(self):
+        det = self._make(threshold=1.0, min_content=100, check_interval=200)
+        det.feed("a" * 450)
+        checks_before = det.checks_performed
+
+        det.feed("a" * 50)
+        det.feed("\n")
+
+        assert checks_before == 2
+        assert det.checks_performed == 2
+        assert det._clean_len == 501
+        assert det._since_check == 101
+
+
+class TestDegenerationThresholdValidation:
+    """Reject non-finite / out-of-range thresholds instead of honouring them."""
+
+    @pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-1", "-0.5", "1.5", "2"])
+    def test_invalid_numeric_threshold_falls_back_to_default(self, monkeypatch, value):
+        from gptme.llm._degeneration import (
+            _DEGEN_THRESHOLD_DEFAULT,
+            _degeneration_threshold,
+        )
+
+        monkeypatch.setenv("GPTME_DEGENERATION_THRESHOLD", value)
+        assert _degeneration_threshold() == _DEGEN_THRESHOLD_DEFAULT
+
+    def test_boundary_one_is_accepted(self, monkeypatch):
+        from gptme.llm.llm_openai import _degeneration_threshold
+
+        monkeypatch.setenv("GPTME_DEGENERATION_THRESHOLD", "1.0")
+        assert _degeneration_threshold() == pytest.approx(1.0)
+
+
+_OR_MODEL = "openrouter/deepseek/deepseek-v4-flash-0731"
+
+
+def _degen_chunk(content=None, reasoning=None, provider=None):
+    chunk = SimpleNamespace(
+        usage=None,
+        choices=[
+            SimpleNamespace(
+                finish_reason=None,
+                delta=SimpleNamespace(
+                    reasoning_content=reasoning,
+                    reasoning=None,
+                    content=content,
+                    tool_calls=None,
+                ),
+            )
+        ],
+    )
+    if provider is not None:
+        chunk.model_extra = {"provider": provider}
+    return chunk
+
+
+def _openrouter_stream(chunks, provider="Together"):
+    """Stream-shaped stub carrying the OpenRouter provider header."""
+
+    class _Stream:
+        response = SimpleNamespace(
+            headers={"x-openrouter-provider": provider} if provider else {}
+        )
+
+        def __iter__(self):
+            return iter(chunks)
+
+        def close(self):
+            pass
+
+    return _Stream()
+
+
+class TestDegenerationStreamBehaviour:
+    """End-to-end stream() behaviour for the degeneration guard."""
+
+    def _setup(self, monkeypatch, streams):
+        calls: list[dict] = []
+
+        def _create(**kwargs):
+            calls.append(kwargs)
+            return streams[len(calls) - 1]
+
+        mock_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+            _client=SimpleNamespace(follow_redirects=False),
+            timeout=600.0,
+        )
+        mock_client.with_options = lambda **kwargs: SimpleNamespace(
+            **{**vars(mock_client), **kwargs}
+        )
+        monkeypatch.setattr(llm_openai, "get_client", lambda provider: mock_client)
+        monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+        monkeypatch.setattr(
+            llm_openai, "_should_use_responses_api", lambda *args: False
+        )
+        monkeypatch.delenv("GPTME_DEGENERATION_THRESHOLD", raising=False)
+        return calls
+
+    def test_aborts_without_retry_by_default(self, monkeypatch):
+        """Default: degeneration fails instead of returning a partial answer."""
+        monkeypatch.delenv("GPTME_DEGENERATION_RETRY", raising=False)
+        chunks = [
+            _degen_chunk(content="REPEAT " * 60, provider="Together"),
+            _degen_chunk(content="REPEAT " * 60, provider="Together"),
+            _degen_chunk(content="REPEAT " * 80, provider="Together"),
+        ]
+        calls = self._setup(monkeypatch, [_openrouter_stream(chunks)])
+
+        with pytest.raises(llm_openai.DegenerationDetected) as exc_info:
+            _collect_stream_result(
+                llm_openai.stream([Message(role="user", content="Hi")], _OR_MODEL, None)
+            )
+
+        assert len(calls) == 1
+        assert exc_info.value.degenerate_provider == "together"
+        assert exc_info.value.score >= 0.85
+
+    def test_local_provider_runaway_loop_aborts(self, monkeypatch):
+        """Issue #6544: a local server looping on one command must be aborted."""
+        monkeypatch.delenv("GPTME_DEGENERATION_RETRY", raising=False)
+        chunks = [_degen_chunk(content="```shell\n")]
+        chunks += [_degen_chunk(content="cat games.txt\n" * 50) for _ in range(40)]
+        calls = self._setup(monkeypatch, [_openrouter_stream(chunks)])
+
+        with pytest.raises(llm_openai.DegenerationDetected) as exc_info:
+            _collect_stream_result(
+                llm_openai.stream(
+                    [Message(role="user", content="Hi")], "local/test", None
+                )
+            )
+
+        assert len(calls) == 1
+        assert exc_info.value.degenerate_provider is None
+
+    def test_local_provider_streams_live_with_retry_enabled(self, monkeypatch):
+        """Only OpenRouter can retry, so other backends must not withhold output."""
+        monkeypatch.setenv("GPTME_DEGENERATION_RETRY", "1")
+        chunks = [_degen_chunk(content="```\n")]
+        chunks += [_degen_chunk(content=f"x_{i} = {i}\n") for i in range(300)]
+        state = {"consumed": 0}
+
+        class _Stream:
+            response = SimpleNamespace(headers={})
+
+            def __iter__(self):
+                for item in chunks:
+                    state["consumed"] += 1
+                    yield item
+
+            def close(self):
+                pass
+
+        self._setup(monkeypatch, [_Stream()])
+
+        gen = llm_openai.stream(
+            [Message(role="user", content="Hi")], "local/test", None
+        )
+        assert next(gen)
+        assert state["consumed"] < 10  # not buffered up to the withhold cap
+
+    def test_degeneration_retry_leaves_room_for_malformed_retry(self, monkeypatch):
+        """A degenerate first attempt must not use up the forced-tool retry."""
+        from gptme.tools.save import tool_save
+
+        monkeypatch.setenv("GPTME_DEGENERATION_RETRY", "1")
+        degen = _degen_chunk(content="REPEAT " * 200, provider="Together")
+        malformed = _degen_chunk(content="", provider="Fireworks")
+        malformed.choices[0].finish_reason = "stop"
+        malformed.choices[0].model_extra = {
+            "native_finish_reason": "MALFORMED_RESPONSE"
+        }
+        clean = _degen_chunk(content="Hello", provider="Fireworks")
+        terminal = _degen_chunk(provider="Fireworks")
+        terminal.choices[0].finish_reason = "stop"
+        streams = [
+            _openrouter_stream([degen], provider="Together"),
+            _openrouter_stream([malformed], provider="Fireworks"),
+            _openrouter_stream([clean, terminal], provider="Fireworks"),
+        ]
+        calls = self._setup(monkeypatch, streams)
+
+        text, _ = _collect_stream_result(
+            llm_openai.stream(
+                [Message(role="user", content="Hi")], _OR_MODEL, [tool_save]
+            )
+        )
+
+        assert len(calls) == 3
+        assert "tool_choice" not in calls[1]
+        assert calls[2]["tool_choice"] == "required"
+        assert text == "Hello"
+
+    def test_retry_does_not_append_abandoned_output(self, monkeypatch):
+        """With retry opt-in, a clean retry replaces rather than appends output."""
+        monkeypatch.setenv("GPTME_DEGENERATION_RETRY", "1")
+        degen = _degen_chunk(content="REPEAT " * 200, provider="Together")
+        clean = _degen_chunk(content="Hello", provider="Fireworks")
+        terminal = _degen_chunk(provider="Fireworks")
+        terminal.choices[0].finish_reason = "stop"
+        streams = [
+            _openrouter_stream([degen], provider="Together"),
+            _openrouter_stream([clean, terminal], provider="Fireworks"),
+        ]
+        calls = self._setup(monkeypatch, streams)
+
+        text, metadata = _collect_stream_result(
+            llm_openai.stream([Message(role="user", content="Hi")], _OR_MODEL, None)
+        )
+
+        assert len(calls) == 2
+        # The retry excludes the degenerate subprovider.
+        assert calls[1]["extra_body"]["provider"]["ignore"] == ["together"]
+        # No abandoned prefix was appended to the caller's output.
+        assert text == "Hello"
+        assert metadata["degeneration"]["provider"] == "together"
+        assert metadata["degeneration"]["retried"] is True
+
+    def test_degenerate_retry_is_aborted(self, monkeypatch):
+        """The sole retry remains guarded and cannot pass degeneration through."""
+        monkeypatch.setenv("GPTME_DEGENERATION_RETRY", "1")
+        degen = _degen_chunk(content="REPEAT " * 200, provider="Together")
+        retry_degen = _degen_chunk(content="SECOND REPEAT " * 200, provider="Fireworks")
+        calls = self._setup(
+            monkeypatch,
+            [
+                _openrouter_stream([degen], provider="Together"),
+                _openrouter_stream([retry_degen], provider="Fireworks"),
+            ],
+        )
+
+        with pytest.raises(llm_openai.DegenerationDetected) as exc_info:
+            _collect_stream_result(
+                llm_openai.stream([Message(role="user", content="Hi")], _OR_MODEL, None)
+            )
+
+        assert len(calls) == 2
+        assert calls[1]["extra_body"]["provider"]["ignore"] == ["together"]
+        assert exc_info.value.degenerate_provider == "fireworks"
+
+    def test_pinned_provider_is_not_retried_against_itself(self, monkeypatch):
+        """A single-provider pin resolves to no alternative host: abort, no retry."""
+        monkeypatch.setenv("GPTME_DEGENERATION_RETRY", "1")
+        pinned = _OR_MODEL + "@together"
+        degen = _degen_chunk(content="REPEAT " * 200, provider="Together")
+        calls = self._setup(
+            monkeypatch, [_openrouter_stream([degen], provider="Together")]
+        )
+
+        with pytest.raises(llm_openai.DegenerationDetected) as exc_info:
+            _collect_stream_result(
+                llm_openai.stream([Message(role="user", content="Hi")], pinned, None)
+            )
+
+        assert len(calls) == 1
+        assert exc_info.value.degenerate_provider is None
+
+    def test_failure_after_streaming_marks_visible_output(self, monkeypatch):
+        """A late trip raises without looking atomic to higher-level retries."""
+        from gptme.llm import reply
+
+        monkeypatch.delenv("GPTME_DEGENERATION_RETRY", raising=False)
+        chunks = [
+            _degen_chunk(content="REPEAT " * 60, provider="Together"),
+            _degen_chunk(content="REPEAT " * 60, provider="Together"),
+        ]
+        self._setup(monkeypatch, [_openrouter_stream(chunks)])
+        # reply() initializes the provider client first; skip it so the test
+        # does not depend on an earlier test (or OPENROUTER_API_KEY) having
+        # registered an openrouter client on this xdist worker.
+        monkeypatch.setattr("gptme.llm.init_llm", lambda provider: None)
+
+        with pytest.raises(llm_openai.DegenerationDetected) as exc_info:
+            reply(
+                [Message(role="user", content="Hi")],
+                _OR_MODEL,
+                stream=True,
+                tools=None,
+                on_token=lambda _text: None,
+            )
+
+        assert getattr(exc_info.value, "_gptme_llm_reply_output_emitted", False) is True
+        assert (
+            getattr(exc_info.value, "_gptme_llm_reply_visible_output_emitted", False)
+            is True
+        )
+
+    def test_code_only_stream_still_emits_before_completion(self, monkeypatch):
+        """Withholding is capped so code-heavy replies keep streaming."""
+        monkeypatch.setenv("GPTME_DEGENERATION_RETRY", "1")
+        # Fenced (non-repetitive) code never disarms the detector; the
+        # withheld prefix must still flush at the cap instead of growing
+        # unbounded until the stream completes.
+        chunks = [_degen_chunk(content="```\n", provider="Together")]
+        chunks += [
+            _degen_chunk(
+                content="".join(f"x{n}_{i} = {n * i}\n" for i in range(200)),
+                provider="Together",
+            )
+            for n in range(12)
+        ]
+        chunks.append(_degen_chunk(content="```\n", provider="Together"))
+
+        def _counting_stream(items):
+            state = {"consumed": 0}
+
+            class _Stream:
+                response = SimpleNamespace(
+                    headers={"x-openrouter-provider": "Together"}
+                )
+
+                def __iter__(self):
+                    for item in items:
+                        state["consumed"] += 1
+                        yield item
+
+                def close(self):
+                    pass
+
+            return _Stream(), state
+
+        stream, state = _counting_stream(chunks)
+        self._setup(monkeypatch, [stream])
+
+        gen = llm_openai.stream([Message(role="user", content="Hi")], _OR_MODEL, None)
+        first = next(gen)
+        assert first  # output began before the stream was exhausted
+        assert state["consumed"] < len(chunks)
+
+
+@pytest.mark.parametrize("status", [408, 409])
+def test_openai_retries_408_409(status):
+    from unittest.mock import patch
+
+    import httpx2
+    from openai import APIStatusError
+
+    from gptme.llm.llm_openai import _handle_openai_transient_error
+
+    response = httpx2.Response(status, request=httpx2.Request("POST", "http://x"))
+    error = APIStatusError("transient", response=response, body=None)
+    with patch("gptme.llm.llm_openai.backoff_wait", return_value=False) as w:
+        _handle_openai_transient_error(error, attempt=0, max_retries=3, base_delay=0)
+    w.assert_called_once()
+
+
+def test_short_request_error_summaries():
+    import requests
+
+    from gptme.llm.llm_openai import _short_request_error
+
+    conn = requests.ConnectionError(
+        "HTTPConnectionPool(host='192.0.2.1', port=8000): Max retries exceeded "
+        'with url: /v1/models (Caused by NewConnectionError("HTTPConnection('
+        "host='192.0.2.1', port=8000): Failed to establish a new connection: "
+        '[Errno 113] No route to host"))'
+    )
+    assert _short_request_error(conn) == "No route to host"
+    assert _short_request_error(requests.ConnectionError("boom")) == (
+        "connection failed"
+    )
+    assert _short_request_error(requests.Timeout("slow")) == "timed out"
+    # stray parens after the errno reason do not leak into the summary
+    assert (
+        _short_request_error(
+            requests.ConnectionError("[Errno 113] No route to host (eth0)')")
+        )
+        == "No route to host"
+    )
+    # certificate failures keep their reason instead of "connection failed"
+    ssl = requests.exceptions.SSLError(
+        "HTTPSConnectionPool(host='llm.local', port=443): Max retries exceeded "
+        "with url: /v1/models (Caused by SSLError(SSLCertVerificationError(1, "
+        "'[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
+        "self-signed certificate in certificate chain (_ssl.c:1006)')))"
+    )
+    assert _short_request_error(ssl) == (
+        "SSL certificate verify failed: self-signed certificate in certificate chain"
+    )
+    assert _short_request_error(requests.exceptions.SSLError("x")) == "SSL error"
+
+    resp = requests.Response()
+    resp.status_code = 401
+    assert _short_request_error(requests.HTTPError(response=resp)) == "HTTP 401"
+
+
+def test_openai_compatible_models_unreachable_logs_one_line(caplog):
+    import requests
+
+    from gptme.llm.llm_openai import _get_openai_compatible_models
+
+    err = requests.ConnectionError("... [Errno 111] Connection refused'))")
+    with patch("gptme.llm.llm_openai.requests.get", side_effect=err) as get:
+        models = _get_openai_compatible_models(
+            None, "myserver", "http://192.0.2.1:8000/v1"
+        )
+    assert models == []
+    assert get.call_args.kwargs["timeout"] == (3, 10)
+    assert "myserver provider: unavailable (Connection refused)" in caplog.text
+    assert "HTTPConnectionPool" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"id": "bad", "architecture": None}, {"id": "bad", "context_length": None}, None],
+)
+def test_openai_compatible_unreadable_entry_does_not_hide_the_others(bad, caplog):
+    """gptme/gptme#7253: one null field must not drop the provider's whole list."""
+    from gptme.llm.llm_openai import _get_openai_compatible_models
+
+    resp = MagicMock()
+    resp.json.return_value = {"data": [{"id": "first"}, bad, {"id": "last"}]}
+    with (
+        patch("gptme.llm.llm_openai.requests.get", return_value=resp),
+        caplog.at_level("WARNING", logger="gptme.llm.llm_openai"),
+    ):
+        models = _get_openai_compatible_models(None, "myserver", "http://x/v1")
+    if bad is None:
+        assert [m.model for m in models] == ["first", "last"]
+        assert "Skipped 1 unreadable myserver model(s)" in caplog.text
+    else:
+        # A null field is read as absent, so the entry itself is kept.
+        assert [m.model for m in models] == ["first", "bad", "last"]
+        assert all(m.context == 128_000 for m in models)
+
+
+@pytest.mark.parametrize(
+    ("entry", "vision"),
+    [
+        (
+            {
+                "id": "m",
+                "architecture": {
+                    "input_modalities": None,
+                    "modality": "text+image->text",
+                },
+            },
+            True,
+        ),
+        ({"id": "m", "architecture": {"modality": None}}, False),
+        ({"id": None, "name": "m"}, False),
+        ({"id": "m", "supports_streaming": None, "supports_reasoning": None}, False),
+    ],
+)
+def test_openai_compatible_null_field_reads_as_absent(entry, vision):
+    from gptme.llm.llm_openai import _openai_compatible_model_to_modelmeta
+
+    model = _openai_compatible_model_to_modelmeta(entry, "myserver")
+    assert model.model == "m"
+    assert model.supports_vision is vision
+    assert model.supports_streaming is True
+    assert model.supports_reasoning is False
+
+
+def test_openai_compatible_all_unreadable_warns_for_local_server(caplog):
+    from gptme.llm.llm_openai import _get_openai_compatible_models
+
+    resp = MagicMock()
+    resp.json.return_value = {"data": ["not-a-model"]}
+    with (
+        patch("gptme.llm.llm_openai.requests.get", return_value=resp),
+        caplog.at_level("WARNING", logger="gptme.llm.llm_openai"),
+    ):
+        assert _get_openai_compatible_models(None, "local", "http://x/v1") == []
+    assert "Skipped 1 unreadable local model(s), 0 listed" in caplog.text
+
+
+# Gemini's OpenAI-compatible endpoint attaches an opaque thought signature to
+# each function call and rejects the next request (HTTP 400, "Function call is
+# missing a thought_signature") unless it is sent back on that call.
+_GEMINI_MODEL = "gemini/gemini-2.5-flash"
+_GEMINI_EXTRA = {"google": {"thought_signature": "c2lnLWNhbGwtMQ=="}}
+
+
+def _gemini_shell_conversation() -> list[Message]:
+    return [
+        Message(role="user", content="Read probe.txt."),
+        Message(
+            role="assistant",
+            content='@shell(call_1): {"command": "cat probe.txt"}',
+            metadata={
+                "model": _GEMINI_MODEL,
+                "thought_signatures": {"call_1": "c2lnLWNhbGwtMQ=="},
+            },
+        ),
+        Message(role="system", content="PROBE", call_id="call_1"),
+    ]
+
+
+def test_stream_completions_captures_gemini_thought_signature(monkeypatch, tmp_path):
+    from openai.types.chat.chat_completion_chunk import ChoiceDeltaToolCall
+
+    from gptme.logmanager.manager import Log, _gen_read_jsonl
+
+    def chunk(tool_call):
+        return SimpleNamespace(
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason=None,
+                    delta=SimpleNamespace(
+                        reasoning_content=None,
+                        reasoning=None,
+                        content=None,
+                        tool_calls=[ChoiceDeltaToolCall.model_validate(tool_call)],
+                    ),
+                )
+            ],
+        )
+
+    # Signatures arrive on interleaved continuation chunks without ids, so each
+    # must be attributed to its own call by index. Arguments are emitted with
+    # the initial calls; the continuation chunks carry only signature metadata.
+    chunks = [
+        chunk(
+            {
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "shell",
+                    "arguments": '{"command": "cat probe.txt"}',
+                },
+            }
+        ),
+        chunk(
+            {
+                "index": 1,
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "shell", "arguments": '{"command": "ls"}'},
+            }
+        ),
+        chunk(
+            {
+                "index": 1,
+                "extra_content": {"google": {"thought_signature": "sig-2"}},
+            }
+        ),
+        chunk(
+            {
+                "index": 0,
+                "extra_content": _GEMINI_EXTRA,
+            }
+        ),
+    ]
+    chunks.append(
+        SimpleNamespace(
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason="tool_calls",
+                    delta=SimpleNamespace(content=None, tool_calls=None),
+                )
+            ],
+        )
+    )
+    create = Mock(return_value=chunks)
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    monkeypatch.setattr(llm_openai, "get_client", lambda provider: client)
+    monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+    monkeypatch.setattr(llm_openai, "_should_use_responses_api", lambda *a: False)
+
+    gen = llm_openai.stream([Message(role="user", content="hi")], _GEMINI_MODEL, None)
+    parts: list[str] = []
+    while True:
+        try:
+            parts.append(next(gen))
+        except StopIteration as exc:
+            metadata = exc.value
+            break
+
+    assert "@shell(call_1): " in "".join(parts)
+    assert metadata["thought_signatures"] == {
+        "call_1": "c2lnLWNhbGwtMQ==",
+        "call_2": "sig-2",
+    }
+
+    # Exercise the captured metadata through persistence and API preparation,
+    # rather than only checking the in-memory capture map.
+    init_tools(allowlist=["shell"])
+    shell = get_tool("shell")
+    assert shell
+    path = tmp_path / "conversation.jsonl"
+    Log(
+        [
+            Message(role="user", content="hi"),
+            Message(role="assistant", content="".join(parts), metadata=metadata),
+            Message(role="system", content="PROBE", call_id="call_1"),
+            Message(role="system", content="probe.txt", call_id="call_2"),
+        ]
+    ).write_jsonl(path)
+    reloaded = list(_gen_read_jsonl(path))
+
+    result, _ = _prepare_messages_for_api(reloaded, _GEMINI_MODEL, [shell])
+
+    assert {
+        call["id"]: call["extra_content"]  # type: ignore[typeddict-item]
+        for call in result[1]["tool_calls"]
+    } == {
+        "call_1": _GEMINI_EXTRA,
+        "call_2": {"google": {"thought_signature": "sig-2"}},
+    }
+
+
+def _stream_text(
+    monkeypatch,
+    deltas: list[dict],
+    model: str,
+    create_calls: list[Mock] | None = None,
+) -> str:
+    """Run llm_openai.stream() over fake Chat Completions deltas and join it."""
+    from openai.types.chat.chat_completion_chunk import ChoiceDeltaToolCall
+
+    def chunk(delta: dict, finish_reason: str | None = None):
+        tool_calls = delta.get("tool_calls")
+        return SimpleNamespace(
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason=finish_reason,
+                    delta=SimpleNamespace(
+                        reasoning_content=delta.get("reasoning_content"),
+                        reasoning=None,
+                        content=delta.get("content"),
+                        tool_calls=[
+                            ChoiceDeltaToolCall.model_validate(tc) for tc in tool_calls
+                        ]
+                        if tool_calls
+                        else None,
+                    ),
+                )
+            ],
+        )
+
+    chunks = [chunk(d) for d in deltas] + [chunk({}, finish_reason="stop")]
+    create = Mock(return_value=chunks)
+    client = SimpleNamespace(
+        timeout=60.0, chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    if create_calls is not None:
+        create_calls.append(create)
+    monkeypatch.setattr(llm_openai, "get_client", lambda provider: client)
+    monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+    monkeypatch.setattr(llm_openai, "_should_use_responses_api", lambda *a: False)
+    return "".join(llm_openai.stream([Message(role="user", content="hi")], model, None))
+
+
+_OPENCODE_DEEPSEEK = "opencode-go/deepseek-v4.1-flash"
+
+
+def test_stream_chat_completions_passes_subagent_timeout(monkeypatch) -> None:
+    from gptme.llm.subagent_deadline import set_subagent_request_deadline
+
+    create_calls: list[Mock] = []
+    now = 1000.0
+    monkeypatch.setattr(llm_openai.time, "time", lambda: now)
+    set_subagent_request_deadline(now + 30.0)
+    try:
+        text = _stream_text(
+            monkeypatch,
+            [{"content": "Hello"}],
+            _OPENCODE_DEEPSEEK,
+            create_calls,
+        )
+    finally:
+        set_subagent_request_deadline(None)
+
+    assert text == "Hello"
+    assert len(create_calls) == 1
+    assert create_calls[0].call_args.kwargs["timeout"] == pytest.approx(30.0, abs=0.1)
+
+
+def test_stream_transition_delta_with_reasoning_and_content_keeps_content(
+    monkeypatch,
+):
+    """A delta carrying both the reasoning tail and the first content token
+    (observed from vLLM-served DeepSeek behind OpenCode Go) must not drop the
+    content token."""
+    text = _stream_text(
+        monkeypatch,
+        [
+            {"reasoning_content": "Let me"},
+            {"reasoning_content": " check.", "content": "C"},
+            {"content": "ASCADE picks cleanup."},
+        ],
+        _OPENCODE_DEEPSEEK,
+    )
+    assert text == "<think>\nLet me check.\n</think>\n\nCASCADE picks cleanup."
+
+
+def test_stream_transition_delta_with_reasoning_and_tool_call_closes_think_first(
+    monkeypatch,
+):
+    """A delta carrying the reasoning tail together with the first tool-call
+    fragment must close <think> before the call, not splice "</think>" into the
+    call's arguments on the next chunk."""
+    text = _stream_text(
+        monkeypatch,
+        [
+            {"reasoning_content": "Now commit."},
+            {
+                "reasoning_content": " Careful with quotes.",
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "chatcmpl-tool-1",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": '{"command": "'},
+                    }
+                ],
+            },
+            {
+                "tool_calls": [
+                    {"index": 0, "function": {"arguments": 'git commit -m fix"}'}}
+                ]
+            },
+        ],
+        _OPENCODE_DEEPSEEK,
+    )
+    assert text == (
+        "<think>\nNow commit. Careful with quotes.\n</think>\n\n"
+        '\n@shell(chatcmpl-tool-1): {"command": "git commit -m fix"}'
+    )
+    assert text.count("</think>") == 1
+
+
+def test_stream_reasoning_then_separate_content_unchanged(monkeypatch):
+    """The common, well-separated stream shape keeps its existing output."""
+    text = _stream_text(
+        monkeypatch,
+        [
+            {"reasoning_content": "Think."},
+            {"content": "Answer."},
+        ],
+        _OPENCODE_DEEPSEEK,
+    )
+    assert text == "<think>\nThink.\n</think>\n\nAnswer."
+
+
+def test_chat_completions_captures_gemini_thought_signature(monkeypatch):
+    from openai.types.chat import ChatCompletionMessageToolCall
+
+    tool_call = ChatCompletionMessageToolCall.model_validate(
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "shell", "arguments": "{}"},
+            "extra_content": _GEMINI_EXTRA,
+        }
+    )
+    completion = SimpleNamespace(
+        usage=None,
+        choices=[
+            SimpleNamespace(
+                finish_reason="tool_calls",
+                message=SimpleNamespace(content=None, tool_calls=[tool_call]),
+            )
+        ],
+    )
+    raw_resp = SimpleNamespace(parse=lambda: completion, headers={})
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                with_raw_response=SimpleNamespace(create=Mock(return_value=raw_resp))
+            )
+        )
+    )
+    monkeypatch.setattr(llm_openai, "get_client", lambda provider: client)
+    monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+    monkeypatch.setattr(llm_openai, "_should_use_responses_api", lambda *a: False)
+
+    result, metadata = llm_openai.chat(
+        [Message(role="user", content="hi")], _GEMINI_MODEL, None
+    )
+
+    assert result == "@shell(call_1): {}"
+    assert metadata is not None
+    assert metadata["thought_signatures"] == {"call_1": "c2lnLWNhbGwtMQ=="}
+
+
+def test_prepare_gemini_replays_thought_signature_after_persistence(tmp_path):
+    """The signature survives a conversation.jsonl round trip and is replayed."""
+    from gptme.logmanager.manager import Log, _gen_read_jsonl
+
+    init_tools(allowlist=["shell"])
+    shell = get_tool("shell")
+    assert shell
+    path = tmp_path / "conversation.jsonl"
+    Log(_gemini_shell_conversation()).write_jsonl(path)
+    reloaded = list(_gen_read_jsonl(path))
+
+    result, _ = _prepare_messages_for_api(reloaded, _GEMINI_MODEL, [shell])
+
+    tool_call = result[1]["tool_calls"][0]
+    assert tool_call["id"] == "call_1"
+    assert tool_call["extra_content"] == _GEMINI_EXTRA  # type: ignore[typeddict-item]
+
+
+def test_prepare_non_gemini_does_not_send_thought_signature():
+    init_tools(allowlist=["shell"])
+    shell = get_tool("shell")
+    assert shell
+
+    result, _ = _prepare_messages_for_api(
+        _gemini_shell_conversation(), "openai/gpt-4o", [shell]
+    )
+
+    tool_call = result[1]["tool_calls"][0]
+    assert tool_call["id"] == "call_1"
+    assert "extra_content" not in tool_call
+
+
+def test_nonstream_chat_marks_length_response_incomplete(monkeypatch):
+    """Non-streaming Chat Completions must expose finish_reason=length."""
+    from openai.types.completion_usage import CompletionUsage
+
+    completion = SimpleNamespace(
+        usage=CompletionUsage.model_validate(
+            {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        ),
+        choices=[
+            SimpleNamespace(
+                finish_reason="length",
+                message=SimpleNamespace(
+                    content="partial answer",
+                    tool_calls=None,
+                    reasoning_content=None,
+                ),
+            )
+        ],
+    )
+    raw = SimpleNamespace(parse=lambda: completion, headers={})
+    mock_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                with_raw_response=SimpleNamespace(create=Mock(return_value=raw))
+            )
+        )
+    )
+    monkeypatch.setattr(llm_openai, "get_client", lambda provider: mock_client)
+    monkeypatch.setattr(llm_openai, "_is_proxy", lambda client: False)
+    monkeypatch.setattr(llm_openai, "_should_use_responses_api", lambda *args: False)
+
+    result, metadata = llm_openai.chat(
+        [Message(role="user", content="Write a lot")],
+        "openrouter/deepseek/deepseek-v4-flash-0731",
+        None,
+    )
+
+    assert result == "partial answer"
+    assert metadata is not None
+    assert metadata.get("incomplete") is True
+
+
+def _affordable_402(affordable: int = 21845) -> openai.APIStatusError:
+    response = MagicMock()
+    response.status_code = 402
+    return openai.APIStatusError(
+        "Payment required",
+        response=response,
+        body={
+            "error": {
+                "message": (
+                    "This request requires more credits, or fewer max_tokens. "
+                    f"You requested up to 65536 tokens, but can only afford {affordable}."
+                ),
+                "code": 402,
+            }
+        },
+    )
+
+
+class TestAffordableMaxTokensRetry:
+    """A key that cannot afford the reservation is retried once at the affordable size."""
+
+    def test_parses_affordable_size(self):
+        from gptme.llm.llm_openai import affordable_max_tokens
+
+        assert affordable_max_tokens(_affordable_402(21845), 65536) == 21845
+        assert affordable_max_tokens(_affordable_402(21845), None) == 21845
+
+    def test_no_retry_when_unhelpful(self):
+        from gptme.llm.llm_openai import affordable_max_tokens
+
+        # Too small to be useful, or not smaller than what was requested.
+        assert affordable_max_tokens(_affordable_402(200), 65536) is None
+        assert affordable_max_tokens(_affordable_402(21845), 16000) is None
+        # Other errors are not affordable-size errors.
+        assert affordable_max_tokens(ValueError("can only afford 5000"), 9000) is None
+
+    def test_chat_retries_once_at_affordable_size(self, monkeypatch):
+        from gptme.llm.llm_openai import retry_on_openai_error
+
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        seen: list[int | None] = []
+
+        @retry_on_openai_error(max_retries=1, base_delay=0)
+        def call(*, max_tokens=None):
+            seen.append(max_tokens)
+            if max_tokens == 65536:
+                raise _affordable_402(21845)
+            return "ok"
+
+        # max_retries=1 allows no transient retry: the corrected request is free.
+        assert call(max_tokens=65536) == "ok"
+        assert seen == [65536, 21845]
+
+    def test_chat_second_402_raises(self, monkeypatch):
+        from gptme.llm.llm_openai import retry_on_openai_error
+
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        seen: list[int | None] = []
+
+        @retry_on_openai_error(max_retries=3, base_delay=0)
+        def call(*, max_tokens=None):
+            seen.append(max_tokens)
+            raise _affordable_402(max_tokens // 2)
+
+        with pytest.raises(openai.APIStatusError):
+            call(max_tokens=65536)
+        # One corrected request, then the non-transient 402 is raised.
+        assert seen == [65536, 32768]
+
+    def test_stream_retries_once_at_affordable_size(self, monkeypatch):
+        from gptme.llm.llm_openai import retry_generator_on_openai_error
+
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        seen: list[int | None] = []
+
+        @retry_generator_on_openai_error(max_retries=1, base_delay=0)
+        def gen(*, max_tokens=None):
+            seen.append(max_tokens)
+            if max_tokens == 65536:
+                raise _affordable_402(21845)
+            yield "chunk"
+
+        assert list(gen(max_tokens=65536)) == ["chunk"]
+        assert seen == [65536, 21845]
+
+    def test_resend_counts_against_recovery_budget(self, monkeypatch):
+        """Inside reply recovery, the resend is debited like any provider send."""
+        from gptme.llm.llm_openai import retry_on_openai_error
+        from gptme.llm.recovery import recovery_scope, reserve_recovery_request
+
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        monkeypatch.setenv("GPTME_LLM_MAX_RETRIES", "2")
+        seen: list[int | None] = []
+
+        @retry_on_openai_error(base_delay=0)
+        def call(*, max_tokens=None):
+            reserve_recovery_request()  # what the real send path does
+            seen.append(max_tokens)
+            if max_tokens == 65536:
+                raise _affordable_402(21845)
+            return "ok"
+
+        with recovery_scope() as budget:
+            assert call(max_tokens=65536) == "ok"
+        assert seen == [65536, 21845]
+        assert budget.requests == 2
+
+    def test_exhausted_recovery_budget_raises_original_402(self, monkeypatch):
+        """With no request left, the 402 surfaces instead of a budget error."""
+        from gptme.llm.llm_openai import retry_generator_on_openai_error
+        from gptme.llm.recovery import recovery_scope, reserve_recovery_request
+
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        monkeypatch.setenv("GPTME_LLM_MAX_RETRIES", "1")
+        seen: list[int | None] = []
+
+        @retry_generator_on_openai_error(base_delay=0)
+        def gen(*, max_tokens=None):
+            reserve_recovery_request()
+            seen.append(max_tokens)
+            raise _affordable_402(21845)
+            yield "unreachable"
+
+        with recovery_scope(), pytest.raises(openai.APIStatusError):
+            list(gen(max_tokens=65536))
+        assert seen == [65536]
+
+    def test_stop_during_first_request_blocks_resend(self, monkeypatch):
+        """A Stop that lands while the first send is pending sends nothing more."""
+        from gptme.llm.llm_openai import retry_on_openai_error
+        from gptme.llm.recovery import generation_gate
+
+        class _Stopped(Exception):
+            pass
+
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        stopped = False
+        seen: list[int | None] = []
+
+        def gate() -> None:
+            if stopped:
+                raise _Stopped
+
+        @retry_on_openai_error(base_delay=0)
+        def call(*, max_tokens=None):
+            nonlocal stopped
+            seen.append(max_tokens)
+            stopped = True  # Stop pressed while this request is in flight
+            raise _affordable_402(21845)
+
+        with generation_gate(gate), pytest.raises(_Stopped):
+            call(max_tokens=65536)
+        assert seen == [65536]
+
+    def test_strict_request_limit_is_preserved(self, monkeypatch):
+        """An explicit max_provider_requests bound is never exceeded by the resend."""
+        from gptme.llm import request_limits as rl
+        from gptme.llm.llm_openai import retry_on_openai_error
+
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        seen: list[int | None] = []
+
+        @retry_on_openai_error(base_delay=0)
+        def call(*, max_tokens=None):
+            limit = rl._limits.get()
+            assert limit is not None
+            limit.used += 1  # reserve_request's debit, without a real client
+            seen.append(max_tokens)
+            raise _affordable_402(21845)
+
+        with (
+            rl.request_limits("openrouter/vendor/model", 10_000, 1),
+            pytest.raises(openai.APIStatusError),
+        ):
+            call(max_tokens=65536)
+        assert seen == [65536]
+
+    def test_explicit_flag_skips_affordable_retry(self, monkeypatch):
+        """An explicit --max-tokens size is not silently lowered on 402."""
+        from gptme.llm.llm_openai import retry_on_openai_error
+
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        seen: list[int | None] = []
+
+        @retry_on_openai_error(max_retries=1, base_delay=0)
+        def call(*, max_tokens=None, max_tokens_explicit=False):
+            seen.append(max_tokens)
+            raise _affordable_402(21845)
+
+        with pytest.raises(openai.APIStatusError):
+            call(max_tokens=65536, max_tokens_explicit=True)
+        assert seen == [65536]
+
+    def test_stream_explicit_flag_skips_affordable_retry(self, monkeypatch):
+        from gptme.llm.llm_openai import retry_generator_on_openai_error
+
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        seen: list[int | None] = []
+
+        @retry_generator_on_openai_error(max_retries=1, base_delay=0)
+        def gen(*, max_tokens=None, max_tokens_explicit=False):
+            seen.append(max_tokens)
+            raise _affordable_402(21845)
+            yield "unreachable"
+
+        with pytest.raises(openai.APIStatusError):
+            list(gen(max_tokens=65536, max_tokens_explicit=True))
+        assert seen == [65536]
+
+    def test_gptme_max_tokens_env_skips_affordable_retry(self, monkeypatch):
+        """GPTME_MAX_TOKENS is an explicit size: a 402 is not resent smaller."""
+        from gptme.llm import _chat_complete
+        from gptme.llm.llm_openai import retry_on_openai_error
+
+        monkeypatch.setenv("GPTME_MAX_TOKENS", "65536")
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        seen: list[int | None] = []
+
+        @retry_on_openai_error(max_retries=1, base_delay=0)
+        def fake_chat(*args, max_tokens=None, max_tokens_explicit=False, **kwargs):
+            seen.append(max_tokens)
+            raise _affordable_402(21845)
+
+        monkeypatch.setattr("gptme.llm.llm_openai.chat", fake_chat)
+
+        with pytest.raises(openai.APIStatusError):
+            _chat_complete(
+                [Message(role="user", content="hi")],
+                "openrouter/vendor/model",
+                None,
+            )
+        assert seen == [65536]
+
+    def test_chat_complete_arg_skips_affordable_retry(self, monkeypatch):
+        """An explicit max_tokens argument is not resent smaller on 402."""
+        from gptme.llm import _chat_complete
+        from gptme.llm.llm_openai import retry_on_openai_error
+
+        monkeypatch.delenv("GPTME_MAX_TOKENS", raising=False)
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        seen: list[int | None] = []
+
+        @retry_on_openai_error(max_retries=1, base_delay=0)
+        def fake_chat(*args, max_tokens=None, max_tokens_explicit=False, **kwargs):
+            seen.append(max_tokens)
+            raise _affordable_402(21845)
+
+        monkeypatch.setattr("gptme.llm.llm_openai.chat", fake_chat)
+
+        with pytest.raises(openai.APIStatusError):
+            _chat_complete(
+                [Message(role="user", content="hi")],
+                "openrouter/vendor/model",
+                None,
+                max_tokens=65536,
+            )
+        assert seen == [65536]
+
+    def test_chat_complete_default_still_retries(self, monkeypatch):
+        """A metadata/default size is still resent once at the affordable size."""
+        from gptme.llm import _chat_complete, models
+        from gptme.llm.llm_openai import retry_on_openai_error
+        from gptme.llm.models import ModelMeta
+
+        monkeypatch.delenv("GPTME_MAX_TOKENS", raising=False)
+        monkeypatch.delenv("GPTME_TEST_MAX_RETRIES", raising=False)
+        monkeypatch.setattr(
+            models,
+            "get_model",
+            lambda _model: ModelMeta("openrouter", "vendor/model", context=200_000),
+        )
+        seen: list[int | None] = []
+
+        @retry_on_openai_error(max_retries=1, base_delay=0)
+        def fake_chat(*args, max_tokens=None, max_tokens_explicit=False, **kwargs):
+            seen.append(max_tokens)
+            if max_tokens == 16_000:
+                raise _affordable_402(8_000)
+            return "ok", None
+
+        monkeypatch.setattr("gptme.llm.llm_openai.chat", fake_chat)
+
+        result, _ = _chat_complete(
+            [Message(role="user", content="hi")],
+            "openrouter/vendor/model",
+            None,
+        )
+        assert result == "ok"
+        assert seen == [16_000, 8_000]
+
+
+class TestChatCompletionsRefusal:
+    """Chat Completions chat() and stream() should surface refusal text."""
+
+    def test_chat_returns_refusal_when_content_is_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mock_client = MagicMock()
+        mock_choice = SimpleNamespace(
+            finish_reason="stop",
+            message=SimpleNamespace(
+                content=None,
+                refusal="I cannot help with that.",
+                tool_calls=None,
+            ),
+        )
+        mock_response = SimpleNamespace(
+            choices=[mock_choice],
+            usage=None,
+        )
+        raw_response = MagicMock()
+        raw_response.parse.return_value = mock_response
+        raw_response.headers = {}
+        mock_client.chat.completions.with_raw_response.create.return_value = (
+            raw_response
+        )
+        monkeypatch.setattr(llm_openai, "get_client", lambda _provider: mock_client)
+
+        text, _meta = llm_openai.chat(
+            [Message("user", "Hello")], "openai/gpt-4o-mini", None
+        )
+        assert text == "I cannot help with that."
+
+    def test_stream_yields_refusal_deltas(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        chunks = [
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(
+                            content=None,
+                            refusal="I cannot ",
+                            tool_calls=None,
+                        ),
+                        finish_reason=None,
+                    )
+                ],
+                usage=None,
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(
+                            content=None,
+                            refusal="help with that.",
+                            tool_calls=None,
+                        ),
+                        finish_reason="stop",
+                    )
+                ],
+                usage=None,
+            ),
+        ]
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = iter(chunks)
+        monkeypatch.setattr(llm_openai, "get_client", lambda _provider: mock_client)
+
+        text, _meta = _collect_stream_result(
+            llm_openai.stream([Message("user", "Hello")], "openai/gpt-4o-mini", None)
+        )
+        assert text == "I cannot help with that."
+
+    def test_stream_closes_reasoning_block_before_refusal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        chunks = [
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(
+                            reasoning_content="evaluating request",
+                            content=None,
+                            refusal=None,
+                            tool_calls=None,
+                        ),
+                        finish_reason=None,
+                    )
+                ],
+                usage=None,
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(
+                            reasoning_content=None,
+                            content=None,
+                            refusal="I must decline.",
+                            tool_calls=None,
+                        ),
+                        finish_reason="stop",
+                    )
+                ],
+                usage=None,
+            ),
+        ]
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = iter(chunks)
+        monkeypatch.setattr(llm_openai, "get_client", lambda _provider: mock_client)
+
+        text, _meta = _collect_stream_result(
+            llm_openai.stream([Message("user", "Hello")], "openai/gpt-4o-mini", None)
+        )
+        assert text == "<think>\nevaluating request\n</think>\n\nI must decline."
+
+
+class TestDegenerationDetectorRunawayCode:
+    """A runaway loop inside (or after) a code fence must still trip the guard."""
+
+    @staticmethod
+    def _feed_chunked(det, text, size=7):
+        return any(det.feed(text[i : i + size]) for i in range(0, len(text), size))
+
+    def test_unclosed_fence_repeated_command_trips(self):
+        """Issue #6544: ``cat games.txt`` streamed thousands of times."""
+        from gptme.llm._degeneration import _RepetitionDetector
+
+        det = _RepetitionDetector()
+        stream = "```shell\n" + "cat games.txt\n" * 4096
+        assert self._feed_chunked(det, stream)
+        assert det.score >= 0.95
+
+    def test_newline_free_loop_inside_fence_trips(self):
+        from gptme.llm._degeneration import _RepetitionDetector
+
+        det = _RepetitionDetector()
+        assert self._feed_chunked(det, "```shell\n" + "cat games.txt " * 4096)
+
+    def test_repeated_closed_fences_trip(self):
+        from gptme.llm._degeneration import _RepetitionDetector
+
+        det = _RepetitionDetector()
+        assert self._feed_chunked(det, "```shell\ncat games.txt\n```\n" * 4096)
+
+    def test_moderately_repetitive_code_does_not_trip(self):
+        from gptme.llm._degeneration import (
+            _DEGEN_CODE_MIN_CONTENT,
+            _RepetitionDetector,
+        )
+
+        det = _RepetitionDetector()
+        # Well past the code-scoring gate, so the code window is really scored.
+        code = "```python\n" + "".join(f"assert f({i}) == {i}\n" for i in range(800))
+        assert len(code) > _DEGEN_CODE_MIN_CONTENT + 1000
+        assert not self._feed_chunked(det, code + "```\n")
+        assert det.checks_performed > 0
+
+    def test_crossing_the_code_gate_does_not_burst_checks(self):
+        """The pre-gate backlog must not fire back-to-back checks on one window."""
+        from gptme.llm._degeneration import (
+            _DEGEN_CODE_MIN_CONTENT,
+            _RepetitionDetector,
+        )
+
+        det = _RepetitionDetector()
+        unique = "".join(f"v{i} = {i * 7919 % 10007}\n" for i in range(600))
+        head = "```python\n" + unique[: _DEGEN_CODE_MIN_CONTENT - 2000]
+        tail = "cat games.txt\n" * 150  # the last 2000+ chars are a loop
+        assert not det.feed(head)
+        # One chunk carries the stream across the gate; only ~100 chars of it
+        # lie past the gate, which is less than one check interval.
+        assert not det.feed(tail[: 2000 + 100])
+        assert det.checks_performed == 0
+
+    def test_flushed_carry_does_not_turn_continuation_into_fence(self):
+        """Backticks that continue a long flushed line are not a closing fence."""
+        from gptme.llm._degeneration import _RepetitionDetector
+
+        det = _RepetitionDetector()
+        long_line = 's = "' + "".join(f"{i:x}" for i in range(1200))
+        assert len(long_line) > 2000
+        assert not det.feed("```python\n" + long_line)
+        assert det._in_code
+        # The next chunk starts with backticks, but mid-line.
+        assert not det.feed("``` still the same string\n")
+        assert det._in_code
+        # A genuine fence on its own line afterwards closes the block.
+        assert not det.feed("```\n")
+        assert not det._in_code
+
+    def test_long_unique_code_does_not_trip(self):
+        from gptme.llm._degeneration import _RepetitionDetector
+
+        det = _RepetitionDetector()
+        code = "```python\n" + "".join(
+            f"def func_{i}(arg_{i}):\n    return arg_{i} * {i} + {i * 7}\n\n"
+            for i in range(500)
+        )
+        assert not self._feed_chunked(det, code)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "-inf"])
+def test_llm_api_timeout_rejects_non_positive_or_nan(monkeypatch, value):
+    """0 made every request time out instantly (11 retries with backoff); -1/nan
+    failed late with an opaque httpx error. Reject them at client init."""
+    from unittest.mock import patch
+
+    import gptme.llm.llm_openai as llm_openai
+    from gptme.config import get_config
+
+    monkeypatch.setenv("LLM_API_TIMEOUT", value)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    llm_openai.clients.clear()
+    with (
+        patch("openai.OpenAI"),
+        pytest.raises(ValueError, match="Invalid LLM_API_TIMEOUT"),
+    ):
+        llm_openai.init("openai", get_config())
+
+
+def test_parse_api_timeout_values():
+    from gptme.llm.constants import parse_api_timeout
+
+    assert parse_api_timeout("", None) is None
+    assert parse_api_timeout("300", None) == 300.0
+    assert parse_api_timeout("0.5", None) == 0.5
+
+
+class TestReasoningOutsideOutputCount:
+    """Providers that bill reasoning as output but leave it out of the output count.
+
+    The usage objects are real replies from 2026-12-24.
+    """
+
+    @staticmethod
+    def _usage(prompt: int, completion: int, total: int, reasoning: int | None = None):
+        from openai.types.completion_usage import CompletionUsage
+
+        raw: dict = {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": total,
+        }
+        if reasoning is not None:
+            raw["completion_tokens_details"] = {"reasoning_tokens": reasoning}
+        return CompletionUsage.model_validate(raw)
+
+    @pytest.mark.parametrize(
+        ("model", "usage", "output", "reasoning"),
+        [
+            # Gemini: only the total shows it
+            ("gemini/gemini-3-flash-preview", (13, 11, 158), 145, 134),
+            # cut off by the token limit while still thinking
+            ("gemini/gemini-3-flash-preview", (18, 0, 55), 37, 37),
+            # xAI: named in the details, not in the output count
+            ("xai/grok-4-fast", (206, 2, 624, 416), 418, 416),
+            # OpenAI: already part of the output count
+            ("openai/gpt-5", (100, 50, 150, 40), 50, 40),
+            # an unexplained gap elsewhere is not guessed to be reasoning
+            ("groq/some-model", (13, 11, 158), 11, None),
+            ("gemini/gemini-2.5-flash", (13, 3, 16), 3, None),
+        ],
+    )
+    def test_output_includes_reasoning(self, model, usage, output, reasoning):
+        from gptme.llm.llm_openai import _record_usage
+
+        metadata = _record_usage(self._usage(*usage), model)
+
+        assert metadata is not None
+        assert metadata["usage"]["input_tokens"] == usage[0]
+        assert metadata["usage"]["output_tokens"] == output
+        assert metadata["usage"].get("reasoning_tokens") == reasoning
+
+    def test_reasoning_is_in_the_cost(self):
+        from gptme.llm.llm_openai import _record_usage
+        from gptme.llm.models import get_model
+
+        model = "gemini/gemini-3-flash-preview"
+        metadata = _record_usage(self._usage(13, 11, 158), model)
+
+        meta = get_model(model)
+        assert metadata is not None
+        assert metadata["cost"] == pytest.approx(
+            (13 * meta.price_input + 145 * meta.price_output) / 1e6
+        )
+
+    def test_token_mismatch_is_not_shown_to_users(self, caplog):
+        from gptme.llm.llm_openai import _record_usage
+
+        with caplog.at_level("INFO"):
+            _record_usage(self._usage(13, 11, 158), "gemini/gemini-3-flash-preview")
+            _record_usage(self._usage(13, 11, 158), "groq/some-model")
+
+        assert "does not match sum of parts" not in caplog.text
+
+
+@pytest.mark.parametrize("model", ["qwen@q4_k_m", "@cf/meta/llama"])
+@pytest.mark.parametrize("kind", ["stream", "chat"])
+def test_model_id_with_at_sign_is_sent_whole(kind, model):
+    """``@`` is only an OpenRouter suffix; other providers use it in model ids."""
+    from unittest import mock
+
+    from gptme.llm import llm_openai as o
+    from gptme.message import Message
+
+    sent = {}
+
+    def create(**kw):
+        sent.update(kw)
+        raise SystemExit
+
+    client = mock.MagicMock()
+    client.base_url = "http://127.0.0.1:1/v1"
+    client.chat.completions.create = create
+    client.chat.completions.with_raw_response.create = create
+    client.with_options.return_value = client
+    patched = mock.patch.object(o, "get_client", return_value=client)
+    with patched, pytest.raises(SystemExit):
+        result = getattr(o, kind)([Message("user", "hi")], f"local/{model}", None)
+        if kind == "stream":
+            list(result)
+    assert sent["model"] == model

@@ -15,25 +15,29 @@ Package structure:
 # Re-export ToolUse for examples()
 from ..base import ToolFunction, ToolSpec, ToolUse
 from .api import (
+    SubagentSnapshot,
     subagent,
     subagent_cancel,
     subagent_continue,
     subagent_list,
     subagent_read_log,
+    subagent_release,
     subagent_reply,
+    subagent_snapshots,
     subagent_status,
     subagent_steer,
     subagent_wait,
     subagent_wait_any,
 )
 from .batch import BatchJob, subagent_batch, subagent_parallel, subagent_pipeline
-from .execution import get_current_agent_id
+from .execution import get_current_agent_id, get_thread_agent_id
 from .hooks import (
     _get_complete_instruction,
     _session_end_subagent_cleanup,
     _subagent_cancel_checkpoint,
     _subagent_completion_hook,
     _subagent_control_hook,
+    _subagent_loop_completion_hook,
     notify_completion,
     notify_progress,
 )
@@ -45,6 +49,7 @@ from .types import (
     SubtaskDef,
     _completion_queue,
     _progress_queue,
+    _shadowed_subagents,
     _subagent_results,
     _subagent_results_lock,
     _subagents,
@@ -147,7 +152,7 @@ Assistant: I'll use ACP mode to run this via a different agent harness.
         ToolUse(
             "ipython",
             [],
-            'subagent("claude-task", "Analyze and refactor the auth module", use_acp=True, acp_command="claude-code-acp")',
+            'subagent("claude-task", "Review the auth module and suggest improvements", use_acp=True, acp_command="claude-code-acp")',
         ).to_output(tool_format)
     }
 System: Started subagent "claude-task" in ACP mode.
@@ -320,7 +325,7 @@ Assistant: I'll spawn a researcher subagent with a faster model for web research
         ToolUse(
             "ipython",
             [],
-            'subagent("researcher", "Research error handling best practices in Python", model="openai/gpt-4o-mini")',
+            'subagent("researcher", "Research error handling best practices in Python", model="openai/gpt-6-luna")',
         ).to_output(tool_format)
     }
 System: Subagent started successfully.
@@ -390,18 +395,20 @@ Key features:
 - Agent profiles: Use profile names as agent_id for automatic profile detection
 - model="provider/model": Override parent's model (route cheap tasks to faster models)
 - use_subprocess=True: Run subagent in subprocess for output isolation
-- use_acp=True: Run subagent via ACP protocol (supports any ACP-compatible agent)
+- use_acp=True: Run an ACP agent. Background subagents decline ACP permission requests.
 - acp_command="claude-code-acp": Use a different ACP agent (default: gptme-acp)
 - isolation="worktree": Run subagent in a git worktree for filesystem isolation (preferred over isolated=True)
 - workdir="/path/to/dir": Set the working directory for the subagent (defaults to cwd)
 - redact_secrets=True (default): Redact API keys, tokens, and passwords from workspace context
-- context_window=0: Minimal context — only agent identity + tools, no workspace files (strongest isolation)
-- context_window=N: Limit workspace context to at most N messages
+- context_window=0: Minimal context — only agent identity + tools, no workspace files (strongest isolation; honored in thread and subprocess modes)
+- context_window=N: Limit workspace context to at most N messages (thread mode only)
 - subagent_parallel(tasks, timeout, max_concurrent=N, budget=SubagentBudget(...)): Fan out N subagents and wait for all — returns ordered list of results. Use max_concurrent to cap simultaneous agents (extras queue). Use budget= to gate new spawns once a token ceiling is hit.
 - subagent_pipeline(items, *stages, timeout): Multi-stage fan-out with no barrier between stages — item A advances to stage 2 while item B is still in stage 1; each stage callable receives (item_prompt, prev_result) and returns the next stage's prompt
 - subagent_batch(): Start multiple subagents and return a BatchJob for explicit synchronization
 - subagent_cancel(): Cancel a running subagent (SIGTERM for subprocess, marks result for threads)
 - subagent_continue(agent_id, message): Reuse a finished non-isolated child for related follow-up work. Prefer this over spawning a new child when its prior findings or decisions matter: the child keeps its full conversation/session context, avoiding a repeated briefing and improving continuity (thread, subprocess, or ACP). Registry metadata is persisted in the child's logdir so status/wait/continue still work after a gptme restart.
+- subagent(..., isolated=True, retain_worktree=True, retention_deadline=ts): Keep the isolated git worktree after the child finishes so subagent_continue() can resume it (e.g. across an external wait). Without retain_worktree an isolated child is never resumable.
+- subagent_release(agent_id, force=False): GC a retained worktree. Refuses (returns status "cleanup_required" with the path) while it holds uncommitted or unpublished work, and while a writer is alive. force=True deletes anyway: only committed work survives on the preserved branch.
 - subagent_steer(agent_id, message): Inject a steering message into a RUNNING subagent's conversation — redirect, clarify, or course-correct mid-run without restarting. Works for thread-mode and subprocess-mode subagents. Distinct from subagent_reply() which only works on finished clarification_needed subagents.
 - subagent_wait_any(agent_ids, timeout): Wait for the first of N subagents to complete — returns (agent_id, result). Useful for race/hedging patterns.
 - subagent_reply(agent_id, reply): Answer a clarification request and re-spawn the subagent (for subagents that already stopped with clarification_needed status)
@@ -426,7 +433,9 @@ while not budget.exhausted():
 ```
 
 Each result dict has ``input_tokens`` / ``output_tokens`` fields so you can
-inspect per-agent spend. Budget is output-token-only (the expensive marginal
+inspect per-agent spend. ``input_tokens`` includes cache reads and writes; when
+the provider reports caching, ``cache_read_tokens``, ``cache_creation_tokens``
+and ``uncached_input_tokens`` show the split. Budget is output-token-only (the expensive marginal
 cost). Agents already running when the budget hits zero are allowed to finish
 normally — only *new* spawns are blocked.
 
@@ -455,17 +464,27 @@ you need tighter control over what the subagent sees:
 
 - `context_window=None` (default): The subagent sees your full workspace (files,
   tools, recent conversation). Best for tasks that benefit from maximum awareness.
+  Exception: the `explorer`, `researcher` and `verifier` profiles default to
+  `context_window=0` (a full workspace costs ~60k tokens per child); pass
+  `context_window=N` to give them workspace context back.
 - `context_window=0`: **Strongest isolation** — the subagent gets only agent
-  identity and tool descriptions, no workspace files or context_cmd output. Use
-  this when the subagent handles sensitive data (secrets, prompts) that should
-  not leak into verification or analysis tasks. The subagent knows only what
-  you explicitly tell it in the task prompt.
+  identity and tool descriptions, no workspace files, context_cmd output, or
+  dirty-tree diff. Use this when the subagent handles sensitive data (secrets,
+  prompts) that should not leak into verification or analysis tasks. The
+  subagent knows only what you explicitly tell it in the task prompt. Works in
+  **thread and subprocess** modes (subprocess forwards it as the CLI's
+  `--no-workspace`).
 - `context_window=N`: Limits workspace to at most N context messages. Useful when
   the default is too bloated but you still want the subagent to see some workspace
-  history — trim without fully isolating.
+  history — trim without fully isolating. **Thread mode only**: subprocess mode
+  cannot trim a partial window and warns that the parameter is ignored.
 
-`context_window=0` is equivalent to `context_mode="selective", context_include=["agent", "tools"]`
-but is a simpler one-parameter alternative. Only applies to thread-mode subagents.
+In thread mode, `context_window=0` builds the same startup prompt as
+`context_mode="selective", context_include=["agent", "tools"]`, but is a simpler
+one-parameter alternative and also skips the dirty-tree diff. In subprocess
+mode, use `context_window=0` to skip workspace context; selecting only `"agent"`
+and `"tools"` does not skip it.
+ACP mode ignores `context_window` because the ACP agent owns its own context.
 
 ## Agent Profiles for Subagents
 
@@ -474,13 +493,13 @@ When agent_id matches a profile name, the profile is auto-applied:
 - explorer: Read-only analysis (tools: read)
 - researcher: Web research without file modification (tools: browser, read)
 - developer: Full development capabilities (all tools)
-- verifier: Critical review & validation (tools: read, shell, ipython, chats)
-- isolated: Restricted processing for untrusted content (tools: read, ipython)
+- verifier: Critical review & validation (tools: read, chats)
+- isolated: Restricted processing for untrusted content (tools: read)
 - computer-use: Visual UI testing specialist (tools: computer, vision, ipython, shell)
 - browser-use: Web interaction and testing specialist (tools: browser, screenshot, vision, shell) — supports interactive browsing (open_page, click, fill, scroll) and one-shot reads
 
 Example: `subagent("explorer", "Explore codebase")`
-With model override: `subagent("researcher", "Find docs", model="openai/gpt-4o-mini")`
+With model override: `subagent("researcher", "Find docs", model="openai/gpt-6-luna")`
 Computer-use example: `subagent("computer-use", "Click the Submit button, wait for the modal, and screenshot the result")`
 Browser-use example: `subagent("browser-use", "Open localhost:5173, fill the chat input, click send, and report the result")`
 
@@ -525,6 +544,15 @@ The parent receives a hook notification:
 Use ``subagent_reply(agent_id, reply)`` to answer and re-spawn the subagent.
 The re-spawned subagent receives the original prompt plus the Q&A so it can
 complete the task without losing context.
+
+## External Waits
+
+A subagent whose remaining work depends on an external condition (CI, a
+review) can end its attempt with a ``yield`` block. It commits a checkpoint
+(``wait_for``, ``next_action``, ``artifacts``) to its conversation directory and
+the attempt reports ``blocked_external``. Nothing polls the condition: check it
+yourself, then call ``subagent_continue(agent_id, message)`` to resume the same
+conversation.
 """.strip()
 
 tool = ToolSpec(
@@ -538,6 +566,7 @@ tool = ToolSpec(
             subagent,
             subagent_cancel,
             subagent_continue,
+            subagent_release,
             subagent_steer,
             subagent_list,
             subagent_reply,
@@ -554,8 +583,13 @@ tool = ToolSpec(
     hooks={
         "completion": (
             "loop.continue",  # HookType.LOOP_CONTINUE.value
-            _subagent_completion_hook,
+            _subagent_loop_completion_hook,
             50,  # High priority to ensure timely delivery
+        ),
+        "completion_step_pre": (
+            "step.pre",
+            _subagent_completion_hook,
+            950,  # Drain before model generation in CLI, server, and ACP
         ),
         "session_end": (
             "session.end",  # HookType.SESSION_END.value
@@ -576,6 +610,7 @@ __all__ = [
     "subagent",
     "subagent_cancel",
     "subagent_continue",
+    "subagent_release",
     "subagent_steer",
     "subagent_list",
     "subagent_reply",
@@ -587,6 +622,9 @@ __all__ = [
     "subagent_parallel",
     "subagent_pipeline",
     "BatchJob",
+    # UI read model (owner-scoped, non-destructive)
+    "subagent_snapshots",
+    "SubagentSnapshot",
     # Types
     "SubtaskDef",
     "ReturnType",
@@ -602,9 +640,11 @@ __all__ = [
     "_get_complete_instruction",
     # Execution context
     "get_current_agent_id",
+    "get_thread_agent_id",
     # Module-level state (re-exported for backward compatibility)
     "_subagents",
     "_subagents_lock",
+    "_shadowed_subagents",
     "_subagent_results",
     "_subagent_results_lock",
     "_completion_queue",

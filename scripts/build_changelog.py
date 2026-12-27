@@ -106,10 +106,12 @@ class CommitMsg:
 
 @dataclass
 class Commit:
-    id: str
+    id: str  # full 40-char SHA, used in link URLs
     msg: str
     org: str
     repo: str
+    short_id: str = ""  # abbreviated SHA, used as visible link text
+    tag: str | None = None  # set if this commit is the tagged tip of the range
 
     @property
     def msg_processed(self) -> str:
@@ -159,7 +161,17 @@ class Commit:
         return f"{_type}" + (f"({subtype})" if subtype else "")
 
     def format(self) -> str:
-        commit_link = commit_linkify(self.id, self.org, self.repo) if self.id else ""
+        if self.tag:
+            # The release flow (`make release`, release.yml) generates notes and
+            # then amends the tagged version-bump commit, so its pre-amend SHA
+            # never reaches GitHub. Link the tag instead, which follows the amend.
+            commit_link = tag_linkify(self.tag, self.org, self.repo)
+        elif self.id:
+            commit_link = commit_linkify(
+                self.id, self.org, self.repo, text=self.short_id or None
+            )
+        else:
+            commit_link = ""
 
         return f"{self.msg_processed}" + (f" ({commit_link})" if commit_link else "")
 
@@ -185,8 +197,28 @@ def pr_linkify(prid: str, org: str, repo: str) -> str:
     return f"[#{prid}](https://github.com/{org}/{repo}/pulls/{prid})"
 
 
-def commit_linkify(commitid: str, org: str, repo: str) -> str:
-    return f"[`{commitid}`](https://github.com/{org}/{repo}/commit/{commitid})"
+def commit_linkify(commitid: str, org: str, repo: str, text: str | None = None) -> str:
+    """Link a commit. Pass the full SHA as `commitid`: GitHub 404s abbreviated
+    SHAs that are too short or have become ambiguous, so only the visible
+    `text` should be abbreviated."""
+    return f"[`{text or commitid}`](https://github.com/{org}/{repo}/commit/{commitid})"
+
+
+def tag_linkify(tag: str, org: str, repo: str) -> str:
+    # NOTE: GitHub does not resolve tag names in /commit/ URLs, but does in /tree/
+    return f"[`{tag}`](https://github.com/{org}/{repo}/tree/{tag})"
+
+
+def resolve_tag_commit(ref: str, cwd: str) -> str | None:
+    """Return the full SHA `ref` points at if it is a tag, else None."""
+    if not ref:
+        return None
+    try:
+        return run(
+            f"git rev-parse --verify --quiet refs/tags/{ref}^{{commit}}", cwd=cwd
+        ).strip()
+    except Exception:
+        return None
 
 
 def wrap_details(title, body, wraplines=5):
@@ -202,6 +234,18 @@ def wrap_details(title, body, wraplines=5):
 
 
 contributor_emails = set()
+# Candidate (org, repo, sha) commits per author email, to resolve the email
+# through the commit author when GitHub user search cannot (non-public emails).
+# Several are kept because a local, unpublished commit (such as the release
+# version bump) has no GitHub record and 404s, while an older published commit
+# by the same author still resolves.
+contributor_commits: dict[str, list[tuple[str, str, str]]] = {}
+
+# Cap commit-API lookups per unresolved email. An email linked to no GitHub
+# account returns 200 with a null author for every commit, so without a cap a
+# prolific unlinked author would spend the whole unauthenticated request budget
+# (60/hour) and get later contributors dropped.
+MAX_COMMIT_LOOKUPS_PER_EMAIL = 3
 
 
 def summary_repo(
@@ -226,19 +270,35 @@ def summary_repo(
     misc = ""
     hidden = 0
 
+    # The tagged tip of the range (if any) gets linked by tag, see Commit.format
+    tip_tag = commit_range[1] if any(commit_range) else ""
+    tip_sha = resolve_tag_commit(tip_tag, cwd=path)
+
     # pretty format is modified version of: https://stackoverflow.com/a/1441062/965332
+    # %H (full SHA) is used in link URLs, %h only as the visible link text
     summary_bundle = run(
-        f"git log {'...'.join(commit_range) if any(commit_range) else ''} --no-decorate --pretty=format:'%h%x09%an%x09%ae%x09%s'",
+        f"git log {'...'.join(commit_range) if any(commit_range) else ''} --no-decorate --pretty=format:'%H%x09%h%x09%an%x09%ae%x09%s'",
         cwd=path,
     )
     print(f"Found {len(summary_bundle.splitlines())} commits in {repo}")
     for line in summary_bundle.split("\n"):
         if line:
-            _id, _author, email, msg = line.split("\t")
+            _id, short_id, _author, email, msg = line.split("\t", 4)
             # will add author email to contributor list
             # the `contributor_emails` is global and collected later
             contributor_emails.add(email)
-            commit = Commit(id=_id, msg=msg, org=org, repo=repo)
+            candidates = contributor_commits.setdefault(email, [])
+            candidate = (org, repo, _id)
+            if candidate not in candidates:
+                candidates.append(candidate)
+            commit = Commit(
+                id=_id,
+                msg=msg,
+                org=org,
+                repo=repo,
+                short_id=short_id,
+                tag=tip_tag if tip_sha and _id == tip_sha else None,
+            )
 
             entry = f"\n - {commit.format()}"
             if commit.type == "feat":
@@ -452,9 +512,34 @@ See the [getting started guide in the documentation](https://docs.activitywatch.
     # failure in Lint on master (2026-09-18, v0.34.0).
     output = output.rstrip("\n") + "\n"
 
-    with open(output_path, "w") as f:
+    with open(output_path, "w", encoding="utf-8") as f:
         f.write(output)
     print(f"Wrote {len(output.splitlines())} lines to {output_path}")
+
+
+def _resolve_commit_author(org: str, repo: str, sha: str) -> str | None:
+    """Return the GitHub login GitHub linked to a commit's author, if any.
+
+    Works for emails that are verified on an account but not public, which the
+    user search in ``_resolve_email`` cannot find.
+    """
+    headers = {"Accept": "application/vnd.github+json"}
+    if token := os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"):
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        resp = requests.get(
+            f"https://api.github.com/repos/{org}/{repo}/commits/{sha}",
+            headers=headers,
+            timeout=30,
+        )
+        resp.raise_for_status()
+    except requests.exceptions.RequestException as e:
+        logger.warning(f"Could not look up author of {org}/{repo}@{sha}: {e}")
+        return None
+    login = (resp.json().get("author") or {}).get("login")
+    if login:
+        logger.info(f"Contributor: @{login}  (by commit: {sha})")
+    return login
 
 
 def _resolve_email(email: str) -> str | None:
@@ -528,7 +613,7 @@ def get_all_contributors() -> set[str]:
 
     # read existing contributors, to avoid extra calls to the GitHub API
     if os.path.exists(filename):
-        with open(filename) as f:
+        with open(filename, encoding="utf-8") as f:
             s = f.read()
         for line in s.split("\n"):
             if not line:
@@ -541,11 +626,25 @@ def get_all_contributors() -> set[str]:
     resolved_emails = {email for email_set in usernames.values() for email in email_set}
     unresolved_emails = contributor_emails - resolved_emails
     for email in unresolved_emails:
-        username_opt = _resolve_email(email)
+        username_opt = None
+        if "users.noreply.github.com" not in email:
+            # Try a few known commits (newest first): an unpublished one (e.g.
+            # the local release version bump) 404s on the commit API, but an
+            # older published commit by the same author still resolves the
+            # login. Capped so an unlinked email cannot exhaust the API budget.
+            candidates = contributor_commits.get(email, [])[
+                :MAX_COMMIT_LOOKUPS_PER_EMAIL
+            ]
+            for org, repo, sha in candidates:
+                username_opt = _resolve_commit_author(org, repo, sha)
+                if username_opt:
+                    break
+        if not username_opt:
+            username_opt = _resolve_email(email)
         if username_opt:
             usernames[username_opt].add(email)
 
-    with open(filename, "w") as f:
+    with open(filename, "w", encoding="utf-8") as f:
         for username, email_set in sorted(usernames.items()):
             emails_str = "\t".join(sorted(email_set))
             f.write(f"{username}\t{emails_str}")
@@ -574,7 +673,7 @@ def get_twitter_of_ghusers(ghusers: Collection[str]):
 
     # read existing contributors, to avoid extra calls to the GitHub API
     if os.path.exists(filename):
-        with open(filename) as f:
+        with open(filename, encoding="utf-8") as f:
             s = f.read()
         for line in s.split("\n"):
             if not line:
@@ -598,7 +697,7 @@ def get_twitter_of_ghusers(ghusers: Collection[str]):
         if twitter_username:
             twitter[username] = twitter_username
 
-    with open(filename, "w") as f:
+    with open(filename, "w", encoding="utf-8") as f:
         for username, twitter_username in sorted(twitter.items()):
             f.write(f"{username}\t{twitter_username}")
             f.write("\n")

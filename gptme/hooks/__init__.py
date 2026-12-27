@@ -13,13 +13,21 @@ Individual hook implementations live in their own modules (e.g., ``cwd_changed``
 """
 
 import logging
+import os
 
 # Re-export confirm and elicitation types
+from .confirm import SUBAGENT_FAIL_CLOSED_HOOK as SUBAGENT_FAIL_CLOSED_HOOK
+from .confirm import (
+    SUBAGENT_REQUIRE_CONFIRMATION_ENV as SUBAGENT_REQUIRE_CONFIRMATION_ENV,
+)
 from .confirm import ConfirmAction as ConfirmAction
 from .confirm import ConfirmationResult as ConfirmationResult
 from .confirm import ToolConfirmHook as ToolConfirmHook
 from .confirm import confirm as confirm
 from .confirm import get_confirmation as get_confirmation
+from .confirm import (
+    register_subagent_fail_closed_confirm as register_subagent_fail_closed_confirm,
+)
 from .elicitation import ElicitationHook as ElicitationHook
 from .elicitation import ElicitationRequest as ElicitationRequest
 from .elicitation import ElicitationResponse as ElicitationResponse
@@ -59,7 +67,11 @@ from .registry import (
     unregister_hook as unregister_hook,
 )
 from .server_confirm import current_conversation_id as current_conversation_id
+from .server_confirm import current_server_branch as current_server_branch
 from .server_confirm import current_session_id as current_session_id
+from .types import (
+    UNFIRED_HOOK_TYPES as UNFIRED_HOOK_TYPES,
+)
 
 # Re-export types (Protocol classes, enums, dataclasses)
 from .types import (
@@ -153,11 +165,37 @@ def init_hooks(
 
     # Available hooks with their register functions
     available_hooks = {
+        "session_end_metadata": lambda: register_hook(
+            "session_end_metadata",
+            HookType.SESSION_END,
+            __import__(
+                "gptme.tools.complete", fromlist=["session_end_metadata_hook"]
+            ).session_end_metadata_hook,
+        ),
+        # Repeated-tool-call detection: a core hook, not one of the optional
+        # `complete` tool, so interactive sessions are covered. STEP_PRE runs
+        # before every step of a turn; force-exit stays non-interactive only.
+        "stuck_detect": lambda: register_hook(
+            "stuck_detect",
+            HookType.STEP_PRE,
+            __import__(
+                "gptme.tools._stuck_detect", fromlist=["stuck_detect_hook"]
+            ).stuck_detect_hook,
+            # Below the subagent-control steer (0) and peer_messages (10)
+            # drains: a steer arriving on the escalation step must reach the
+            # model before the headless force-exit can end the session.
+            -10,
+        ),
         "cwd_changed": lambda: __import__(
             "gptme.hooks.cwd_changed", fromlist=["register"]
         ).register(),
         "cwd_awareness": lambda: __import__(
             "gptme.hooks.cwd_awareness", fromlist=["register"]
+        ).register(),
+        # Interactive cut-off replies (#6382): `complete`, which handles them
+        # in non-interactive runs, is not loaded in interactive sessions.
+        "cut_off_reply": lambda: __import__(
+            "gptme.hooks.cut_off_reply", fromlist=["register"]
         ).register(),
         "markdown_validation": lambda: __import__(
             "gptme.hooks.markdown_validation", fromlist=["register"]
@@ -183,6 +221,9 @@ def init_hooks(
         "injection_screening": lambda: __import__(
             "gptme.hooks.injection_screening", fromlist=["register"]
         ).register(),
+        "peer_messages": lambda: __import__(
+            "gptme.hooks.peer_messages", fromlist=["register"]
+        ).register(),
         "workspace_agents": lambda: __import__(
             "gptme.hooks.workspace_agents", fromlist=["register"]
         ).register(),
@@ -198,11 +239,20 @@ def init_hooks(
         "knowledge_inject": lambda: __import__(
             "gptme.hooks.knowledge_inject", fromlist=["register"]
         ).register(),
+        "dirty_diff": lambda: __import__(
+            "gptme.hooks.dirty_diff", fromlist=["register"]
+        ).register(),
         "context_scout": lambda: __import__(
             "gptme.context.scout", fromlist=["register"]
         ).register(),
         "guardrails": lambda: __import__(
             "gptme.hooks.guardrails", fromlist=["register"]
+        ).register(),
+        "anomaly_watchdog": lambda: __import__(
+            "gptme.hooks.anomaly_watchdog", fromlist=["register"]
+        ).register(),
+        "unseen_overwrite": lambda: __import__(
+            "gptme.hooks.unseen_overwrite", fromlist=["register"]
         ).register(),
         # Tool confirmation hooks (mode-specific, not registered by default)
         "cli_confirm": lambda: __import__(
@@ -238,10 +288,12 @@ def init_hooks(
     if allowlist is not None:
         hooks_to_register = allowlist
     else:
-        # Register all default hooks except test and mode-specific hooks.
+        # Register all default hooks except explicit opt-ins and mode-specific hooks.
         # Confirmation hooks (cli_confirm, auto_confirm, server_confirm) and the
         # subprocess-only control hook are registered from runtime mode below.
-        mode_specific_hooks = {
+        non_default_hooks = {
+            # Deprecated JSONL knowledge delivery requires an explicit allowlist.
+            "knowledge_inject",
             "test",
             "cli_confirm",
             "auto_confirm",
@@ -249,7 +301,7 @@ def init_hooks(
             "server_elicit",
             "subagent_control",
         }
-        hooks_to_register = [h for h in available_hooks if h not in mode_specific_hooks]
+        hooks_to_register = [h for h in available_hooks if h not in non_default_hooks]
 
         # Mode-based hook selection:
         # - Server mode with confirmation: server_confirm + server_elicit
@@ -282,10 +334,26 @@ def init_hooks(
         else:
             logger.warning(f"Hook '{hook_name}' not found")
 
-    # Register plugin hooks (unified registry)
-    from ..plugins.registry import get_all_plugins
+    # A managed subprocess subagent whose parent asks the user before running
+    # tools cannot prompt (it runs with -n and its stdin is the prompt pipe).
+    # Fail closed instead of auto-confirming (#6729).
+    subagent_confirm_env = os.environ.get(SUBAGENT_REQUIRE_CONFIRMATION_ENV)
+    if (
+        managed_subprocess
+        and subagent_confirm_env in ("1", "server")
+        and not any(
+            h.name == SUBAGENT_FAIL_CLOSED_HOOK
+            for h in get_hooks(HookType.TOOL_CONFIRM)
+        )
+    ):
+        register_subagent_fail_closed_confirm(
+            server_read_checks=subagent_confirm_env == "server"
+        )
 
-    for plugin in get_all_plugins():
+    # Register plugin hooks (scoped to current config)
+    from ..plugins.registry import get_active_plugins
+
+    for plugin in get_active_plugins(config):
         if plugin.register_hooks:
             try:
                 plugin.register_hooks()

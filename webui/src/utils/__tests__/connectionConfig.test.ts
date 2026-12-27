@@ -1,4 +1,7 @@
 import { jest } from '@jest/globals';
+import { observable } from '@legendapp/state';
+
+const mockSameOriginServer$ = observable<string | null>(null);
 
 const mockFindOrCreateServerByUrl = jest.fn((baseUrl: string, config: Record<string, unknown>) => ({
   id: 'server-1',
@@ -13,15 +16,22 @@ const mockUpdateServer = jest.fn();
 
 jest.mock('@/stores/servers', () => ({
   findOrCreateServerByUrl: mockFindOrCreateServerByUrl,
+  // Every fragment server in these tests is unregistered; the prompt is covered
+  // with the real registry in connectionConfig.fragment.test.ts.
+  findServerByUrl: jest.fn(() => undefined),
   connectServer: mockConnectServer,
   getActiveServer: mockGetActiveServer,
   setActiveServer: mockSetActiveServer,
   updateServer: mockUpdateServer,
+  sameOriginServer$: mockSameOriginServer$,
+  serverRegistry$: { peek: () => ({ servers: [] }) },
+  getBundledServerUrl: jest.fn(() => null),
 }));
 
 import {
   describeError,
   getConnectionConfigFromSources,
+  isCloudApiBaseUrl,
   isDemoMode,
   processConnectionFromHash,
   resetDemoModeForTests,
@@ -52,11 +62,44 @@ describe('resolveCloudExchangeBaseUrl', () => {
   });
 });
 
+describe('isCloudApiBaseUrl', () => {
+  const fleet = 'https://fleet.gptme.ai';
+  const app = 'https://gptme.ai';
+
+  it('matches the app origin and the fleet instance host', () => {
+    expect(isCloudApiBaseUrl('https://gptme.ai', app, fleet)).toBe(true);
+    expect(isCloudApiBaseUrl('https://fleet.gptme.ai/api/v1/instances/test', app, fleet)).toBe(
+      true
+    );
+  });
+
+  it('matches the per-instance fleet subdomain returned by the auth exchange', () => {
+    // The exchange returns an instance URL like https://instance-123.fleet.gptme.ai,
+    // not the bare fleet host — an exact-host check would miss it.
+    expect(isCloudApiBaseUrl('https://instance-123.fleet.gptme.ai', app, fleet)).toBe(true);
+    expect(isCloudApiBaseUrl('https://instance-123.fleet.gptme.ai/api/v1', app, fleet)).toBe(true);
+  });
+
+  it('does not match local or LAN servers', () => {
+    expect(isCloudApiBaseUrl('http://127.0.0.1:5700', app, fleet)).toBe(false);
+    expect(isCloudApiBaseUrl('http://192.168.1.20:5700', app, fleet)).toBe(false);
+  });
+
+  it('does not match an unrelated host with a similar name', () => {
+    expect(isCloudApiBaseUrl('https://fleet.gptme.ai.evil.example', app, fleet)).toBe(false);
+  });
+
+  it('returns false for an unparseable URL instead of throwing', () => {
+    expect(isCloudApiBaseUrl('not a url', app, fleet)).toBe(false);
+  });
+});
+
 describe('processConnectionFromHash', () => {
   const originalFetch = global.fetch;
   const mockFetch = jest.fn<typeof fetch>();
 
   beforeEach(() => {
+    mockSameOriginServer$.set(null);
     mockFindOrCreateServerByUrl.mockClear();
     mockConnectServer.mockClear();
     mockGetActiveServer.mockClear();
@@ -76,11 +119,35 @@ describe('processConnectionFromHash', () => {
         }) as Response
     );
     global.fetch = mockFetch;
+    jest.spyOn(window, 'confirm').mockReturnValue(true);
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     global.fetch = originalFetch;
     delete runtimeEnvWindow.__GPTME_WEBUI_ENV__;
+  });
+
+  it('exchanges a Tauri-injected OAuth code including base64url and +/= chars', async () => {
+    // Mirrors tauri/src-tauri/src/lib.rs::auth_code_injection_js:
+    //   window.location.hash = '#code=' + encodeURIComponent(code)
+    // ApiContext then passes hash.substring(1) into processConnectionFromHash.
+    // encodeURIComponent is required: a raw '+' in the hash is a space to
+    // URLSearchParams, which is how the old alphanumeric filter + raw
+    // interpolation silently corrupted gptme:// callbacks (#3906 / #3926).
+    const code = 'abc-def_ghi=jkl+/';
+    const hash = `code=${encodeURIComponent(code)}`;
+
+    await processConnectionFromHash(hash);
+
+    expect(mockFetch).toHaveBeenCalledWith(
+      'https://fleet.gptme.ai/api/v1/operator/auth/exchange',
+      expect.objectContaining({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      })
+    );
   });
 
   it('posts auth-code exchange to fleet.gptme.ai by default', async () => {
@@ -99,6 +166,7 @@ describe('processConnectionFromHash', () => {
       {
         authToken: 'token-123',
         useAuthToken: true,
+        sseToken: null,
       }
     );
     expect(mockSetActiveServer).toHaveBeenCalledWith('server-1');
@@ -107,7 +175,32 @@ describe('processConnectionFromHash', () => {
       baseUrl: 'https://instance-123.fleet.gptme.ai',
       authToken: 'token-123',
       useAuthToken: true,
+      sseToken: null,
     });
+  });
+
+  it('returns the exchanged sseToken so connect() can apply it to the client', async () => {
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        userToken: 'token-123',
+        instanceUrl: 'https://instance-123.fleet.gptme.ai',
+        instanceId: 'instance-123',
+        sseToken: 'sse-abc',
+      }),
+    } as Response);
+
+    const result = await processConnectionFromHash('code=has-sse');
+
+    expect(result.sseToken).toBe('sse-abc');
+    expect(mockFindOrCreateServerByUrl).toHaveBeenCalledWith(
+      'https://instance-123.fleet.gptme.ai',
+      {
+        authToken: 'token-123',
+        useAuthToken: true,
+        sseToken: 'sse-abc',
+      }
+    );
   });
 
   it('posts auth-code exchange to explicit browser runtime fleet URL', async () => {
@@ -130,6 +223,7 @@ describe('processConnectionFromHash', () => {
       {
         authToken: 'token-123',
         useAuthToken: true,
+        sseToken: null,
       }
     );
     expect(mockConnectServer).toHaveBeenCalledWith('server-1');
@@ -138,6 +232,7 @@ describe('processConnectionFromHash', () => {
       baseUrl: 'https://instance-123.fleet.gptme.ai',
       authToken: 'token-123',
       useAuthToken: true,
+      sseToken: null,
     });
   });
 
@@ -147,15 +242,42 @@ describe('processConnectionFromHash', () => {
     );
 
     expect(global.fetch).not.toHaveBeenCalled();
-    expect(mockFindOrCreateServerByUrl).toHaveBeenCalledWith('https://legacy.example.com', {
+    expect(mockFindOrCreateServerByUrl).toHaveBeenCalledWith('https://legacy.example.com/', {
       authToken: 'legacy-token',
       useAuthToken: true,
     });
     expect(mockConnectServer).toHaveBeenCalledWith('server-1');
     expect(mockSetActiveServer).toHaveBeenCalledWith('server-1');
     expect(result).toEqual({
-      baseUrl: 'https://legacy.example.com',
+      baseUrl: 'https://legacy.example.com/',
       authToken: 'legacy-token',
+      useAuthToken: true,
+    });
+  });
+
+  it('binds a token-only link to the discovered serving origin, not the selected remote', () => {
+    mockSameOriginServer$.set('http://serving.example:5700');
+    const result = getConnectionConfigFromSources('userToken=serving-token');
+
+    expect(mockFindOrCreateServerByUrl).toHaveBeenCalledWith('http://serving.example:5700', {
+      authToken: 'serving-token',
+      useAuthToken: true,
+    });
+    expect(mockSetActiveServer).toHaveBeenCalledWith('server-1');
+    expect(mockConnectServer).toHaveBeenCalledWith('server-1');
+    expect(mockUpdateServer).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      baseUrl: 'http://serving.example:5700',
+      authToken: 'serving-token',
+      useAuthToken: true,
+    });
+  });
+
+  it('an explicit fragment destination takes precedence over the serving origin', () => {
+    mockSameOriginServer$.set('http://serving.example:5700');
+    getConnectionConfigFromSources('baseUrl=https://chosen.example&userToken=chosen-token');
+    expect(mockFindOrCreateServerByUrl).toHaveBeenCalledWith('https://chosen.example/', {
+      authToken: 'chosen-token',
       useAuthToken: true,
     });
   });

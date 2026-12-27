@@ -44,11 +44,11 @@ To select a provider and model, run ``gptme`` with the ``-m``/``--model`` flag s
     gptme "hello" -m anthropic  # will use provider default
     gptme "hello" -m openrouter/x-ai/grok-4
     gptme "hello" -m openrouter/deepseek/deepseek-v4-flash@together  # pin to Together subprovider
-    gptme "hello" -m deepseek/deepseek-v4-flash
-    gptme "hello" -m xai/grok-4
+    gptme "hello" -m deepseek/deepseek-flash
+    gptme "hello" -m xai/grok-4.6
     gptme "hello" -m grok-subscription/grok-4.6  # uses your SuperGrok subscription
-    gptme "hello" -m gemini/gemini-2.5-flash
-    gptme "hello" -m groq/llama-3.3-70b-versatile
+    gptme "hello" -m gemini  # uses the current recommended Gemini model
+    gptme "hello" -m groq/openai/gpt-oss-120b
     gptme "hello" -m gptme/claude-sonnet-4-6  # use the gptme managed service as router
     gptme "hello" -m local/llama3.2:1b  # uses a local OpenAI-compatible server (e.g. ollama)
     gptme "hello" -m custom/model  # use a custom provider plugin
@@ -92,6 +92,9 @@ Each links to its setup details on :doc:`providers-supported`.
    * - :ref:`xAI <xai>`
      - ``xai/``
      - ``XAI_API_KEY``
+   * - :ref:`OpenCode Go <opencode-go>`
+     - ``opencode-go/``
+     - ``OPENCODE_API_KEY``
    * - :ref:`DeepSeek <deepseek>`
      - ``deepseek/``
      - ``DEEPSEEK_API_KEY``
@@ -138,7 +141,7 @@ Subscriptions
 
 Several frontier models are reachable through a consumer subscription instead of a metered API key, which is usually the cheapest way to run gptme on a frontier model:
 
-- **ChatGPT Plus/Pro (Codex)** — ``openai-subscription/gpt-6-astra`` (and the GPT-5.6 family). Authenticate once with ``gptme-auth openai-subscription``.
+- **ChatGPT Plus/Pro (Codex)** — ``openai-subscription/gpt-6-astra`` and ``openai-subscription/gpt-6.1-sol`` (and the GPT-5.6 family). Authenticate once with ``gptme-auth openai-subscription``.
 - **SuperGrok (Grok Build)** — ``grok-subscription/grok-4.6``. Reuses the grok CLI's login, or ``gptme-auth grok-subscription``.
 - **Claude Max** — not available: Anthropic does not permit third-party tools on the consumer subscription; use the ``anthropic`` provider with an API key.
 - **Cursor** — not supported. Cursor exposes no sanctioned endpoint for using a personal subscription from third-party tools (its Cloud Agents API is separately metered and is not a chat-completions API). Unofficial proxies that reuse the Cursor CLI's login state exist, but gptme does not integrate them.
@@ -198,10 +201,10 @@ to each provider's parameter:
      - same as above
    * - OpenRouter
      - ``reasoning.effort`` (replaces the default ``reasoning.max_tokens`` budget)
-     - ``none``, ``minimal``, ``low``, ``medium``, ``high``, ``xhigh``
-   * - Moonshot Kimi K3
+     - ``none``, ``minimal``, ``low``, ``medium``, ``high``, ``xhigh``, ``max``
+   * - Moonshot Kimi K3 models
      - ``reasoning_effort``
-     - ``low``, ``high``, ``max``
+     - ``low``, ``high``, ``max`` (K3.2 Flash also ``medium``, ``xhigh``)
    * - OpenAI Subscription (Codex)
      - ``reasoning.effort`` from the model ``:level`` suffix (default ``medium``)
      - ``low``, ``medium``, ``high``, ``xhigh``
@@ -239,6 +242,18 @@ entry point, making them available right after installation:
 .. code-block:: sh
 
     pip install gptme-provider-minimax
-    gptme "hello" -m minimax/MiniMax-M3
+    gptme "hello" -m minimax/MiniMax-M3.1-Flash
+
+MiniMax plugin authors can offer ``MiniMax-M3.1-Flash`` first and ``MiniMax-M3``
+as the alternate, using ``https://api.minimax.io/v1``. Existing explicit model
+IDs and custom provider configurations continue to resolve unchanged.
+
+For OpenRouter, use ``openrouter/minimax/minimax-m3.1-flash:free`` or
+``openrouter/minimax/minimax-m3``. The ordinary model list shows these current
+MiniMax text choices; ``gptme-util models list --include-deprecated`` also shows legacy
+choices. Flash uses adaptive reasoning with ``max`` effort by default.
+``GPTME_THINKING_EFFORT`` accepts ``low``, ``medium``, ``high``, ``xhigh``, or
+``max`` for this OpenRouter route; disabling reasoning is not supported.
+Plugin-specific effort handling remains the plugin's responsibility.
 
 See :doc:`providers-integration` to write one.

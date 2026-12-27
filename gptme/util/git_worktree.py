@@ -5,12 +5,13 @@ of the repository without interfering with the parent's working directory.
 """
 
 import logging
+import re
 import shutil
 import subprocess
 import uuid
 from pathlib import Path
 
-from .git_cmd import GIT_CMD
+from .git_cmd import GIT_CMD, git_inspect_cmd, git_inspect_env
 
 logger = logging.getLogger(__name__)
 
@@ -28,22 +29,14 @@ def has_changes(worktree_path: Path) -> bool:
         worktree_path: Path to the worktree to inspect.
 
     Returns:
-        True if the worktree has any local changes, False if it is identical
-        to the commit it was created from.
+        True if changed or inspection cannot establish cleanliness. False only
+        for a clean worktree with a known branch-creation baseline. This does
+        not change cleanup's directory-removal policy or recover dirty files.
     """
+    # 1. Uncommitted changes (staged or unstaged)
+    if has_uncommitted_changes(worktree_path):
+        return True
     try:
-        # 1. Uncommitted changes (staged or unstaged)
-        result = subprocess.run(
-            [GIT_CMD, "status", "--porcelain"],
-            cwd=worktree_path,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            return True
-
         # 2. Committed changes: find commits in the worktree branch that are
         # not reachable from the commit the branch was created at (initial
         # entry in the branch's reflog).
@@ -51,50 +44,125 @@ def has_changes(worktree_path: Path) -> bool:
         # git reflog show <branch> lists entries newest-first; the last entry
         # is the creation point. If HEAD != that initial SHA, commits exist.
         branch_r = subprocess.run(
-            [GIT_CMD, "rev-parse", "--abbrev-ref", "HEAD"],
+            [*git_inspect_cmd(), "rev-parse", "--abbrev-ref", "HEAD"],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             check=False,
             timeout=10,
+            env=git_inspect_env(),
         )
         if branch_r.returncode != 0:
-            return False
+            return True
 
-        branch = branch_r.stdout.strip()
-        if branch in ("HEAD", ""):
-            # Detached HEAD — can't use branch reflog
-            return False
+        branch = branch_r.stdout.removesuffix("\n")
+        if (
+            not branch
+            or branch == "HEAD"
+            or branch.startswith("-")
+            or any(char.isspace() or ord(char) < 32 for char in branch)
+        ):
+            # Detached, missing or malformed branch: no known creation point.
+            return True
 
         reflog_r = subprocess.run(
-            [GIT_CMD, "reflog", "show", "--format=%H", branch],
+            [*git_inspect_cmd(), "reflog", "show", "--format=%H", branch],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             check=False,
             timeout=10,
+            env=git_inspect_env(),
         )
-        if reflog_r.returncode == 0:
-            shas = [
-                line.strip() for line in reflog_r.stdout.splitlines() if line.strip()
-            ]
-            if shas:
-                creation_sha = shas[-1]  # oldest reflog entry = creation point
-                ahead_r = subprocess.run(
-                    [GIT_CMD, "rev-list", "--count", f"{creation_sha}..HEAD"],
-                    cwd=worktree_path,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=10,
-                )
-                if ahead_r.returncode == 0 and int(ahead_r.stdout.strip() or "0") > 0:
-                    return True
-
-        return False
+        if reflog_r.returncode != 0:
+            return True
+        shas = reflog_r.stdout.splitlines()
+        if not shas or any(
+            re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha) is None for sha in shas
+        ):
+            return True
+        creation_sha = shas[-1]  # oldest reflog entry = creation point
+        ahead_r = subprocess.run(
+            [*git_inspect_cmd(), "rev-list", "--count", f"{creation_sha}..HEAD"],
+            cwd=worktree_path,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+            env=git_inspect_env(),
+        )
+        if ahead_r.returncode != 0:
+            return True
+        count = ahead_r.stdout.removesuffix("\n")
+        if re.fullmatch(r"[0-9]+", count) is None:
+            return True
+        return count.lstrip("0") != ""
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         # On error, assume changes exist (safe default: don't lose modified work)
         return True
+
+
+def _has_files(directory: Path) -> bool:
+    try:
+        return any(directory.iterdir())
+    except FileNotFoundError:
+        return False  # left out by a sparse checkout
+
+
+def has_uncommitted_changes(worktree_path: Path) -> bool:
+    """Return True if the worktree has staged/unstaged/untracked files.
+
+    Unlike :func:`has_changes` this ignores commits: committed work survives
+    removal of the directory on the preserved branch, uncommitted files do not.
+    Errs towards True when git cannot answer, and for every worktree with files
+    in a submodule: git is not allowed to look in there (see git_inspect_cmd).
+    """
+    try:
+        result = subprocess.run(
+            [
+                *git_inspect_cmd(worktree_path),
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=dirty",
+            ],
+            env=git_inspect_env(),
+            cwd=worktree_path,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if result.returncode != 0 or result.stdout:
+            return True
+        index = subprocess.run(
+            [*git_inspect_cmd(), "ls-files", "--stage", "-z"],
+            env=git_inspect_env(),
+            cwd=worktree_path,
+            capture_output=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            check=False,
+            timeout=10,
+        )
+        # Mode 160000 is a submodule.  `git worktree add` leaves it empty.
+        return index.returncode != 0 or any(
+            _has_files(worktree_path / entry.split("\t", 1)[1])
+            for entry in index.stdout.split("\0")
+            if entry.startswith("160000 ")
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return True
+
+
+def worktree_is_clean(worktree_path: Path) -> bool:
+    """Return True when the worktree has no uncommitted changes and no local commits.
+
+    This is the inverse of :func:`has_changes` and is used as a GC safety
+    check: if a retained worktree is clean it is safe to delete; if it has
+    changes the caller should publish or discard them first.
+    """
+    return not has_changes(worktree_path)
 
 
 def get_git_root(path: Path | None = None) -> Path | None:
@@ -108,18 +176,33 @@ def get_git_root(path: Path | None = None) -> Path | None:
     """
     try:
         result = subprocess.run(
-            [GIT_CMD, "rev-parse", "--show-toplevel"],
+            [*git_inspect_cmd(), "rev-parse", "--show-toplevel"],
             check=False,
             capture_output=True,
             text=True,
             cwd=path or Path.cwd(),
             timeout=10,
+            env=git_inspect_env(),
         )
         if result.returncode == 0:
             return Path(result.stdout.strip())
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         pass
     return None
+
+
+def _worktree_branch_marker(worktree_path: Path) -> Path:
+    """Locate gptme's ownership marker in the worktree's Git admin directory."""
+    result = subprocess.run(
+        [*git_inspect_cmd(), "rev-parse", "--absolute-git-dir"],
+        cwd=worktree_path,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+        env=git_inspect_env(),
+    )
+    return Path(result.stdout.strip()) / "gptme-created-branch"
 
 
 def create_worktree(
@@ -160,6 +243,11 @@ def create_worktree(
         timeout=30,
     )
 
+    try:
+        _worktree_branch_marker(worktree_path).write_text(branch_name, encoding="utf-8")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
+        logger.warning(f"Could not record worktree branch ownership: {e}")
+
     logger.info(f"Created git worktree at {worktree_path} (branch: {branch_name})")
     return worktree_path
 
@@ -172,7 +260,7 @@ def cleanup_worktree(
     """Clean up a git worktree and its associated branch.
 
     Attempts git worktree remove first, falls back to directory removal.
-    Always attempts to delete the branch named after the worktree directory,
+    Attempts to delete the branch recorded when gptme created the worktree,
     since ``git worktree remove`` only removes the working tree, not the branch.
 
     Args:
@@ -191,17 +279,42 @@ def cleanup_worktree(
         logger.debug(f"Worktree already removed: {worktree_path}")
         return None
 
-    # Branch name matches the last path component (as created by create_worktree)
-    branch_name = worktree_path.name
+    # Read ownership before removing the worktree. Neither the directory
+    # basename nor the current HEAD identifies the branch gptme created.
+    branch_name: str | None = None
+    try:
+        branch_name = (
+            _worktree_branch_marker(worktree_path).read_text(encoding="utf-8").strip()
+            or None
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
+        logger.debug(
+            f"Worktree branch ownership unavailable; leaving branch refs alone: {e}"
+        )
 
     # Try to find repo_path if not given
     if repo_path is None:
-        repo_path = get_git_root(worktree_path)
+        try:
+            common = subprocess.run(
+                [*git_inspect_cmd(), "rev-parse", "--git-common-dir"],
+                cwd=worktree_path,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+                env=git_inspect_env(),
+            ).stdout.strip()
+            common_path = (worktree_path / common).resolve()
+            repo_path = (
+                common_path.parent if common_path.name == ".git" else common_path
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+            repo_path = get_git_root(worktree_path)
 
     # Smart cleanup: preserve the branch when the worktree has local changes.
     # The working-tree directory is always removed; only the branch ref is kept.
     preserved_branch: str | None = None
-    if keep_branch_if_changed and has_changes(worktree_path):
+    if branch_name and keep_branch_if_changed and has_changes(worktree_path):
         preserved_branch = branch_name
         logger.info(
             f"Worktree {worktree_path} has changes — preserving branch {branch_name!r} "
@@ -235,23 +348,25 @@ def cleanup_worktree(
 
         # Delete the branch that was created for this worktree.
         # git worktree remove only removes the working tree, not the branch.
-        try:
-            result = subprocess.run(
-                [GIT_CMD, "branch", "-D", branch_name],
-                cwd=repo_path,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=10,
-            )
-            if result.returncode == 0:
-                logger.info(f"Deleted worktree branch: {branch_name}")
-            else:
-                logger.debug(
-                    f"Could not delete branch {branch_name!r}: {result.stderr.strip()}"
+        # Without ownership metadata, leave legacy or external branch refs alone.
+        if branch_name is not None:
+            try:
+                result = subprocess.run(
+                    [GIT_CMD, "branch", "-D", "--", branch_name],
+                    cwd=repo_path,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10,
                 )
-        except (subprocess.TimeoutExpired, OSError) as e:
-            logger.debug(f"Branch deletion skipped for {branch_name!r}: {e}")
+                if result.returncode == 0:
+                    logger.info(f"Deleted worktree branch: {branch_name}")
+                else:
+                    logger.debug(
+                        f"Could not delete branch {branch_name!r}: {result.stderr.strip()}"
+                    )
+            except (subprocess.TimeoutExpired, OSError) as e:
+                logger.debug(f"Branch deletion skipped for {branch_name!r}: {e}")
 
         # Prune stale worktree entries
         try:
@@ -263,7 +378,7 @@ def cleanup_worktree(
                 text=True,
                 timeout=10,
             )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
             pass
     else:
         # No repo_path — just remove the directory

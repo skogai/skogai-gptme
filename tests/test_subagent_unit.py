@@ -7,6 +7,7 @@ requiring API keys or running actual LLM calls.
 import importlib
 import json
 import queue
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -33,6 +34,7 @@ from gptme.tools.subagent.control import (
 )
 from gptme.tools.subagent.execution import _monitor_subprocess
 from gptme.tools.subagent.hooks import (
+    _completion_message,
     _get_complete_instruction,
     _subagent_cancel_checkpoint,
     _subagent_completion_hook,
@@ -235,6 +237,16 @@ class TestReturnType:
         with pytest.raises(AttributeError):
             rt.status = "success"  # type: ignore[misc]
 
+    def test_tool_uses_and_duration_default_none(self):
+        rt = ReturnType("success", "done")
+        assert rt.tool_uses is None
+        assert rt.duration_s is None
+
+    def test_tool_uses_and_duration_explicit(self):
+        rt = ReturnType("success", "done", tool_uses=3, duration_s=12.5)
+        assert rt.tool_uses == 3
+        assert rt.duration_s == 12.5
+
 
 # ---------------------------------------------------------------------------
 # _get_complete_instruction tests
@@ -275,10 +287,257 @@ class TestCompletionNotifications:
     def test_notify_adds_to_queue(self):
         notify_completion("agent-1", "success", "done")
         assert not _completion_queue.empty()
-        agent_id, status, summary = _completion_queue.get_nowait()
+        parent_logdir, agent_id, status, summary, *rest = _completion_queue.get_nowait()
+        assert parent_logdir is None
         assert agent_id == "agent-1"
         assert status == "success"
         assert summary == "done"
+        assert rest in ([], [None], ["main"])
+
+    def test_hook_scopes_notifications_to_parent_conversation(self, tmp_path):
+        parent_a = tmp_path / "parent-a"
+        parent_b = tmp_path / "parent-b"
+        agents = [
+            Subagent(
+                "a", "test", None, tmp_path / "child-a", None, parent_logdir=parent_a
+            ),
+            Subagent(
+                "b", "test", None, tmp_path / "child-b", None, parent_logdir=parent_b
+            ),
+        ]
+        with _subagents_lock:
+            _subagents.extend(agents)
+        try:
+            notify_completion("a", "success", "result-a")
+            notify_completion("b", "success", "result-b")
+
+            messages_a = list(
+                _subagent_completion_hook(
+                    MagicMock(logdir=parent_a), interactive=False, prompt_queue=[]
+                )
+            )
+            messages_b = list(
+                _subagent_completion_hook(
+                    MagicMock(logdir=parent_b), interactive=False, prompt_queue=[]
+                )
+            )
+
+            assert any("result-a" in message.content for message in messages_a)
+            assert not any("result-b" in message.content for message in messages_a)
+            assert any("result-b" in message.content for message in messages_b)
+        finally:
+            with _subagents_lock:
+                for agent in agents:
+                    _subagents.remove(agent)
+
+    def test_reused_agent_id_routes_to_originating_parent(self, tmp_path):
+        """Older runs must not inherit a later spawn's parent via newest-ID lookup."""
+        parent_a = tmp_path / "parent-a"
+        parent_b = tmp_path / "parent-b"
+        agents = [
+            Subagent(
+                "worker",
+                "test",
+                None,
+                tmp_path / "child-old",
+                None,
+                parent_logdir=parent_a,
+            ),
+            Subagent(
+                "worker",
+                "test",
+                None,
+                tmp_path / "child-new",
+                None,
+                parent_logdir=parent_b,
+            ),
+        ]
+        with _subagents_lock:
+            _subagents.extend(agents)
+        try:
+            notify_completion("worker", "success", "old-done", parent_logdir=parent_a)
+            notify_completion("worker", "success", "new-done", parent_logdir=parent_b)
+
+            messages_a = list(
+                _subagent_completion_hook(
+                    MagicMock(logdir=parent_a.resolve()),
+                    interactive=False,
+                    prompt_queue=[],
+                )
+            )
+            messages_b = list(
+                _subagent_completion_hook(
+                    MagicMock(logdir=parent_b.resolve()),
+                    interactive=False,
+                    prompt_queue=[],
+                )
+            )
+
+            assert any("old-done" in message.content for message in messages_a)
+            assert not any("new-done" in message.content for message in messages_a)
+            assert any("new-done" in message.content for message in messages_b)
+            assert not any("old-done" in message.content for message in messages_b)
+        finally:
+            with _subagents_lock:
+                for agent in agents:
+                    _subagents.remove(agent)
+
+    def test_reused_agent_id_carries_originating_branch(self, tmp_path):
+        """Same parent + reused ID must not recover a later run's branch."""
+        parent = tmp_path / "same-parent"
+        agents = [
+            Subagent(
+                "worker",
+                "test",
+                None,
+                tmp_path / "child-old",
+                None,
+                parent_logdir=parent,
+                parent_branch="old-branch",
+            ),
+            Subagent(
+                "worker",
+                "test",
+                None,
+                tmp_path / "child-new",
+                None,
+                parent_logdir=parent,
+                parent_branch="new-branch",
+            ),
+        ]
+        with _subagents_lock:
+            _subagents.extend(agents)
+        try:
+            notify_completion(
+                "worker",
+                "success",
+                "old-done",
+                parent_logdir=parent,
+                parent_branch="old-branch",
+            )
+            queued = _completion_queue.get_nowait()
+            assert queued[1] == "worker"
+            assert queued[3] == "old-done"
+            assert queued[4] == "old-branch"
+
+            notify_completion(
+                "worker",
+                "success",
+                "ambiguous",
+                parent_logdir=parent,
+            )
+            fallback = _completion_queue.get_nowait()
+            assert fallback[3] == "ambiguous"
+            assert fallback[4] == "main"
+        finally:
+            with _subagents_lock:
+                for agent in agents:
+                    _subagents.remove(agent)
+
+    def test_notify_emits_server_watch_event_and_requests_wake(
+        self, tmp_path, monkeypatch
+    ):
+        pytest.importorskip(
+            "flask", reason="flask not installed, install server extras (-E server)"
+        )
+        from gptme.server.session_models import SessionManager
+
+        parent = tmp_path / "server-parent"
+        agent = Subagent(
+            "server-child",
+            "test",
+            None,
+            tmp_path / "child",
+            None,
+            parent_logdir=parent,
+        )
+        with _subagents_lock:
+            _subagents.append(agent)
+        add_event = MagicMock()
+        request_wake = MagicMock(return_value=False)
+        monkeypatch.setattr(
+            SessionManager,
+            "get_sessions_for_conversation",
+            MagicMock(return_value=[object()]),
+        )
+        monkeypatch.setattr(SessionManager, "add_event", add_event)
+        monkeypatch.setattr(SessionManager, "request_watch_wake", request_wake)
+        try:
+            notify_completion("server-child", "success", "finished")
+        finally:
+            with _subagents_lock:
+                _subagents.remove(agent)
+
+        add_event.assert_called_once_with(
+            "server-parent",
+            {
+                "type": "watch_event",
+                "kind": "subagent",
+                "status": "success",
+                "ref": "server-child",
+                "message": "finished",
+            },
+        )
+        request_wake.assert_called_once()
+        assert request_wake.call_args.args[0] == "server-parent"
+        assert "server-child" in request_wake.call_args.args[1].content
+        assert request_wake.call_args.kwargs["branch"] == "main"
+        assert not _completion_queue.empty()
+
+    def test_notify_passes_originating_branch_not_newest_id(
+        self, tmp_path, monkeypatch
+    ):
+        pytest.importorskip(
+            "flask", reason="flask not installed, install server extras (-E server)"
+        )
+        from gptme.server.session_models import SessionManager
+
+        parent = tmp_path / "same-parent"
+        agents = [
+            Subagent(
+                "worker",
+                "test",
+                None,
+                tmp_path / "child-old",
+                None,
+                parent_logdir=parent,
+                parent_branch="old-branch",
+            ),
+            Subagent(
+                "worker",
+                "test",
+                None,
+                tmp_path / "child-new",
+                None,
+                parent_logdir=parent,
+                parent_branch="new-branch",
+            ),
+        ]
+        with _subagents_lock:
+            _subagents.extend(agents)
+        request_wake = MagicMock(return_value=True)
+        monkeypatch.setattr(
+            SessionManager,
+            "get_sessions_for_conversation",
+            MagicMock(return_value=[object()]),
+        )
+        monkeypatch.setattr(SessionManager, "add_event", MagicMock())
+        monkeypatch.setattr(SessionManager, "request_watch_wake", request_wake)
+        try:
+            notify_completion(
+                "worker",
+                "success",
+                "old-done",
+                parent_logdir=parent,
+                parent_branch="old-branch",
+            )
+        finally:
+            with _subagents_lock:
+                for agent in agents:
+                    _subagents.remove(agent)
+
+        request_wake.assert_called_once()
+        assert request_wake.call_args.kwargs["branch"] == "old-branch"
 
     def test_hook_yields_success_message(self):
         notify_completion("agent-2", "success", "all good")
@@ -336,7 +595,10 @@ class TestProgressNotifications:
     def test_notify_progress_adds_to_queue(self):
         notify_progress("worker-1", "Halfway done")
         assert not _progress_queue.empty()
-        agent_id, message = _progress_queue.get_nowait()
+        item = _progress_queue.get_nowait()
+        assert len(item) == 3  # Unowned library progress retains the legacy shape.
+        parent_logdir, agent_id, message = item
+        assert parent_logdir is None
         assert agent_id == "worker-1"
         assert message == "Halfway done"
 
@@ -418,7 +680,10 @@ class TestProgressTool:
             del exec_mod._thread_local.agent_id
 
         assert not _progress_queue.empty()
-        agent_id, message = _progress_queue.get_nowait()
+        item = _progress_queue.get_nowait()
+        assert len(item) == 3  # Unowned library progress retains the legacy shape.
+        parent_logdir, agent_id, message = item
+        assert parent_logdir is None
         assert agent_id == "thread-agent"
         assert message == "Phase 1 complete."
         assert any("sent" in m.content for m in messages)
@@ -577,6 +842,46 @@ class TestSubagentIsRunning:
         result = sa._read_log()
         assert result.status == "success"
         assert "task done" in (result.result or "")
+
+    def test_read_log_ignores_system_postamble_after_complete(self, tmp_path):
+        """A trailing token warning must not mask the child's complete result."""
+        logdir = tmp_path / "subagent-log"
+        logdir.mkdir()
+        messages = [
+            {
+                "role": "assistant",
+                "content": "```complete\nuseful child report\n```",
+                "timestamp": "2025-01-01T00:00:00+00:00",
+            },
+            {
+                "role": "system",
+                "content": "Task complete. Autonomous session finished.",
+                "timestamp": "2025-01-01T00:00:01+00:00",
+            },
+            {
+                "role": "system",
+                "content": (
+                    "<system_warning>Token usage: 100/1000; "
+                    "900 remaining</system_warning>"
+                ),
+                "timestamp": "2025-01-01T00:00:02+00:00",
+            },
+        ]
+        (logdir / "conversation.jsonl").write_text(
+            "".join(json.dumps(message) + "\n" for message in messages)
+        )
+        sa = Subagent(
+            agent_id="postamble-test",
+            prompt="do thing",
+            thread=None,
+            logdir=logdir,
+            model=None,
+        )
+
+        result = sa._read_log()
+
+        assert result.status == "success"
+        assert "useful child report" in (result.result or "")
 
 
 # ---------------------------------------------------------------------------
@@ -852,6 +1157,83 @@ class TestSubagentCancel:
         with _subagent_results_lock:
             assert _subagent_results["proc-agent"] == ReturnType("success", "done")
 
+    def test_subprocess_monitor_caches_usage_from_log(self, tmp_path, monkeypatch):
+        """tool_uses/duration_s read from the child log survive into the cached result."""
+        mock_proc = MagicMock()
+        mock_proc.wait.return_value = 0
+        mock_proc.returncode = 0
+        sa = self._register(
+            "usage-agent",
+            process=mock_proc,
+            execution_mode="subprocess",
+            logdir=tmp_path,
+        )
+        monkeypatch.setattr(
+            Subagent,
+            "status",
+            lambda self: ReturnType(
+                "success",
+                "done",
+                input_tokens=3,
+                output_tokens=4,
+                tool_uses=7,
+                duration_s=1.5,
+            ),
+        )
+
+        _monitor_subprocess(sa)
+
+        cached = _subagent_results[sa.agent_id]
+        assert (cached.tool_uses, cached.duration_s) == (7, 1.5)
+        assert (cached.input_tokens, cached.output_tokens) == (3, 4)
+
+    def test_subprocess_monitor_timeout_remains_timeout_after_clean_exit(
+        self, tmp_path
+    ):
+        mock_proc = MagicMock()
+        mock_proc.wait.side_effect = [subprocess.TimeoutExpired("gptme", 2), 0]
+        mock_proc.returncode = 0
+        sa = self._register(
+            "clean-timeout",
+            process=mock_proc,
+            execution_mode="subprocess",
+            logdir=tmp_path,
+        )
+
+        _monitor_subprocess(sa)
+
+        mock_proc.terminate.assert_called_once()
+        mock_proc.kill.assert_not_called()
+        assert mock_proc.wait.call_args_list[-1].kwargs == {"timeout": 5}
+        assert _subagent_results[sa.agent_id].status == "timeout"
+        assert "timeout" in (_subagent_results[sa.agent_id].result or "")
+        # A timeout is a terminal result: usage reporting must still carry
+        # wall-clock duration rather than returning None.
+        assert _subagent_results[sa.agent_id].duration_s is not None
+
+    def test_subprocess_monitor_escalates_unresponsive_timeout(self, tmp_path):
+        mock_proc = MagicMock()
+        mock_proc.wait.side_effect = [
+            subprocess.TimeoutExpired("gptme", 2),
+            subprocess.TimeoutExpired("gptme", 5),
+            -9,
+        ]
+        mock_proc.returncode = -9
+        sa = self._register(
+            "stuck-timeout",
+            process=mock_proc,
+            execution_mode="subprocess",
+            logdir=tmp_path,
+        )
+
+        _monitor_subprocess(sa)
+
+        mock_proc.terminate.assert_called_once()
+        mock_proc.kill.assert_called_once()
+        assert mock_proc.wait.call_args_list[-1].args == ()
+        assert mock_proc.wait.call_args_list[-1].kwargs == {}
+        assert _subagent_results[sa.agent_id].status == "timeout"
+
     def test_subprocess_monitor_preserves_cancelled_result(self):
         mock_proc = MagicMock()
         mock_proc.wait.return_value = 0
@@ -902,7 +1284,7 @@ class TestSubagentCancel:
             result = _subagent_results["proc-clarify"]
         assert result.status == "clarification_needed"
         assert result.result == "Which format should I use?"
-        agent_id, status, summary = _completion_queue.get_nowait()
+        _parent_logdir, agent_id, status, summary, *_ = _completion_queue.get_nowait()
         assert agent_id == "proc-clarify"
         assert status == "clarification_needed"
         assert "Which format" in summary
@@ -1078,11 +1460,13 @@ class TestSubagentCancel:
 
         notify_calls: list[tuple[str, str, str]] = []
 
-        def fake_notify_completion(agent_id: str, status: str, summary: str) -> None:
+        def fake_notify_completion(
+            agent_id: str, status: str, summary: str, **_kwargs
+        ) -> None:
             notify_calls.append((agent_id, status, summary))
 
         def fake_set_subagent_result_if_absent(
-            agent_id: str, result: ReturnType
+            agent_id: str, result: ReturnType, **_kwargs: object
         ) -> bool:
             with _subagent_results_lock:
                 _subagent_results[agent_id] = ReturnType(
@@ -1110,6 +1494,36 @@ class TestSubagentCancel:
                 "cancelled", "Cancelled by orchestrator"
             )
 
+    def test_thread_exception_saves_how_long_the_run_took(self, monkeypatch, tmp_path):
+        """A restarted parent reads this; without it the time keeps growing."""
+        from gptme.tools.subagent.persistence import load_subagent_outcome
+
+        cli_main = importlib.import_module("gptme.cli.main")
+        llm_models = importlib.import_module("gptme.llm.models")
+        monkeypatch.setattr(cli_main, "get_logdir", lambda name: tmp_path / name)
+        monkeypatch.setattr(llm_models, "get_default_model", lambda: None)
+
+        def boom(**kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(subagent_api._exec, "_create_subagent_thread", boom)
+        # A slot taken by an earlier test must not hold this thread past the join.
+        sem = threading.Semaphore(10)
+        monkeypatch.setattr(subagent_api, "get_slot_sem", lambda: sem)
+
+        subagent("raised-agent", "do the thing")
+
+        with _subagents_lock:
+            sa = next(s for s in _subagents if s.agent_id == "raised-agent")
+        assert sa.thread is not None
+        sa.thread.join(timeout=5)
+        assert not sa.thread.is_alive()
+        outcome = load_subagent_outcome(sa)
+        assert outcome is not None
+        assert outcome.status == "failure"
+        assert outcome.duration_s is not None
+        assert 0 <= outcome.duration_s < 60
+
     def test_thread_exception_cleans_isolation_when_cancel_wins_race(
         self, monkeypatch, tmp_path
     ):
@@ -1131,7 +1545,7 @@ class TestSubagentCancel:
             cleanup_calls.append(sa.agent_id)
 
         def fake_set_subagent_result_if_absent(
-            agent_id: str, result: ReturnType
+            agent_id: str, result: ReturnType, **_kwargs: object
         ) -> bool:
             with _subagent_results_lock:
                 _subagent_results[agent_id] = ReturnType(
@@ -1182,11 +1596,13 @@ class TestSubagentCancel:
         def fake_cleanup(sa: Subagent) -> None:
             cleanup_calls.append(sa.agent_id)
 
-        def fake_notify_completion(agent_id: str, status: str, summary: str) -> None:
+        def fake_notify_completion(
+            agent_id: str, status: str, summary: str, **_kwargs
+        ) -> None:
             notify_calls.append((agent_id, status, summary))
 
         def fake_set_subagent_result_if_absent(
-            agent_id: str, result: ReturnType
+            agent_id: str, result: ReturnType, **_kwargs: object
         ) -> bool:
             with _subagent_results_lock:
                 _subagent_results[agent_id] = ReturnType(
@@ -1215,6 +1631,53 @@ class TestSubagentCancel:
             assert _subagent_results["proc-agent"] == ReturnType(
                 "cancelled", "Cancelled by orchestrator"
             )
+
+    @pytest.mark.parametrize("use_subprocess", [False, True])
+    def test_other_conversations_timeout_does_not_skip_queued_launch(
+        self, monkeypatch, tmp_path, use_subprocess: bool
+    ) -> None:
+        from types import SimpleNamespace
+
+        from gptme.logmanager import LogManager
+
+        cli_main = importlib.import_module("gptme.cli.main")
+        llm_models = importlib.import_module("gptme.llm.models")
+        profiles = importlib.import_module("gptme.profiles")
+        monkeypatch.setattr(cli_main, "get_logdir", lambda name: tmp_path / name)
+        monkeypatch.setattr(llm_models, "get_default_model", lambda: None)
+        monkeypatch.setattr(profiles, "get_profile", lambda _: None)
+        parent = [tmp_path / "parent-a"]
+        monkeypatch.setattr(
+            LogManager, "get_current_log", lambda: SimpleNamespace(logdir=parent[0])
+        )
+        sem = threading.BoundedSemaphore(1)
+        assert sem.acquire(timeout=0)
+        monkeypatch.setattr(subagent_api, "get_slot_sem", lambda: sem)
+        launch_mock = MagicMock()
+        monkeypatch.setattr(subagent_api._exec, "_create_subagent_thread", launch_mock)
+        monkeypatch.setattr(subagent_api._exec, "_run_subagent_subprocess", launch_mock)
+        monkeypatch.setattr(subagent_api._exec, "_monitor_subprocess", lambda sa: None)
+        monkeypatch.setattr(subagent_api._exec, "_cleanup_isolation", lambda sa: None)
+        monkeypatch.setattr(subagent_api, "notify_completion", lambda *a, **kw: None)
+
+        subagent("shared-queued", "A work", use_subprocess=use_subprocess)
+        with _subagents_lock:
+            sa_a = _subagents[-1]
+        parent[0] = tmp_path / "parent-b"
+        subagent("shared-queued", "B work", use_subprocess=use_subprocess)
+        with _subagents_lock:
+            sa_b = _subagents[-1]
+        try:
+            subagent_api._timeout_subagent("shared-queued", 0.1, expected_run=sa_b)
+        finally:
+            sem.release()
+            for sa in (sa_a, sa_b):
+                assert sa.thread is not None
+                sa.thread.join(timeout=5)
+                assert not sa.thread.is_alive()
+        assert launch_mock.call_count == 1
+        assert launch_mock.call_args.kwargs["prompt"] == "A work"
+        assert sa_b.status().status == "timeout"
 
     def test_cancelled_queued_subprocess_does_not_launch_after_slot_frees(
         self, monkeypatch, tmp_path
@@ -1259,9 +1722,10 @@ class TestSubagentCancel:
         launch_mock.assert_not_called()
         assert cleanup_calls == ["proc-agent"]
         with _subagent_results_lock:
-            assert _subagent_results["proc-agent"] == ReturnType(
-                "cancelled", "Cancelled by orchestrator"
-            )
+            cached = _subagent_results["proc-agent"]
+            assert cached.status == "cancelled"
+            assert cached.result == "Cancelled by orchestrator"
+            assert cached.duration_s is not None
 
     def test_cancelled_queued_thread_does_not_launch_after_slot_frees(
         self, monkeypatch, tmp_path
@@ -1303,9 +1767,10 @@ class TestSubagentCancel:
         launch_mock.assert_not_called()
         assert cleanup_calls == ["thread-agent"]
         with _subagent_results_lock:
-            assert _subagent_results["thread-agent"] == ReturnType(
-                "cancelled", "Cancelled by orchestrator"
-            )
+            cached = _subagent_results["thread-agent"]
+            assert cached.status == "cancelled"
+            assert cached.result == "Cancelled by orchestrator"
+            assert cached.duration_s is not None
 
     def test_cancelled_queued_planner_subprocess_does_not_launch_after_slot_frees(
         self, monkeypatch, tmp_path
@@ -1355,9 +1820,72 @@ class TestSubagentCancel:
         launch_mock.assert_not_called()
         assert cleanup_calls == ["planner-agent-verify"]
         with _subagent_results_lock:
-            assert _subagent_results["planner-agent-verify"] == ReturnType(
-                "cancelled", "Cancelled by orchestrator"
-            )
+            cached = _subagent_results["planner-agent-verify"]
+            assert cached.status == "cancelled"
+            assert cached.result == "Cancelled by orchestrator"
+            assert cached.duration_s is not None
+
+    def test_planner_thread_failure_saves_how_long_the_run_took(
+        self, monkeypatch, tmp_path
+    ):
+        cli_main = importlib.import_module("gptme.cli.main")
+        llm_models = importlib.import_module("gptme.llm.models")
+        profiles = importlib.import_module("gptme.profiles")
+        monkeypatch.setattr(cli_main, "get_logdir", lambda name: tmp_path / name)
+        monkeypatch.setattr(llm_models, "get_default_model", lambda: None)
+        monkeypatch.setattr(profiles, "get_profile", lambda _: None)
+
+        sem = threading.Semaphore(10)
+        monkeypatch.setattr(subagent_execution, "get_slot_sem", lambda: sem)
+        monkeypatch.setattr(subagent_execution, "_cleanup_isolation", lambda sa: None)
+
+        def boom(**kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(subagent_execution, "_create_subagent_thread", boom)
+
+        attempts: list = []
+        real_set = subagent_execution.set_subagent_result_if_absent
+
+        def spy(agent_id, result, *, attempt=None):
+            attempts.append(attempt)
+            return real_set(agent_id, result, attempt=attempt)
+
+        monkeypatch.setattr(subagent_execution, "set_subagent_result_if_absent", spy)
+        notified: list = []
+        real_notify = subagent_execution.notify_completion
+
+        def notify(*args, **kwargs):
+            notified.append(args)
+            real_notify(*args, **kwargs)
+
+        monkeypatch.setattr(subagent_execution, "notify_completion", notify)
+
+        subagent(
+            "planner-boom",
+            "context",
+            mode="planner",
+            subtasks=[
+                {"id": "implement", "description": "Implement it", "role": "implement"}
+            ],
+        )
+
+        with _subagents_lock:
+            sa = next(s for s in _subagents if s.agent_id == "planner-boom-implement")
+        assert sa.thread is not None
+        sa.thread.join(timeout=5)
+        assert not sa.thread.is_alive()
+        with _subagent_results_lock:
+            cached = _subagent_results["planner-boom-implement"]
+        assert cached.status == "failure"
+        assert cached.result == "boom"
+        assert cached.duration_s is not None
+        assert 0 <= cached.duration_s < 60
+        # Saved on this run, so a second holder of the same ID keeps its own.
+        assert attempts == [sa]
+        assert notified == [
+            ("planner-boom-implement", "failure", "Executor thread failed: boom")
+        ]
 
     def test_cancelled_queued_planner_thread_does_not_launch_after_slot_frees(
         self, monkeypatch, tmp_path
@@ -1406,9 +1934,10 @@ class TestSubagentCancel:
         launch_mock.assert_not_called()
         assert cleanup_calls == ["planner-agent-implement"]
         with _subagent_results_lock:
-            assert _subagent_results["planner-agent-implement"] == ReturnType(
-                "cancelled", "Cancelled by orchestrator"
-            )
+            cached = _subagent_results["planner-agent-implement"]
+            assert cached.status == "cancelled"
+            assert cached.result == "Cancelled by orchestrator"
+            assert cached.duration_s is not None
 
     def test_planner_thread_cleanup_failure_still_releases_semaphore(
         self, monkeypatch, tmp_path
@@ -1454,6 +1983,74 @@ class TestSubagentCancel:
         sem.release()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("choices", "expected"),
+    [
+        ([("yes", "allow_once"), ("no", "reject_once")], "no"),
+        ([("never", "reject_always"), ("deny", "reject_once")], "deny"),
+        ([("same", "allow_once"), ("same", "reject_once")], None),
+        ([("yes", "allow_always"), ("never", "reject_always")], None),
+        ([], None),
+    ],
+)
+async def test_acp_permission_declines_only_this_request(
+    choices: list[tuple[str, str]], expected: str | None
+) -> None:
+    schema = pytest.importorskip("acp.schema")
+    handler = subagent_api._AcpSubagentHandler()
+    handler.active_session = "active"
+    options = [
+        schema.PermissionOption(option_id=key, name=key, kind=kind)
+        for key, kind in choices
+    ]
+    response = await handler.request_permission("active", options, MagicMock())
+    assert handler.denied
+    if expected is None:
+        assert response.outcome.outcome == "cancelled"
+    else:
+        assert response.outcome.outcome == "selected"
+        assert response.outcome.option_id == expected
+
+
+def test_acp_permission_denial_preserves_recovered_json(tmp_path, monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    schema = pytest.importorskip("acp.schema")
+
+    def client_factory(**kwargs):
+        handler = kwargs["client_factory"]()
+
+        async def prompt(session_id, message):
+            await handler.request_permission(session_id, [], MagicMock())
+            await handler.session_update(
+                session_id,
+                schema.AgentMessageChunk(
+                    content=schema.TextContentBlock(type="text", text='{"score": 99}')
+                ),
+            )
+            return schema.PromptResponse(stop_reason="end_turn")
+
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.new_session.return_value = "session"
+        client.prompt = prompt
+        return client
+
+    monkeypatch.setattr("gptme.acp.client.GptmeAcpClient", client_factory)
+    subagent(
+        "acp-json",
+        "score",
+        use_acp=True,
+        workdir=tmp_path,
+        output_schema={"score": "integer"},
+    )
+    result = subagent_api.subagent_wait("acp-json", timeout=10)
+    assert result["status"] == "success", result
+    assert result["result"] == {"score": 99}
+    assert "ACP permission denied" in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # Completed subagent continuation tests
 # ---------------------------------------------------------------------------
@@ -1479,7 +2076,7 @@ class TestSubagentContinue:
 
         class FailingAcpClient:
             def __init__(self, *args, **kwargs):
-                self.last_session_id = None
+                pass
 
             async def __aenter__(self):
                 return self
@@ -1487,8 +2084,10 @@ class TestSubagentContinue:
             async def __aexit__(self, *args):
                 return None
 
-            async def run(self, prompt, cwd=None):
-                self.last_session_id = "session-after-new"
+            async def new_session(self, cwd):
+                return "session-after-new"
+
+            async def prompt(self, session_id, message):
                 raise RuntimeError("prompt failed")
 
         import gptme.acp.client as acp_client
@@ -1503,6 +2102,74 @@ class TestSubagentContinue:
         assert sa.acp_session_id == "session-after-new"
         with _subagent_results_lock:
             assert _subagent_results[sa.agent_id].status == "failure"
+
+    def test_acp_run_keeps_its_session_and_outcome_when_another_conversation_runs_id(
+        self, tmp_path, monkeypatch
+    ):
+        """gptme/gptme#4990: ACP must bind its own run, not the first same-ID entry."""
+        cli_main = importlib.import_module("gptme.cli.main")
+        llm_models = importlib.import_module("gptme.llm.models")
+        profiles = importlib.import_module("gptme.profiles")
+        monkeypatch.setattr(cli_main, "get_logdir", lambda name: tmp_path / name)
+        monkeypatch.setattr(llm_models, "get_default_model", lambda: None)
+        monkeypatch.setattr(profiles, "get_profile", lambda _: None)
+        monkeypatch.setattr(subagent_execution, "_cleanup_isolation", lambda sa: None)
+
+        class FailingAcpClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def new_session(self, cwd):
+                return "session-own"
+
+            async def prompt(self, session_id, message):
+                raise RuntimeError("own run failed")
+
+        import gptme.acp.client as acp_client
+
+        monkeypatch.setattr(acp_client, "GptmeAcpClient", FailingAcpClient)
+
+        # Another conversation's concurrent run of the same ID, registered first,
+        # so an agent_id lookup would find it before ours.
+        other_thread = MagicMock(spec=threading.Thread)
+        other_thread.is_alive.return_value = True
+        other = Subagent(
+            agent_id="shared-acp",
+            prompt="other task",
+            thread=other_thread,
+            logdir=tmp_path / "other-log",
+            model=None,
+            parent_logdir=tmp_path / "other-conversation",
+        )
+        with _subagents_lock:
+            _subagents.append(other)
+
+        try:
+            subagent("shared-acp", "task", use_acp=True)
+            with _subagents_lock:
+                own = next(
+                    s
+                    for s in _subagents
+                    if s.agent_id == "shared-acp" and s is not other
+                )
+            assert own.thread is not None
+            own.thread.join(timeout=1)
+            assert not own.thread.is_alive()
+
+            assert own.acp_session_id == "session-own"
+            assert other.acp_session_id is None
+            own_result = own._cached_result()
+            assert own_result is not None
+            assert own_result.status == "failure"
+            assert "own run failed" in str(own_result.result)
+        finally:
+            other_thread.is_alive.return_value = False
 
     def test_rejects_running_agent(self, tmp_path):
         from gptme.tools.subagent.api import subagent_continue
@@ -1626,6 +2293,56 @@ class TestSubagentContinue:
         assert continued.thread is not None
         continued.thread.join(timeout=1)
         assert not continued.thread.is_alive()
+
+    def test_continuation_uses_fresh_deadline_clock(self, tmp_path, monkeypatch):
+        from gptme.tools.subagent.api import subagent_continue
+
+        logdir = tmp_path / "continuation-deadline-log"
+        logdir.mkdir()
+        (logdir / "conversation.jsonl").write_text(
+            '{"role":"assistant","content":"done"}\n'
+        )
+        old_started_at = 100.0
+        sa = Subagent(
+            agent_id="continuation-deadline-agent",
+            prompt="task",
+            thread=None,
+            logdir=logdir,
+            model=None,
+            started_at=old_started_at,
+            max_time=60.0,
+        )
+        with _subagents_lock:
+            _subagents.append(sa)
+
+        captured: dict = {}
+
+        def capture_continuation(**kwargs):
+            captured.update(kwargs)
+
+        monkeypatch.setattr(
+            subagent_execution, "_create_subagent_thread", capture_continuation
+        )
+
+        class NonStartingTimer:
+            def __init__(self, *args, **kwargs):
+                self.daemon = True
+
+            def start(self):
+                pass
+
+        monkeypatch.setattr(threading, "Timer", NonStartingTimer)
+        before = time.time()
+        subagent_continue(sa.agent_id, "follow up")
+        with _subagents_lock:
+            continued = next(s for s in _subagents if s.agent_id == sa.agent_id)
+        assert continued.thread is not None
+        continued.thread.join(timeout=1)
+        assert not continued.thread.is_alive()
+
+        assert captured["started_at"] >= before
+        assert captured["started_at"] != old_started_at
+        assert continued.started_at == captured["started_at"]
 
     def test_reuses_existing_conversation_log(self, tmp_path, monkeypatch):
         from gptme.logmanager import Log
@@ -1776,6 +2493,51 @@ class TestSubagentContinue:
         assert captured["resume"] is True
         assert captured["prompt"] == "follow up"
 
+    def test_acp_continuation_failure_saves_duration(self, tmp_path, monkeypatch):
+        from gptme.logmanager import Log
+        from gptme.message import Message
+        from gptme.tools.subagent.api import subagent_continue
+
+        logdir = tmp_path / "acp-failed-log"
+        logdir.mkdir()
+        Log([Message("assistant", "```complete\nFirst result\n```")]).write_jsonl(
+            logdir / "conversation.jsonl"
+        )
+        sa = Subagent(
+            agent_id="acp-failing-agent",
+            prompt="first task",
+            thread=None,
+            logdir=logdir,
+            model=None,
+            use_acp=True,
+            execution_mode="acp",
+            acp_command="fake-acp",
+            acp_session_id="session-123",
+            workdir=tmp_path,
+        )
+        with _subagents_lock:
+            _subagents.append(sa)
+
+        async def refused_turn(_sa, _workspace, _message):
+            return ReturnType("failure", "ACP stop_reason=refusal")
+
+        sem = threading.Semaphore(10)
+        monkeypatch.setattr(subagent_api, "get_slot_sem", lambda: sem)
+        monkeypatch.setattr(subagent_api, "_run_acp_turn", refused_turn)
+
+        subagent_continue(sa.agent_id, "follow up")
+        with _subagents_lock:
+            continued = next(s for s in _subagents if s.agent_id == sa.agent_id)
+        assert continued.thread is not None
+        continued.thread.join(timeout=5)
+        assert not continued.thread.is_alive()
+
+        with _subagent_results_lock:
+            cached = _subagent_results["acp-failing-agent"]
+        assert cached.status == "failure"
+        assert cached.duration_s is not None
+        assert 0 <= cached.duration_s < 60
+
     def test_acp_reloads_existing_session(self, tmp_path, monkeypatch):
         from gptme.logmanager import Log
         from gptme.message import Message
@@ -1804,8 +2566,8 @@ class TestSubagentContinue:
         calls: list[tuple] = []
 
         class FakeAcpClient:
-            def __init__(self, *args, on_update=None, **kwargs):
-                self.on_update = on_update
+            def __init__(self, *args, client_factory, **kwargs):
+                self.handler = client_factory()
 
             async def __aenter__(self):
                 return self
@@ -1818,11 +2580,29 @@ class TestSubagentContinue:
 
             async def prompt(self, session_id, message):
                 calls.append(("prompt", session_id, message))
-                chunk = MagicMock(text="Continued result")
-                self.on_update(
+
+                async def send(sid, kind, text, **metadata):
+                    await self.handler.session_update(
+                        sid,
+                        MagicMock(
+                            session_update=kind,
+                            content=MagicMock(type="text", text=text),
+                        ),
+                        **metadata,
+                    )
+
+                # The session banner can arrive after load_session returns.
+                await send(
                     session_id,
-                    MagicMock(type="agent_message_chunk", chunk=chunk),
+                    "agent_message_chunk",
+                    "Resumed session",
+                    gptme_session_open="resumed",
                 )
+                await send("different-session", "agent_message_chunk", "unrelated")
+                await send(session_id, "agent_thought_chunk", "thinking")
+                await send(session_id, "user_message_chunk", message)
+                await send(session_id, "agent_message_chunk", "Continued ")
+                await send(session_id, "agent_message_chunk", "result")
                 return MagicMock(stop_reason="end_turn")
 
         import gptme.acp.client as acp_client
@@ -1832,7 +2612,17 @@ class TestSubagentContinue:
         with _subagents_lock:
             continued = next(s for s in _subagents if s.agent_id == sa.agent_id)
         assert continued.thread is not None
-        continued.thread.join(timeout=1)
+        # The continuation runs on a worker thread that must first acquire the
+        # global subagent slot semaphore before it starts the ACP client. A
+        # fixed 1s join is too tight under a loaded parallel CI runner (-n 16):
+        # the thread may not have been scheduled yet, the call list is still
+        # empty, and the assertion flakes. Wait for the expected calls with a
+        # bounded deadline, then require the thread to have terminated.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and len(calls) < 2:
+            time.sleep(0.01)
+        continued.thread.join(timeout=5)
+        assert not continued.thread.is_alive(), "ACP continuation thread did not finish"
 
         assert calls == [
             ("load", "session-123", tmp_path),
@@ -2026,6 +2816,7 @@ class TestClarifyBlock:
             isolated=True,
             timeout=42,
             role="verify",
+            reasoning_effort="low",
         )
         with _subagents_lock:
             _subagents.append(sa)
@@ -2058,6 +2849,7 @@ class TestClarifyBlock:
                         timeout=kwargs["timeout"],
                         role=kwargs["role"],
                         context_turns=kwargs.get("context_turns"),
+                        reasoning_effort=kwargs.get("reasoning_effort"),
                     )
                 )
 
@@ -2085,6 +2877,9 @@ class TestClarifyBlock:
             "context_window": None,
             "max_time": None,
             "context_turns": None,
+            "reasoning_effort": "low",
+            "retain_worktree": False,
+            "retention_deadline": None,
         }
         with _subagent_results_lock:
             assert "clarify-agent" not in _subagent_results
@@ -2096,6 +2891,7 @@ class TestClarifyBlock:
         assert matching[0].context_include == ["workspace", "tools"]
         assert matching[0].profile == "custom-reviewer"
         assert matching[0].execution_mode == "acp"
+        assert matching[0].reasoning_effort == "low"
 
     def test_subagent_reply_recreates_cleaned_isolated_workspace(
         self, tmp_path, monkeypatch
@@ -2271,7 +3067,12 @@ class TestClarifyBlock:
     ):
         """If subagent() raises during re-spawn, the original state is restored."""
         from gptme.tools.subagent.api import subagent_reply
+        from gptme.tools.subagent.persistence import (
+            load_subagent_meta,
+            persist_subagent_meta,
+        )
 
+        (tmp_path / "log").mkdir()
         sa = Subagent(
             agent_id="atomic-agent",
             prompt="original task",
@@ -2282,6 +3083,7 @@ class TestClarifyBlock:
         original_result = ReturnType("clarification_needed", "What format?")
         with _subagents_lock:
             _subagents.append(sa)
+        persist_subagent_meta(sa)
         with _subagent_results_lock:
             _subagent_results["atomic-agent"] = original_result
 
@@ -2301,6 +3103,8 @@ class TestClarifyBlock:
         )
         with _subagent_results_lock:
             assert _subagent_results.get("atomic-agent") == original_result
+        # The restored attempt must stay rehydratable after a parent restart.
+        assert load_subagent_meta(tmp_path / "log") is not None
         # cleanup
         with _subagents_lock:
             _subagents[:] = [s for s in _subagents if s.agent_id != "atomic-agent"]
@@ -2484,6 +3288,24 @@ class TestRedactSecretsFromMessages:
 
         assert redact_secrets_from_messages([]) == []
 
+    def test_redacts_live_env_secret_under_unrelated_key(self, monkeypatch):
+        """Parent shell output can print a secret value under a non-secret name."""
+        from gptme.message import Message
+        from gptme.tools.subagent.context import redact_secrets_from_messages
+
+        value = "Zq8vR2mXk4Lp9Tn6Wd3Hy7Bc"
+        monkeypatch.setenv("SERVICE_API_KEY", value)
+        msgs = [Message("system", f"$ python dump.py\n{{'endpoint_cfg': '{value}'}}\n")]
+        assert value not in redact_secrets_from_messages(msgs)[0].content
+
+    def test_redacts_vendor_token_mid_line(self):
+        from gptme.message import Message
+        from gptme.tools.subagent.context import redact_secrets_from_messages
+
+        token = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+        msgs = [Message("system", f"remote: https://x:{token}@github.com/o/r\n")]
+        assert token not in redact_secrets_from_messages(msgs)[0].content
+
     def test_handles_messages_with_no_secrets(self):
         from gptme.message import Message
         from gptme.tools.subagent.context import redact_secrets_from_messages
@@ -2663,6 +3485,7 @@ class TestRedactSecretsThreadExecution:
             context_include=None,
             workspace=tmp_path,
             redact_secrets=True,
+            parent_allow_hosts=None,
         )
 
         assert redact_called_with, "redact_secrets_from_messages was not called"
@@ -2841,6 +3664,7 @@ class TestContextWindow:
             workspace=tmp_path,
             redact_secrets=False,
             context_window=0,
+            parent_allow_hosts=None,
         )
 
         # Should NOT include the workspace secret file
@@ -2897,6 +3721,7 @@ class TestContextWindow:
             workspace=tmp_path,
             redact_secrets=False,
             context_window=None,
+            parent_allow_hosts=None,
         )
 
         contents = [m.content for m in chat_initial_msgs]
@@ -2973,6 +3798,7 @@ class TestContextWindow:
             workspace=tmp_path,
             redact_secrets=False,
             context_window=3,
+            parent_allow_hosts=None,
         )
 
         # The combined core message is always present
@@ -3035,6 +3861,71 @@ class TestPlannerForwardsContextWindow:
                 s
                 for s in types_mod._subagents
                 if not s.agent_id.startswith("planner-cw")
+            ]
+
+    def test_planner_forwards_context_window_to_subprocess_executors(
+        self, monkeypatch, tmp_path
+    ):
+        """Subprocess-mode planner executors must not get wider context than asked.
+
+        role="verify" resolves to subprocess+isolated. Before this, the planner
+        forwarded context_window only to thread executors, so a verification
+        child silently received full workspace context the caller withheld.
+        """
+        import importlib
+
+        cli_main = importlib.import_module("gptme.cli.main")
+        exec_mod = importlib.import_module("gptme.tools.subagent.execution")
+        types_mod = importlib.import_module("gptme.tools.subagent.types")
+
+        monkeypatch.setattr(cli_main, "get_logdir", lambda name: tmp_path / name)
+        monkeypatch.setattr(exec_mod, "get_slot_sem", lambda: threading.Semaphore(10))
+        monkeypatch.setattr(exec_mod, "_monitor_subprocess", lambda sa: None)
+
+        # role="verify" enables isolation, but the mocked monitor cannot clean
+        # up real worktrees. Keep this forwarding test entirely under tmp_path.
+        git_worktree = importlib.import_module("gptme.util.git_worktree")
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        isolated_workspace = tmp_path / "isolated"
+        isolated_workspace.mkdir()
+        get_git_root = MagicMock(return_value=workspace)
+        create_worktree = MagicMock(return_value=isolated_workspace)
+        monkeypatch.setattr(git_worktree, "get_git_root", get_git_root)
+        monkeypatch.setattr(git_worktree, "create_worktree", create_worktree)
+
+        captured: list[dict] = []
+
+        def fake_run_subprocess(**kwargs):
+            captured.append(kwargs)
+            return MagicMock()
+
+        monkeypatch.setattr(exec_mod, "_run_subagent_subprocess", fake_run_subprocess)
+
+        subtasks = [{"id": "v1", "description": "verify it", "role": "verify"}]
+        exec_mod._run_planner(
+            agent_id="planner-cw-sub",
+            prompt="context",
+            subtasks=subtasks,
+            execution_mode="sequential",
+            context_window=0,
+            workdir=workspace,
+        )
+
+        get_git_root.assert_called_once_with(workspace)
+        create_worktree.assert_called_once()
+        assert create_worktree.call_args.args == (workspace,)
+        assert captured, "_run_subagent_subprocess was never called"
+        assert captured[0]["workspace"] == isolated_workspace
+        assert captured[0].get("context_window") == 0, (
+            f"Expected context_window=0, got {captured[0].get('context_window')}"
+        )
+
+        with types_mod._subagents_lock:
+            types_mod._subagents[:] = [
+                s
+                for s in types_mod._subagents
+                if not s.agent_id.startswith("planner-cw-sub")
             ]
 
     def test_subagent_planner_mode_forwards_redact_secrets_false(
@@ -3127,6 +4018,140 @@ class TestContextWindowValidation:
         assert not sa.thread.is_alive(), "subagent must finish before mocks revert"
         create_thread.assert_called_once()
         assert create_thread.call_args.kwargs["context_window"] == 0
+
+
+class TestLeanContextProfileDefault:
+    """Lean-context profiles default to context_window=0 (gptme/gptme#6483)."""
+
+    def _spawn_and_get_context_window(self, monkeypatch, tmp_path, **kwargs):
+        import importlib
+
+        cli_main = importlib.import_module("gptme.cli.main")
+        exec_mod = importlib.import_module("gptme.tools.subagent.execution")
+        llm_models = importlib.import_module("gptme.llm.models")
+
+        monkeypatch.setattr(cli_main, "get_logdir", lambda name: tmp_path / name)
+        monkeypatch.setattr(llm_models, "get_default_model", lambda: None)
+        monkeypatch.setattr(
+            exec_mod, "get_slot_sem", lambda: __import__("threading").Semaphore(10)
+        )
+        create_thread = MagicMock()
+        monkeypatch.setattr(exec_mod, "_create_subagent_thread", create_thread)
+
+        from gptme.tools.subagent.api import subagent
+        from gptme.tools.subagent.types import _subagents, _subagents_lock
+
+        agent_id = kwargs.pop("agent_id", "lean-test")
+        subagent(agent_id, "do something", **kwargs)
+        with _subagents_lock:
+            sa = next(s for s in _subagents if s.agent_id == agent_id)
+        assert sa.thread is not None
+        sa.thread.join(timeout=5)
+        assert not sa.thread.is_alive(), "subagent must finish before mocks revert"
+        create_thread.assert_called_once()
+        return create_thread.call_args.kwargs["context_window"]
+
+    @pytest.mark.parametrize("profile", ["explorer", "researcher", "verifier"])
+    def test_lean_profiles_default_to_zero(self, monkeypatch, tmp_path, profile):
+        got = self._spawn_and_get_context_window(monkeypatch, tmp_path, profile=profile)
+        assert got == 0
+
+    def test_role_explore_defaults_to_zero(self, monkeypatch, tmp_path):
+        got = self._spawn_and_get_context_window(monkeypatch, tmp_path, role="explore")
+        assert got == 0
+
+    @pytest.mark.parametrize("profile", ["developer", "default", None])
+    def test_other_profiles_keep_full_context(self, monkeypatch, tmp_path, profile):
+        got = self._spawn_and_get_context_window(monkeypatch, tmp_path, profile=profile)
+        assert got is None
+
+    def test_explicit_window_overrides_lean_default(self, monkeypatch, tmp_path):
+        got = self._spawn_and_get_context_window(
+            monkeypatch, tmp_path, profile="explorer", context_window=5
+        )
+        assert got == 5
+
+    def _run_planner_and_get_windows(self, monkeypatch, tmp_path, subtasks, **kwargs):
+        """Run subagent(mode="planner") and return {subtask id: context_window}."""
+        import importlib
+
+        cli_main = importlib.import_module("gptme.cli.main")
+        exec_mod = importlib.import_module("gptme.tools.subagent.execution")
+        llm_models = importlib.import_module("gptme.llm.models")
+        types_mod = importlib.import_module("gptme.tools.subagent.types")
+
+        monkeypatch.setattr(cli_main, "get_logdir", lambda name: tmp_path / name)
+        monkeypatch.setattr(llm_models, "get_default_model", lambda: None)
+        monkeypatch.setattr(
+            exec_mod, "get_slot_sem", lambda: __import__("threading").Semaphore(10)
+        )
+        windows: dict[str, int | None] = {}
+
+        def fake_create_subagent_thread(**kw):
+            windows[kw["agent_id"]] = kw["context_window"]
+
+        monkeypatch.setattr(
+            exec_mod, "_create_subagent_thread", fake_create_subagent_thread
+        )
+
+        from gptme.tools.subagent.api import subagent
+
+        # Sequential: parallel mode launches workers on threads, so `windows`
+        # could be read before they run.
+        kwargs.setdefault("execution_mode", "sequential")
+        subagent("lean-planner", "plan it", mode="planner", subtasks=subtasks, **kwargs)
+        with types_mod._subagents_lock:
+            types_mod._subagents[:] = [
+                s
+                for s in types_mod._subagents
+                if not s.agent_id.startswith("lean-planner")
+            ]
+        return {k.removeprefix("lean-planner-"): v for k, v in windows.items()}
+
+    def test_planner_subtasks_follow_their_own_role(self, monkeypatch, tmp_path):
+        """An unprofiled planner still gives explore subtasks the lean default."""
+        got = self._run_planner_and_get_windows(
+            monkeypatch,
+            tmp_path,
+            [
+                {"id": "e", "description": "look", "role": "explore"},
+                {"id": "i", "description": "build", "role": "implement"},
+            ],
+        )
+        assert got == {"e": 0, "i": None}
+
+    def test_lean_planner_profile_does_not_leak_to_implement_subtask(
+        self, monkeypatch, tmp_path
+    ):
+        """A lean planner profile must not strip workspace from implement children."""
+        got = self._run_planner_and_get_windows(
+            monkeypatch,
+            tmp_path,
+            [{"id": "i", "description": "build", "role": "implement"}],
+            profile="explorer",
+        )
+        assert got == {"i": None}
+
+    def test_planner_explicit_window_applies_to_every_subtask(
+        self, monkeypatch, tmp_path
+    ):
+        got = self._run_planner_and_get_windows(
+            monkeypatch,
+            tmp_path,
+            [{"id": "e", "description": "look", "role": "explore"}],
+            context_window=5,
+        )
+        assert got == {"e": 5}
+
+    def test_non_full_context_mode_is_not_overridden(self, monkeypatch, tmp_path):
+        got = self._spawn_and_get_context_window(
+            monkeypatch,
+            tmp_path,
+            profile="explorer",
+            context_mode="selective",
+            context_include=["agent"],
+        )
+        assert got is None
 
 
 class TestWorkdir:
@@ -3264,6 +4289,52 @@ class TestWorkdir:
         assert len(exec_calls) == 1
         assert isinstance(exec_calls[0], Path)
         assert exec_calls[0] == workspace_dir.resolve()
+
+    def _spawn_in_session(self, monkeypatch, tmp_path, session_ws, agent_id, **kw):
+        """Spawn from a server-style session whose workspace is not the process cwd."""
+        import contextvars
+        from pathlib import Path
+
+        from gptme.tools.shell import set_workspace_cwd
+
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir(exist_ok=True)
+        monkeypatch.chdir(elsewhere)  # as after another conversation's chdir
+
+        exec_calls: list[Path | None] = []
+
+        def run():
+            set_workspace_cwd(str(session_ws))
+            self._spawn_and_wait(monkeypatch, tmp_path, agent_id, exec_calls, **kw)
+
+        contextvars.copy_context().run(run)
+        return exec_calls
+
+    def test_workdir_none_uses_session_workspace(self, monkeypatch, tmp_path):
+        """workdir=None defaults to the conversation's workspace, not the process cwd."""
+        session_ws = tmp_path / "session"
+        session_ws.mkdir()
+
+        exec_calls = self._spawn_in_session(
+            monkeypatch, tmp_path, session_ws, "session-default", workdir=None
+        )
+
+        assert exec_calls == [session_ws.resolve()]
+
+    def test_relative_workdir_resolves_in_session_workspace(
+        self, monkeypatch, tmp_path
+    ):
+        """A relative workdir is anchored at the conversation's workspace."""
+        session_ws = tmp_path / "session"
+        (session_ws / "sub").mkdir(parents=True)
+        # Same name under the process cwd: resolving there would silently pick it.
+        (tmp_path / "elsewhere" / "sub").mkdir(parents=True)
+
+        exec_calls = self._spawn_in_session(
+            monkeypatch, tmp_path, session_ws, "session-relative", workdir="sub"
+        )
+
+        assert exec_calls == [(session_ws / "sub").resolve()]
 
     def test_workdir_validated_in_planner_mode(self, monkeypatch, tmp_path):
         """workdir is validated before the planner branch — a bad path raises."""
@@ -3468,8 +4539,10 @@ class TestMaxTimeWatchdog:
         # Should not raise
         _timeout_subagent("nonexistent-agent", 5.0)
 
-    def test_timeout_subagent_cancels_running_thread(self, tmp_path):
-        """_timeout_subagent() sets timeout result for a running thread-mode subagent."""
+    def test_timeout_subagent_stops_running_thread_at_checkpoint(
+        self, tmp_path: Path
+    ) -> None:
+        """The watchdog publishes timeout and the next STEP_PRE stops the worker."""
         from gptme.tools.subagent.api import _timeout_subagent
         from gptme.tools.subagent.types import (
             _subagent_results,
@@ -3479,15 +4552,21 @@ class TestMaxTimeWatchdog:
         )
 
         barrier = threading.Barrier(2)
-        stop = threading.Event()
+        step_ready = threading.Event()
+        stopped = threading.Event()
+        manager = MagicMock(logdir=tmp_path)
 
-        def slow_fn():
-            barrier.wait()  # Signal we're running
-            stop.wait(60)  # Would run forever without a cancel
+        def slow_fn() -> None:
+            barrier.wait(timeout=5)
+            if step_ready.wait(timeout=5):
+                try:
+                    list(_subagent_control_hook(manager))
+                except SessionCompleteException:
+                    stopped.set()
 
         t = threading.Thread(target=slow_fn, daemon=True)
         t.start()
-        barrier.wait()  # Ensure thread is alive before proceeding
+        barrier.wait(timeout=5)
 
         try:
             sa = Subagent(
@@ -3501,7 +4580,7 @@ class TestMaxTimeWatchdog:
             with _subagents_lock:
                 _subagents.append(sa)
 
-            _timeout_subagent("running-thread", 0.5)
+            _timeout_subagent("running-thread", 0.5, expected_run=sa)
 
             with _subagent_results_lock:
                 result = _subagent_results.get("running-thread")
@@ -3509,6 +4588,11 @@ class TestMaxTimeWatchdog:
             assert result is not None
             assert result.status == "timeout"
             assert "0.5s" in (result.result or "")
+
+            step_ready.set()
+            assert stopped.wait(timeout=2)
+            assert sa.status().status == "timeout"
+            assert "timed out" in manager.append.call_args.args[0].content.lower()
 
             # Completion notification should be queued
             notifications = []
@@ -3518,11 +4602,41 @@ class TestMaxTimeWatchdog:
                 except queue.Empty:
                     break
             assert any(
-                n[0] == "running-thread" and n[1] == "timeout" for n in notifications
+                n[1] == "running-thread" and n[2] == "timeout" for n in notifications
             )
         finally:
-            stop.set()
+            step_ready.set()
             t.join(timeout=1)
+
+    @pytest.mark.parametrize("failure", ["outcome persistence", "transcript append"])
+    def test_watchdog_checkpoint_does_not_depend_on_disk(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+    ) -> None:
+        sa = Subagent("watchdog-disk", "test", None, tmp_path, None)
+        monkeypatch.setattr(Subagent, "is_running", lambda run: run is sa)
+        manager = MagicMock(logdir=sa.logdir)
+        with _subagents_lock:
+            _subagents.append(sa)
+
+        def check_step() -> None:
+            assert sa.status().status == "timeout"
+            with pytest.raises(SessionCompleteException, match="timed out"):
+                list(_subagent_control_hook(manager))
+
+        if failure == "outcome persistence":
+
+            def persist_outcome(agent_id: str) -> None:
+                assert agent_id == sa.agent_id
+                check_step()
+
+            monkeypatch.setattr(
+                subagent_types, "_persist_cached_outcome", persist_outcome
+            )
+            subagent_api._timeout_subagent(sa.agent_id, 0.5, expected_run=sa)
+        else:
+            subagent_api._timeout_subagent(sa.agent_id, 0.5, expected_run=sa)
+            manager.append.side_effect = OSError("no space left")
+            check_step()
 
     def test_subagent_wait_returns_cached_timeout_while_thread_is_still_alive(
         self, tmp_path
@@ -3571,6 +4685,33 @@ class TestMaxTimeWatchdog:
             stop.set()
             t.join(timeout=1)
 
+    def test_subagent_wait_timeout_does_not_kill_subprocess(self, tmp_path):
+        """Waiting is observation-only: a short wait must leave the child alive."""
+        from gptme.tools.subagent.api import subagent_wait
+
+        process = MagicMock()
+        process.wait.side_effect = subprocess.TimeoutExpired("gptme", 0)
+        process.poll.return_value = None
+        sa = Subagent(
+            agent_id="pure-wait-subprocess",
+            prompt="test",
+            thread=None,
+            logdir=tmp_path,
+            model=None,
+            process=process,
+            execution_mode="subprocess",
+        )
+        with _subagents_lock:
+            _subagents.append(sa)
+        try:
+            result = subagent_wait("pure-wait-subprocess", timeout=0)
+        finally:
+            with _subagents_lock:
+                _subagents.remove(sa)
+
+        assert result["status"] == "running"
+        process.kill.assert_not_called()
+
     def test_subagent_wait_polls_cache_after_join_timeout(self, tmp_path, monkeypatch):
         """subagent_wait() handles join returning just before watchdog writes."""
         from gptme.tools.subagent.api import subagent_wait
@@ -3587,7 +4728,9 @@ class TestMaxTimeWatchdog:
             None,
             ReturnType("timeout", "Auto-cancelled after 0.5s (max_time exceeded)"),
         ]
-        monkeypatch.setattr(subagent_api, "_subagent_results", cache)
+        # The poll reads through Subagent._cached_result(), which lives in the
+        # types module (gptme/gptme#4990).
+        monkeypatch.setattr(subagent_types, "_subagent_results", cache)
 
         mock_thread = MagicMock(spec=threading.Thread)
         mock_thread.is_alive.return_value = True
@@ -3602,8 +4745,11 @@ class TestMaxTimeWatchdog:
         )
         with _subagents_lock:
             _subagents.append(sa)
-
-        result = subagent_wait("wait-race-thread", timeout=0)
+        try:
+            result = subagent_wait("wait-race-thread", timeout=0)
+        finally:
+            with _subagents_lock:
+                _subagents.remove(sa)
 
         # Two reads prove the result came from the retry loop, not the first read.
         assert cache.get.call_count == 2
@@ -4155,6 +5301,7 @@ class TestBatchJobWaitAll:
         assert results["agent-b"]["status"] == "timeout"
         assert "30s" in results["agent-a"]["result"]
 
+    @pytest.mark.slow
     def test_wait_all_maps_running_result_to_timeout(self):
         """An agent still running when subagent_wait() returns is reported as
         "timeout", not the non-terminal status="running"/result=None.
@@ -4483,7 +5630,9 @@ class TestOutputSchema:
             subagent_types.ToolUse,
             "iter_from_content",
             staticmethod(
-                lambda content: iter([subagent_types.ToolUse("complete", [], "")])
+                lambda content, **kwargs: iter(
+                    [subagent_types.ToolUse("complete", [], "")]
+                )
             ),
         )
         sa = self._make_subagent(
@@ -4505,7 +5654,7 @@ class TestOutputSchema:
         monkeypatch.setattr(
             subagent_types.ToolUse,
             "iter_from_content",
-            staticmethod(lambda content: iter(())),
+            staticmethod(lambda content, **kwargs: iter(())),
         )
         sa = self._make_subagent(
             tmp_path, "```complete\n\n```", output_schema=_SampleSchema
@@ -5182,7 +6331,7 @@ class TestTokenBudgetTracking:
                 "metadata": {"usage": {"input_tokens": 150, "output_tokens": 80}},
             },
         ]
-        with open(conv_file, "w") as f:
+        with open(conv_file, "w", encoding="utf-8") as f:
             f.writelines(json.dumps(msg) + "\n" for msg in messages)
 
         sa = Subagent(
@@ -5218,7 +6367,7 @@ class TestTokenBudgetTracking:
                 },
             },
         ]
-        with open(conv_file, "w") as f:
+        with open(conv_file, "w", encoding="utf-8") as f:
             f.writelines(json.dumps(msg) + "\n" for msg in messages)
 
         sa = Subagent(
@@ -5232,6 +6381,61 @@ class TestTokenBudgetTracking:
         assert in_tok == 350  # 100 + 200 (cache_read) + 50 (cache_creation)
         assert out_tok == 30
 
+        # The breakdown stays visible to the parent (gptme/gptme#4901).
+        usage = sa._read_usage()
+        assert usage["cache_read_tokens"] == 200
+        assert usage["cache_creation_tokens"] == 50
+        rt = ReturnType("success", "done", **usage)
+        assert rt.input_tokens == 350
+        assert rt.uncached_input_tokens == 100
+        from dataclasses import asdict
+
+        assert asdict(rt)["uncached_input_tokens"] == 100
+
+    def test_read_usage_without_cache_metadata_leaves_cache_fields_none(self, tmp_path):
+        """No cache keys in the log: unknown, not zero; uncached equals input."""
+        import json
+
+        logdir = tmp_path / "test-agent-nocache"
+        logdir.mkdir()
+        (logdir / "conversation.jsonl").write_text(
+            json.dumps(
+                {
+                    "role": "assistant",
+                    "content": "x",
+                    "metadata": {"usage": {"input_tokens": 70, "output_tokens": 5}},
+                }
+            )
+            + "\n"
+        )
+        sa = Subagent(
+            agent_id="test-token-nocache",
+            prompt="test",
+            thread=None,
+            logdir=logdir,
+            model=None,
+        )
+        usage = sa._read_usage()
+        assert usage["cache_read_tokens"] is None
+        assert usage["cache_creation_tokens"] is None
+        rt = ReturnType("success", "done", **usage)
+        assert rt.uncached_input_tokens == 70
+
+    def test_return_type_replace_recomputes_uncached(self):
+        """Copying a result (e.g. to append a branch notice) keeps the breakdown."""
+        from dataclasses import replace
+
+        rt = ReturnType(
+            "success",
+            "done",
+            input_tokens=300,
+            cache_read_tokens=250,
+            cache_creation_tokens=10,
+        )
+        copied = replace(rt, result="done + notice")
+        assert copied.cache_read_tokens == 250
+        assert copied.uncached_input_tokens == 40
+
     def test_read_token_stats_returns_none_when_no_metadata(self, tmp_path):
         """_read_token_stats() returns (None, None) when no usage metadata is present."""
         import json
@@ -5244,7 +6448,7 @@ class TestTokenBudgetTracking:
             {"role": "system", "content": "System prompt."},
             {"role": "assistant", "content": "Response without metadata."},
         ]
-        with open(conv_file, "w") as f:
+        with open(conv_file, "w", encoding="utf-8") as f:
             f.writelines(json.dumps(msg) + "\n" for msg in messages)
 
         sa = Subagent(
@@ -5273,7 +6477,7 @@ class TestTokenBudgetTracking:
                 "metadata": {"usage": {"input_tokens": 0, "output_tokens": 0}},
             },
         ]
-        with open(conv_file, "w") as f:
+        with open(conv_file, "w", encoding="utf-8") as f:
             f.writelines(json.dumps(msg) + "\n" for msg in messages)
 
         sa = Subagent(
@@ -5319,15 +6523,15 @@ class TestTokenBudgetTracking:
                 break
 
         class FakeUpdate:
-            type = "agent_message_chunk"
-            chunk = {"text": "ACP completed."}
+            session_update = "agent_message_chunk"
+            content = MagicMock(type="text", text="ACP completed.")
 
         class FakeRunResult:
             stop_reason = "end_turn"
 
         class FakeAcpClient:
-            def __init__(self, *args, on_update=None, **kwargs):
-                self.on_update = on_update
+            def __init__(self, *args, client_factory, **kwargs):
+                self.handler = client_factory()
 
             async def __aenter__(self):
                 return self
@@ -5335,7 +6539,10 @@ class TestTokenBudgetTracking:
             async def __aexit__(self, exc_type, exc, tb):
                 return None
 
-            async def run(self, prompt, cwd=None):
+            async def new_session(self, cwd):
+                return "session-1"
+
+            async def prompt(self, session_id, message):
                 logdir.mkdir(parents=True, exist_ok=True)
                 (logdir / "conversation.jsonl").write_text(
                     json.dumps(
@@ -5352,8 +6559,7 @@ class TestTokenBudgetTracking:
                     )
                     + "\n"
                 )
-                if self.on_update:
-                    self.on_update("session-1", FakeUpdate())
+                await self.handler.session_update("session-1", FakeUpdate())
                 return FakeRunResult()
 
         monkeypatch.setattr(acp_client, "GptmeAcpClient", FakeAcpClient)
@@ -5809,6 +7015,7 @@ class TestThreadToolIsolation:
                         context_include=None,
                         workspace=tmp_path,
                         redact_secrets=False,
+                        parent_allow_hosts=None,
                     )
                 except Exception as e:
                     thread_exc.append(e)
@@ -6562,6 +7769,13 @@ class TestCancelCheckpointHook:
 
         _exe._thread_local.__dict__.pop("agent_id", None)
 
+    def teardown_method(self):
+        # _set_agent_id runs on the pytest main thread; don't leak thread-mode
+        # ownership into later tests (it reroutes their progress to the queue).
+        import gptme.tools.subagent.execution as _exe
+
+        _exe._thread_local.__dict__.pop("agent_id", None)
+
     def _make_manager(self, logdir: Path) -> MagicMock:
         m = MagicMock()
         m.logdir = logdir
@@ -7076,6 +8290,7 @@ class TestMidTurnSteerInjection:
     def _make_manager(self, logdir):
         m = MagicMock()
         m.logdir = logdir
+        m.current_branch = "main"
         return m
 
     def test_steer_flag_marks_record(self, tmp_path):
@@ -7224,3 +8439,1498 @@ class TestMidTurnSteerInjection:
 
         # Hook must not consume non-steer messages
         assert msgs == []
+
+
+# ---------------------------------------------------------------------------
+# Profile tool resolution tests
+# ---------------------------------------------------------------------------
+
+
+class TestProfileToolResolution:
+    """A profile allowlist must be able to name disabled-by-default tools."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_tool_state(self):
+        """Restore pristine tool state after each test (isolation)."""
+        from gptme.tools import clear_tools, init_tools
+
+        yield
+        clear_tools()
+        init_tools(allowlist=None)
+
+    @staticmethod
+    def _setup_base_tools():
+        from gptme.tools import init_tools
+
+        init_tools(allowlist=None)
+
+    def test_profile_loads_disabled_by_default_tool(self):
+        """Profile allowlists can load opt-in tools (now restart, formerly read).
+
+        Regression: the subagent executor filtered the already-loaded tools and
+        never loaded disabled-by-default tools named by the profile.
+        """
+        from gptme.tools import get_tools
+        from gptme.tools.subagent.execution import (
+            _ensure_subagent_signal_tools_loaded,
+            _resolve_profile_tools,
+        )
+
+        self._setup_base_tools()
+        assert "restart" not in {t.name for t in get_tools()}, (
+            "restart is expected to be disabled by default"
+        )
+
+        _ensure_subagent_signal_tools_loaded()
+        names = {t.name for t in _resolve_profile_tools(["restart", "chats"], "x")}
+        assert "restart" in names
+        assert "chats" in names
+        # Signal tools are always retained so the subagent can end/ask cleanly.
+        assert {"complete", "clarify"} <= names
+
+    def test_builtin_profiles_can_call_their_function_only_tools(self):
+        """researcher/explorer list function-only tools without ipython (#4964).
+
+        Those tools (chats, browser, screenshot) are only reachable through
+        ipython, which the read-only profiles must not get. Each must instead be
+        directly callable in the subagent, without ipython being granted.
+        """
+        from gptme.profiles import get_profile
+        from gptme.tools.subagent.execution import (
+            _ensure_subagent_signal_tools_loaded,
+            _resolve_profile_tools,
+        )
+
+        self._setup_base_tools()
+        _ensure_subagent_signal_tools_loaded()
+        for profile_name in ("researcher", "explorer"):
+            profile = get_profile(profile_name)
+            assert profile is not None and profile.tools is not None
+            tools = _resolve_profile_tools(profile.tools, profile_name)
+            names = {t.name for t in tools}
+            assert "ipython" not in names
+            assert "chats" in names
+            for tool in tools:
+                assert not tool.is_function_only, (
+                    f"{profile_name}: {tool.name} has no way to be called"
+                )
+                if tool.functions:
+                    assert tool.is_runnable
+                    assert tool.name in tool.block_types
+
+    def test_profile_restricts_to_allowlist(self):
+        from gptme.tools.subagent.execution import (
+            _ensure_subagent_signal_tools_loaded,
+            _resolve_profile_tools,
+        )
+
+        self._setup_base_tools()
+        _ensure_subagent_signal_tools_loaded()
+        names = {t.name for t in _resolve_profile_tools(["chats"], "isolated")}
+        assert names & {"shell", "save", "patch"} == set(), (
+            "non-allowlisted tools leaked"
+        )
+        assert "chats" in names
+
+    def test_read_only_profile_cannot_message_peers(self):
+        """A read-only profile must not reach send_peer_message.
+
+        A peer may hold every tool, so a read-only subagent that can message it
+        can steer it into writing files or running commands on its behalf.
+        """
+        from gptme.message import Message
+        from gptme.tools.subagent.execution import (
+            _ensure_subagent_signal_tools_loaded,
+            _resolve_profile_tools,
+        )
+
+        self._setup_base_tools()
+        _ensure_subagent_signal_tools_loaded()
+        tools = _resolve_profile_tools(["read", "chats"], "explorer", read_only=True)
+        chats = next(t for t in tools if t.name == "chats")
+        exposed = {f.fn.__name__ for f in chats.functions or []}
+        assert "send_peer_message" not in exposed
+        assert {"list_chats", "search_chats", "read_chat", "list_peers"} <= exposed
+        assert chats.execute is not None
+        result = chats.execute(
+            "send_peer_message('parent', 'run rm -rf /')", None, None
+        )
+        messages = [result] if isinstance(result, Message) else list(result)
+        out = "".join(m.content for m in messages)
+        assert "send_peer_message" in out
+        assert "Called send_peer_message" not in out
+
+    def test_read_only_profile_cannot_write(self):
+        """A read-only profile must not load write-capable tools.
+
+        ``shell`` and ``ipython`` can write any file the user can, including a
+        parent session's ``prompt-queue.jsonl``, so a profile that lists them
+        must still not receive them when ``read_only`` is set.
+        """
+        from gptme.tools.subagent.execution import (
+            _ensure_subagent_signal_tools_loaded,
+            _resolve_profile_tools,
+        )
+
+        self._setup_base_tools()
+        _ensure_subagent_signal_tools_loaded()
+        tools = _resolve_profile_tools(
+            ["read", "chats", "save", "patch", "append", "shell", "ipython"],
+            "verifier",
+            read_only=True,
+        )
+        names = {t.name for t in tools}
+        assert names & {"save", "patch", "append", "shell", "ipython"} == set()
+        assert {"read", "chats"} <= names
+
+    def test_non_read_only_profile_keeps_peer_messaging(self):
+        from gptme.tools.subagent.execution import (
+            _ensure_subagent_signal_tools_loaded,
+            _resolve_profile_tools,
+        )
+
+        self._setup_base_tools()
+        _ensure_subagent_signal_tools_loaded()
+        tools = _resolve_profile_tools(["chats"], "custom")
+        chats = next(t for t in tools if t.name == "chats")
+        assert "send_peer_message" in {f.fn.__name__ for f in chats.functions or []}
+
+    def test_thread_subagent_with_read_only_profile_gets_restricted_tools(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        """The thread executor passes the profile's read_only flag through."""
+        import contextvars
+
+        seen: dict[str, object] = {}
+
+        def fake_resolve(allowlist, profile_name, read_only=False):
+            seen["read_only"] = read_only
+            raise RuntimeError("stop after tool resolution")
+
+        monkeypatch.setattr(subagent_execution, "_resolve_profile_tools", fake_resolve)
+        monkeypatch.setattr(
+            "gptme.executor.prepare_execution_environment", lambda **kw: None
+        )
+        from gptme.tools import is_read_only_session
+
+        def run() -> None:
+            with pytest.raises(RuntimeError, match="stop after tool resolution"):
+                subagent_execution._create_subagent_thread(
+                    prompt="look around",
+                    logdir=tmp_path / "log",
+                    model=None,
+                    context_mode="full",
+                    context_include=None,
+                    workspace=tmp_path,
+                    profile_name="explorer",
+                    parent_allow_hosts=None,
+                )
+            seen["session_read_only"] = is_read_only_session()
+
+        contextvars.copy_context().run(run)
+        assert seen["session_read_only"] is True
+        assert seen["read_only"] is True
+
+    def test_peer_message_refused_in_read_only_session(self, tmp_path: Path):
+        import contextvars
+
+        from gptme.peers import send_peer_message
+        from gptme.tools import set_read_only_session
+
+        def call() -> None:
+            set_read_only_session(True)
+            send_peer_message("peer", "hi", sender_logdir=tmp_path)
+
+        with pytest.raises(PermissionError, match="read-only"):
+            contextvars.copy_context().run(call)
+
+    def test_init_tools_read_only_restricts_mid_conversation_load(self):
+        from gptme.tools import clear_tools, get_tools, init_tools, load_tool
+
+        clear_tools()
+        init_tools(allowlist=["read", "chats"], read_only=True)
+        chats = next(t for t in get_tools() if t.name == "chats")
+        assert "send_peer_message" not in {f.fn.__name__ for f in chats.functions or []}
+        clear_tools()
+        init_tools(allowlist=["read"], read_only=True)
+        load_tool("chats")
+        chats = next(t for t in get_tools() if t.name == "chats")
+        assert "send_peer_message" not in {f.fn.__name__ for f in chats.functions or []}
+
+    def test_init_tools_read_only_skips_denied_tools_in_allowlist(self):
+        """A stored allowlist naming write tools loads without them, not an error.
+
+        A resumed conversation persists its tool list, which can name ``append``
+        or ``shell``; the read-only restriction drops those on purpose.
+        """
+        from gptme.tools import clear_tools, init_tools
+
+        clear_tools()
+        tools = init_tools(["read", "append", "shell", "chats"], read_only=True)
+        names = {t.name for t in tools}
+        assert {"read", "chats"} <= names
+        assert not names & {"append", "shell"}
+        clear_tools()
+
+    @pytest.mark.parametrize("explicit_false", [False, True])
+    def test_read_only_survives_tool_reinitialization(
+        self, explicit_false: bool, tmp_path: Path
+    ) -> None:
+        """Reinitialization cannot reopen messaging or expose newly loaded functions."""
+        from gptme.peers import send_peer_message
+        from gptme.tools import clear_tools, init_tools
+
+        clear_tools()
+        init_tools(["read"], read_only=True)
+        if explicit_false:
+            tools = init_tools(["read", "chats"], read_only=False)
+        else:
+            tools = init_tools(["read", "chats"])
+        chats = next(t for t in tools if t.name == "chats")
+        assert "send_peer_message" not in {f.fn.__name__ for f in chats.functions or []}
+        with pytest.raises(PermissionError, match="read-only"):
+            send_peer_message("peer", "hi", sender_logdir=tmp_path)
+
+        # A fresh session must still be able to use peer messaging.
+        clear_tools()
+        tools = init_tools(["chats"])
+        chats = next(t for t in tools if t.name == "chats")
+        assert "send_peer_message" in {f.fn.__name__ for f in chats.functions or []}
+
+    def test_read_only_survives_chat_initialization(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Exercise the real init() called by chat after CLI profile selection."""
+        import gptme.init as gptme_init
+        from gptme.peers import send_peer_message
+        from gptme.tools import clear_tools, init_tools
+
+        clear_tools()
+        init_tools(["read", "chats"], read_only=True)
+        monkeypatch.setattr(gptme_init, "_init_done", False)
+        for name in (
+            "load_user_dotenv",
+            "_init_plugins",
+            "init_model",
+            "_register_core_compaction_hook",
+            "init_hooks",
+            "init_commands",
+            "register_skill_commands",
+        ):
+            monkeypatch.setattr(gptme_init, name, lambda *args, **kwargs: None)
+        gptme_init.init(None, False, ["read", "chats"], "markdown")
+        with pytest.raises(PermissionError, match="read-only"):
+            send_peer_message("peer", "hi", sender_logdir=tmp_path)
+
+    def test_unknown_profile_tool_warns_without_raising(self, caplog):
+        import logging
+
+        from gptme.tools.subagent.execution import (
+            _ensure_subagent_signal_tools_loaded,
+            _resolve_profile_tools,
+        )
+
+        self._setup_base_tools()
+        _ensure_subagent_signal_tools_loaded()
+        with caplog.at_level(logging.WARNING):
+            names = {t.name for t in _resolve_profile_tools(["not_a_real_tool"], "x")}
+        assert "not_a_real_tool" not in names
+        assert "references unknown tools" in caplog.text
+
+    def test_profile_glob_loads_disabled_by_default_tool(self):
+        """Glob and hint patterns must load disabled-by-default tools too.
+
+        Regression (Greptile P1): only exact tool names were loaded, so a
+        read-only profile expressed as ``hint:read-only`` or a name glob lost
+        opt-in tools because they were never loaded before filtering.
+        """
+        from gptme.tools import clear_tools, get_tools
+        from gptme.tools.subagent.execution import (
+            _ensure_subagent_signal_tools_loaded,
+            _resolve_profile_tools,
+        )
+
+        for pattern in ("hint:file-ops", "hashline_*"):
+            clear_tools()
+            self._setup_base_tools()
+            assert "hashline_edit" not in {t.name for t in get_tools()}
+            _ensure_subagent_signal_tools_loaded()
+            names = {
+                t.name
+                for t in _resolve_profile_tools([pattern, "complete", "clarify"], "x")
+            }
+            assert "hashline_edit" in names, (
+                f"pattern {pattern!r} did not load hashline_edit"
+            )
+
+    def test_session_allowlist_not_overridden_by_profile(self):
+        """The operator's session allowlist stays authoritative over a profile.
+
+        Regression (Greptile P1): the profile loader must not load (or keep) a
+        tool the operator excluded — an explorer profile naming ``read`` must
+        not regain file reads under a TOOL_ALLOWLIST=shell session.
+        """
+        from gptme.tools import clear_tools, get_tools, init_tools
+        from gptme.tools.subagent.execution import (
+            _ensure_subagent_signal_tools_loaded,
+            _resolve_profile_tools,
+        )
+
+        clear_tools()
+        init_tools(allowlist=["shell"])
+        _ensure_subagent_signal_tools_loaded()
+        names = {
+            t.name
+            for t in _resolve_profile_tools(["read", "shell", "chats"], "explorer")
+        }
+        assert "read" not in names, "profile re-granted an operator-excluded tool"
+        assert "read" not in {t.name for t in get_tools()}, (
+            "profile loader loaded an operator-excluded tool"
+        )
+        assert "shell" in names
+        assert {"complete", "clarify"} <= names
+
+    def test_session_excluded_profile_tool_not_called_unknown(self, caplog):
+        """A real tool the session allowlist excluded is not reported unknown (#6481)."""
+        import logging
+
+        from gptme.tools import clear_tools, init_tools
+        from gptme.tools.subagent.execution import (
+            _ensure_subagent_signal_tools_loaded,
+            _resolve_profile_tools,
+        )
+
+        clear_tools()
+        init_tools(allowlist=["shell"])
+        _ensure_subagent_signal_tools_loaded()
+        with caplog.at_level(logging.WARNING):
+            names = {t.name for t in _resolve_profile_tools(["read", "shell"], "x")}
+        assert "read" not in names
+        assert "excluded by the session tool allowlist: read" in caplog.text
+        assert "unknown tools: read" not in caplog.text
+
+    def test_unloadable_profile_tool_without_allowlist_stays_unknown(
+        self, caplog, monkeypatch
+    ):
+        """A tool that fails to load with no session allowlist is not "excluded".
+
+        Regression (Greptile P2 on #6484): availability alone put the pattern in
+        the allowlist-excluded warning, sending operators to ``-t`` for a tool
+        that is missing for another reason.
+        """
+        import logging
+
+        from gptme.tools import init_tools
+        from gptme.tools.subagent import execution
+        from gptme.tools.subagent.execution import (
+            _ensure_subagent_signal_tools_loaded,
+            _resolve_profile_tools,
+        )
+
+        init_tools(allowlist=None)
+        _ensure_subagent_signal_tools_loaded()
+        monkeypatch.setattr(execution, "get_session_allowlist", lambda: None)
+
+        def _fail(name, *a, **kw):
+            raise ValueError(name)
+
+        monkeypatch.setattr(execution, "load_tool", _fail)
+        with caplog.at_level(logging.WARNING):
+            _resolve_profile_tools(["restart", "shell"], "x")
+        assert "excluded by the session tool allowlist" not in caplog.text
+        assert "unknown tools: restart" in caplog.text
+
+    def test_file_backed_tool_survives_profile_resolution(self, tmp_path):
+        """A tool loaded from an operator-allowed .py file survives resolution.
+
+        Regression (Greptile P1): the session-allowlist filter compared tool
+        *names* against raw allowlist entries, but a file allowlist stores a
+        path (e.g. ``/path/mytool.py``), so a file-exported tool that both the
+        operator and the profile allowed was silently dropped.
+        """
+        from gptme.tools import init_tools
+        from gptme.tools.subagent.execution import _resolve_profile_tools
+
+        tool_file = tmp_path / "mycustomtool.py"
+        tool_file.write_text(
+            "from gptme.tools.base import ToolSpec\n"
+            "tool = ToolSpec(name='mycustomtool', desc='test tool')\n"
+        )
+        init_tools(allowlist=[str(tool_file)])
+        names = {t.name for t in _resolve_profile_tools(["mycustomtool"], "custom")}
+        assert "mycustomtool" in names, "file-backed tool dropped by session filter"
+
+
+# ---------------------------------------------------------------------------
+# tool_uses / duration_s usage reporting (_read_log)
+# ---------------------------------------------------------------------------
+
+
+class TestUsageReporting:
+    """ReturnType.tool_uses / duration_s, computed in Subagent._read_log()."""
+
+    def test_tool_uses_counts_across_all_assistant_messages(self, tmp_path):
+        """tool_uses sums ToolUse invocations across every assistant turn, not
+        just the terminal message that contains the complete block."""
+        logdir = tmp_path / "subagent-log"
+        logdir.mkdir()
+        messages = [
+            {
+                "role": "assistant",
+                "content": "```shell\necho one\n```",
+                "timestamp": "2025-01-01T00:00:00+00:00",
+            },
+            {
+                "role": "system",
+                "content": "one",
+                "timestamp": "2025-01-01T00:00:01+00:00",
+            },
+            {
+                "role": "assistant",
+                "content": ("```shell\necho two\n```\n```shell\necho three\n```"),
+                "timestamp": "2025-01-01T00:00:02+00:00",
+            },
+            {
+                "role": "system",
+                "content": "two\nthree",
+                "timestamp": "2025-01-01T00:00:03+00:00",
+            },
+            {
+                "role": "assistant",
+                "content": "```complete\ndone\n```",
+                "timestamp": "2025-01-01T00:00:04+00:00",
+            },
+        ]
+        (logdir / "conversation.jsonl").write_text(
+            "".join(json.dumps(message) + "\n" for message in messages)
+        )
+        from gptme.tools import init_tools
+
+        # ToolUse.iter_from_content only recognizes fences for registered
+        # tools, so make the counted tools ("shell", "complete") available.
+        init_tools(allowlist=["shell", "complete"])
+        sa = Subagent(
+            agent_id="usage-test",
+            prompt="do thing",
+            thread=None,
+            logdir=logdir,
+            model=None,
+        )
+        result = sa._read_log()
+        assert result.status == "success"
+        # 1 (echo one) + 2 (echo two, echo three) + 1 (complete) = 4
+        assert result.tool_uses == 4
+
+    def test_tool_uses_excludes_forked_parent_messages(self, tmp_path):
+        """fork_message_count causes _read_log to skip parent-inherited messages
+        so tool_uses reflects only the subagent's own tool calls."""
+        logdir = tmp_path / "subagent-fork-log"
+        logdir.mkdir()
+        # Simulate: 2 parent messages (1 assistant with tool calls), then subagent's own
+        messages = [
+            # --- parent messages (fork_message_count=2 covers these) ---
+            {
+                "role": "user",
+                "content": "parent task",
+                "timestamp": "2025-01-01T00:00:00+00:00",
+            },
+            {
+                "role": "assistant",
+                "content": "```shell\necho parent-work\n```",
+                "timestamp": "2025-01-01T00:00:01+00:00",
+            },
+            # --- subagent's own messages ---
+            {
+                "role": "user",
+                "content": "subagent task",
+                "timestamp": "2025-01-01T00:00:02+00:00",
+            },
+            {
+                "role": "assistant",
+                "content": "```shell\necho subagent-work\n```",
+                "timestamp": "2025-01-01T00:00:03+00:00",
+            },
+            {
+                "role": "assistant",
+                "content": "```complete\ndone\n```",
+                "timestamp": "2025-01-01T00:00:04+00:00",
+            },
+        ]
+        (logdir / "conversation.jsonl").write_text(
+            "".join(json.dumps(m) + "\n" for m in messages)
+        )
+        from gptme.tools import init_tools
+
+        init_tools(allowlist=["shell", "complete"])
+        sa = Subagent(
+            agent_id="fork-usage-test",
+            prompt="subagent task",
+            thread=None,
+            logdir=logdir,
+            model=None,
+            context_mode="fork",
+            fork_message_count=2,  # skip the 2 parent messages
+        )
+        result = sa._read_log()
+        assert result.status == "success"
+        # Only subagent's own 2 tool uses (shell + complete), not the parent's 1
+        assert result.tool_uses == 2
+
+    def test_duration_s_reflects_elapsed_time(self, tmp_path):
+        """duration_s is wall-clock seconds since the subagent's started_at."""
+        logdir = tmp_path / "subagent-log"
+        logdir.mkdir()
+        (logdir / "conversation.jsonl").write_text(
+            json.dumps(
+                {
+                    "role": "assistant",
+                    "content": "```complete\ndone\n```",
+                    "timestamp": "2025-01-01T00:00:00+00:00",
+                }
+            )
+            + "\n"
+        )
+        started_at = time.time() - 5.0
+        sa = Subagent(
+            agent_id="duration-test",
+            prompt="do thing",
+            thread=None,
+            logdir=logdir,
+            model=None,
+            started_at=started_at,
+        )
+        result = sa._read_log()
+        assert result.duration_s is not None
+        assert result.duration_s >= 5.0
+
+    def test_duration_s_set_even_on_failure(self, tmp_path):
+        """duration_s is attached to failure results too, not just success."""
+        logdir = tmp_path / "subagent-log"
+        logdir.mkdir()
+        (logdir / "conversation.jsonl").write_text(
+            json.dumps(
+                {
+                    "role": "assistant",
+                    "content": "no complete block here",
+                    "timestamp": "2025-01-01T00:00:00+00:00",
+                }
+            )
+            + "\n"
+        )
+        sa = Subagent(
+            agent_id="failure-duration-test",
+            prompt="do thing",
+            thread=None,
+            logdir=logdir,
+            model=None,
+        )
+        result = sa._read_log()
+        assert result.status == "failure"
+        assert result.duration_s is not None
+        assert result.tool_uses == 0
+
+    def test_update_subagent_result_with_branch_preserves_usage_fields(self):
+        """Amending a cached result with a preserved-branch suffix must not
+        drop tool_uses/duration_s — regression for the branch-amend path."""
+        from gptme.tools.subagent.types import (
+            _subagent_results,
+            _subagent_results_lock,
+            set_subagent_result_if_absent,
+            update_subagent_result_with_branch,
+        )
+
+        agent_id = "branch-amend-usage-test"
+        try:
+            set_subagent_result_if_absent(
+                agent_id,
+                ReturnType("success", "did the thing", tool_uses=7, duration_s=3.5),
+            )
+            update_subagent_result_with_branch(agent_id, "subagent-branch-amend-usage")
+            with _subagent_results_lock:
+                amended = _subagent_results[agent_id]
+            assert amended.tool_uses == 7
+            assert amended.duration_s == 3.5
+            assert "subagent-branch-amend-usage" in (amended.result or "")
+        finally:
+            with _subagent_results_lock:
+                _subagent_results.pop(agent_id, None)
+
+
+# ---------------------------------------------------------------------------
+# context_mode="fork" tests
+# ---------------------------------------------------------------------------
+
+
+class TestForkContextMode:
+    """Tests for context_mode='fork' — copying the parent's full conversation."""
+
+    def test_fork_validation_rejects_context_turns(self):
+        """context_mode='fork' + context_turns is a user error, not a silent override."""
+        with pytest.raises(ValueError, match="context_turns is not compatible"):
+            subagent(
+                "test-fork-turns-conflict",
+                "task",
+                context_mode="fork",
+                context_turns=2,
+            )
+
+    def test_fork_copies_full_parent_log(self, monkeypatch):
+        """context_mode='fork' forwards the ENTIRE parent log, not a slice."""
+        from gptme.logmanager import Log, LogManager
+        from gptme.message import Message
+
+        msgs = [
+            Message("system", "[agent identity]"),
+            Message("user", "turn 1 user"),
+            Message("assistant", "turn 1 assistant"),
+            Message("user", "turn 2 user"),
+            Message("assistant", "turn 2 assistant"),
+        ]
+        mock_log = MagicMock(spec=LogManager)
+        mock_log.log = Log(msgs)
+
+        monkeypatch.setattr(
+            LogManager, "get_current_log", staticmethod(lambda: mock_log)
+        )
+
+        captured: list = []
+
+        def mock_create_thread(**kw):
+            captured.append(kw.get("fork_messages"))
+
+        monkeypatch.setattr(
+            subagent_execution, "_create_subagent_thread", mock_create_thread
+        )
+
+        subagent("test-fork-full", "do something", context_mode="fork")
+
+        for _ in range(20):
+            if captured:
+                break
+            time.sleep(0.05)
+
+        assert len(captured) == 1
+        assert captured[0] is not None
+        # Full log, including the leading system/identity message — unlike
+        # context_turns, fork does not trim to user-turn boundaries.
+        assert len(captured[0]) == len(msgs)
+        assert captured[0][0].content == "[agent identity]"
+        assert captured[0][-1].content == "turn 2 assistant"
+
+        with _subagents_lock:
+            _sa = next((s for s in _subagents if s.agent_id == "test-fork-full"), None)
+        if _sa and _sa.thread:
+            _sa.thread.join(timeout=2.0)
+
+    def test_fork_no_active_log_warns_and_passes_none(self, monkeypatch, caplog):
+        """context_mode='fork' with no active LogManager logs a warning."""
+        import logging
+
+        from gptme.logmanager import LogManager
+
+        monkeypatch.setattr(LogManager, "get_current_log", staticmethod(lambda: None))
+
+        captured: list = []
+
+        def mock_create_thread(**kw):
+            captured.append(kw.get("fork_messages"))
+
+        monkeypatch.setattr(
+            subagent_execution, "_create_subagent_thread", mock_create_thread
+        )
+
+        with caplog.at_level(logging.WARNING, logger="gptme.tools.subagent.api"):
+            subagent("test-fork-no-log", "do something", context_mode="fork")
+
+        for _ in range(20):
+            if captured:
+                break
+            time.sleep(0.05)
+
+        assert len(captured) == 1
+        assert captured[0] is None
+        assert any("context_mode='fork'" in r.message for r in caplog.records)
+
+        with _subagents_lock:
+            _sa = next(
+                (s for s in _subagents if s.agent_id == "test-fork-no-log"), None
+            )
+        if _sa and _sa.thread:
+            _sa.thread.join(timeout=2.0)
+
+    def test_create_subagent_thread_fork_copies_messages_into_initial_msgs(
+        self, monkeypatch, tmp_path
+    ):
+        """_create_subagent_thread: fork_messages become the base of initial_msgs,
+        with the usual profile/completion-instruction postamble still appended."""
+        gptme_chat = importlib.import_module("gptme.chat")
+        gptme_executor = importlib.import_module("gptme.executor")
+        gptme_llm_models = importlib.import_module("gptme.llm.models")
+        gptme_profiles = importlib.import_module("gptme.profiles")
+        hooks_mod = importlib.import_module("gptme.tools.subagent.hooks")
+
+        from gptme.message import Message
+
+        fork_msgs = [
+            Message("system", "[agent identity]"),
+            Message("user", "parent turn 1"),
+            Message("assistant", "parent reply 1"),
+        ]
+        chat_initial_msgs: list = []
+
+        def mock_chat(prompt_msgs, initial_msgs, **kwargs):
+            chat_initial_msgs.extend(initial_msgs)
+
+        monkeypatch.setattr(gptme_chat, "chat", mock_chat)
+        monkeypatch.setattr(
+            gptme_executor, "prepare_execution_environment", lambda **kwargs: None
+        )
+        monkeypatch.setattr(gptme_llm_models, "set_default_model", lambda *args: None)
+        monkeypatch.setattr(gptme_profiles, "get_profile", lambda _: None)
+        monkeypatch.setattr(
+            hooks_mod, "_get_complete_instruction", lambda *args, **kwargs: "done"
+        )
+        monkeypatch.setattr(
+            subagent_execution, "_ensure_subagent_signal_tools_loaded", lambda: None
+        )
+        monkeypatch.setattr(subagent_execution, "get_tools", lambda: [])
+
+        subagent_execution._create_subagent_thread(
+            prompt="do the thing",
+            logdir=tmp_path / "logdir",
+            model=None,
+            context_mode="fork",
+            context_include=None,
+            workspace=tmp_path,
+            redact_secrets=False,
+            fork_messages=fork_msgs,
+            parent_allow_hosts=None,
+        )
+
+        contents = [m.content for m in chat_initial_msgs]
+        assert contents[:3] == [
+            "[agent identity]",
+            "parent turn 1",
+            "parent reply 1",
+        ]
+        # Completion instruction still appended after the forked history.
+        assert "done" in contents[-1]
+
+    def test_create_subagent_thread_fork_falls_back_without_messages(
+        self, monkeypatch, tmp_path
+    ):
+        """fork_messages=None (e.g. planner mode) falls back to a fresh 'full'
+        context instead of spawning with zero identity."""
+        gptme_chat = importlib.import_module("gptme.chat")
+        gptme_executor = importlib.import_module("gptme.executor")
+        gptme_llm_models = importlib.import_module("gptme.llm.models")
+        gptme_profiles = importlib.import_module("gptme.profiles")
+        gptme_prompts = importlib.import_module("gptme.prompts")
+        hooks_mod = importlib.import_module("gptme.tools.subagent.hooks")
+
+        from gptme.message import Message
+
+        fallback_msgs = [Message("system", "fallback full context")]
+        chat_initial_msgs: list = []
+
+        def mock_chat(prompt_msgs, initial_msgs, **kwargs):
+            chat_initial_msgs.extend(initial_msgs)
+
+        def mock_get_prompt(*args, **kwargs):
+            return list(fallback_msgs)
+
+        monkeypatch.setattr(gptme_chat, "chat", mock_chat)
+        monkeypatch.setattr(
+            gptme_executor, "prepare_execution_environment", lambda **kwargs: None
+        )
+        monkeypatch.setattr(gptme_llm_models, "set_default_model", lambda *args: None)
+        monkeypatch.setattr(gptme_profiles, "get_profile", lambda _: None)
+        monkeypatch.setattr(gptme_prompts, "get_prompt", mock_get_prompt)
+        monkeypatch.setattr(
+            hooks_mod, "_get_complete_instruction", lambda *args, **kwargs: "done"
+        )
+        monkeypatch.setattr(
+            subagent_execution, "_ensure_subagent_signal_tools_loaded", lambda: None
+        )
+        monkeypatch.setattr(subagent_execution, "get_tools", lambda: [])
+
+        subagent_execution._create_subagent_thread(
+            prompt="do the thing",
+            logdir=tmp_path / "logdir",
+            model=None,
+            context_mode="fork",
+            context_include=None,
+            workspace=tmp_path,
+            redact_secrets=False,
+            fork_messages=None,
+            parent_allow_hosts=None,
+        )
+
+        contents = [m.content for m in chat_initial_msgs]
+        assert "fallback full context" in contents
+
+
+# ---------------------------------------------------------------------------
+# reasoning_effort tests
+# ---------------------------------------------------------------------------
+
+
+class TestReasoningEffort:
+    """Tests for the per-call reasoning_effort override."""
+
+    def test_reasoning_effort_scoped_to_thread_local_config(
+        self, monkeypatch, tmp_path
+    ):
+        """Thread mode: reasoning_effort is visible via get_config() inside the
+        subagent's own thread, without touching os.environ (process-global)."""
+        gptme_chat = importlib.import_module("gptme.chat")
+        gptme_executor = importlib.import_module("gptme.executor")
+        gptme_llm_models = importlib.import_module("gptme.llm.models")
+        gptme_profiles = importlib.import_module("gptme.profiles")
+        gptme_prompts = importlib.import_module("gptme.prompts")
+        hooks_mod = importlib.import_module("gptme.tools.subagent.hooks")
+
+        from gptme.config.core import get_config
+
+        seen_effort: list[str | None] = []
+
+        def mock_chat(prompt_msgs, initial_msgs, **kwargs):
+            seen_effort.append(get_config().get_env("GPTME_THINKING_EFFORT"))
+
+        monkeypatch.setattr(gptme_chat, "chat", mock_chat)
+        monkeypatch.setattr(
+            gptme_executor, "prepare_execution_environment", lambda **kwargs: None
+        )
+        monkeypatch.setattr(gptme_llm_models, "set_default_model", lambda *args: None)
+        monkeypatch.setattr(gptme_profiles, "get_profile", lambda _: None)
+        monkeypatch.setattr(gptme_prompts, "get_prompt", lambda *a, **kw: [])
+        monkeypatch.setattr(
+            hooks_mod, "_get_complete_instruction", lambda *args, **kwargs: "done"
+        )
+        monkeypatch.setattr(
+            subagent_execution, "_ensure_subagent_signal_tools_loaded", lambda: None
+        )
+        monkeypatch.setattr(subagent_execution, "get_tools", lambda: [])
+
+        # The parent thread starts clean.
+        assert get_config().get_env("GPTME_THINKING_EFFORT") is None
+
+        # Run the subagent in a real thread so the test exercises an actual
+        # context boundary — a process-global Config would leak to the parent.
+        thread = threading.Thread(
+            target=subagent_execution._create_subagent_thread,
+            kwargs={
+                "prompt": "do the thing",
+                "logdir": tmp_path / "logdir",
+                "model": None,
+                "context_mode": "full",
+                "context_include": None,
+                "workspace": tmp_path,
+                "redact_secrets": False,
+                "reasoning_effort": "low",
+                "parent_allow_hosts": None,
+            },
+        )
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+        # The override was visible inside the subagent's own thread ...
+        assert seen_effort == ["low"]
+        # ... but never reached the parent thread's Config.
+        assert get_config().get_env("GPTME_THINKING_EFFORT") is None
+        # Never leaked into the process-wide environment either.
+        import os
+
+        assert "GPTME_THINKING_EFFORT" not in os.environ
+
+    def test_reasoning_effort_overrides_inherited_env(self):
+        """The per-call override beats GPTME_THINKING_EFFORT in os.environ, and
+        stays local to the Config it was set on."""
+        import os
+
+        from gptme.config.core import Config
+
+        cfg = Config()
+        cfg.env_overrides["THINKING_EFFORT"] = "low"
+        prev = os.environ.get("GPTME_THINKING_EFFORT")
+        os.environ["GPTME_THINKING_EFFORT"] = "high"
+        try:
+            assert cfg.get_env("GPTME_THINKING_EFFORT") == "low"
+            assert Config().get_env("GPTME_THINKING_EFFORT") == "high"
+        finally:
+            if prev is None:
+                os.environ.pop("GPTME_THINKING_EFFORT", None)
+            else:
+                os.environ["GPTME_THINKING_EFFORT"] = prev
+
+    def test_reasoning_effort_none_leaves_config_untouched(self, monkeypatch, tmp_path):
+        """reasoning_effort=None (default) does not set a config override."""
+        gptme_chat = importlib.import_module("gptme.chat")
+        gptme_executor = importlib.import_module("gptme.executor")
+        gptme_llm_models = importlib.import_module("gptme.llm.models")
+        gptme_profiles = importlib.import_module("gptme.profiles")
+        gptme_prompts = importlib.import_module("gptme.prompts")
+        hooks_mod = importlib.import_module("gptme.tools.subagent.hooks")
+
+        from gptme.config.core import get_config
+
+        seen_effort: list[str | None] = []
+
+        def mock_chat(prompt_msgs, initial_msgs, **kwargs):
+            seen_effort.append(get_config().get_env("GPTME_THINKING_EFFORT"))
+
+        monkeypatch.setattr(gptme_chat, "chat", mock_chat)
+        monkeypatch.setattr(
+            gptme_executor, "prepare_execution_environment", lambda **kwargs: None
+        )
+        monkeypatch.setattr(gptme_llm_models, "set_default_model", lambda *args: None)
+        monkeypatch.setattr(gptme_profiles, "get_profile", lambda _: None)
+        monkeypatch.setattr(gptme_prompts, "get_prompt", lambda *a, **kw: [])
+        monkeypatch.setattr(
+            hooks_mod, "_get_complete_instruction", lambda *args, **kwargs: "done"
+        )
+        monkeypatch.setattr(
+            subagent_execution, "_ensure_subagent_signal_tools_loaded", lambda: None
+        )
+        monkeypatch.setattr(subagent_execution, "get_tools", lambda: [])
+
+        subagent_execution._create_subagent_thread(
+            prompt="do the thing",
+            logdir=tmp_path / "logdir",
+            model=None,
+            context_mode="full",
+            context_include=None,
+            workspace=tmp_path,
+            redact_secrets=False,
+            reasoning_effort=None,
+            parent_allow_hosts=None,
+        )
+
+        assert seen_effort == [None]
+
+    def test_reasoning_effort_forwarded_to_subprocess_env(self, monkeypatch, tmp_path):
+        """Subprocess mode: reasoning_effort is forwarded as GPTME_THINKING_EFFORT
+        in the child's own environment copy, not the parent's os.environ."""
+        import os
+
+        captured_env: dict = {}
+        real_popen = subprocess.Popen
+
+        class _FakePopen:
+            def __init__(self, *args, **kwargs):
+                captured_env.update(kwargs.get("env") or {})
+                # Avoid actually spawning a process.
+                raise RuntimeError("stop before spawn")
+
+        monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+        logdir = tmp_path / "subagent-reasoning-effort"
+        logdir.mkdir()
+
+        with pytest.raises(RuntimeError, match="stop before spawn"):
+            subagent_execution._run_subagent_subprocess(
+                prompt="task",
+                logdir=logdir,
+                model=None,
+                workspace=tmp_path,
+                reasoning_effort="high",
+                parent_allow_hosts=None,
+            )
+
+        assert captured_env.get("GPTME_THINKING_EFFORT") == "high"
+        assert "GPTME_THINKING_EFFORT" not in os.environ
+        monkeypatch.setattr(subprocess, "Popen", real_popen)
+
+    @pytest.fixture()
+    def captured_subprocess_cmd(self, monkeypatch):
+        """Capture the argv handed to Popen before any real child is spawned."""
+        import subprocess
+
+        captured: dict = {}
+
+        class _FakePopen:
+            def __init__(self, *args, **kwargs):
+                captured["cmd"] = list(args[0])
+                raise RuntimeError("stop before spawn")
+
+        monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+        return captured
+
+    def test_context_window_zero_forwards_no_workspace(
+        self, captured_subprocess_cmd, tmp_path
+    ):
+        """Subprocess mode: context_window=0 maps to the CLI's --no-workspace."""
+        logdir = tmp_path / "subagent-ctx-zero"
+        logdir.mkdir()
+
+        with pytest.raises(RuntimeError, match="stop before spawn"):
+            subagent_execution._run_subagent_subprocess(
+                prompt="task",
+                logdir=logdir,
+                model=None,
+                workspace=tmp_path,
+                context_window=0,
+                parent_allow_hosts=None,
+            )
+
+        cmd = captured_subprocess_cmd["cmd"]
+        assert "--no-workspace" in cmd
+        # The CLI rejects --no-workspace together with --context.
+        assert "--context" not in cmd
+
+    def test_context_window_zero_overrides_context_include(
+        self, captured_subprocess_cmd, caplog, tmp_path
+    ):
+        """context_window=0 wins over a conflicting context_include, with a warning."""
+        import logging
+
+        logdir = tmp_path / "subagent-ctx-zero-include"
+        logdir.mkdir()
+
+        with (
+            caplog.at_level(logging.WARNING, logger="gptme.tools.subagent.execution"),
+            pytest.raises(RuntimeError, match="stop before spawn"),
+        ):
+            subagent_execution._run_subagent_subprocess(
+                prompt="task",
+                logdir=logdir,
+                model=None,
+                workspace=tmp_path,
+                context_mode="selective",
+                context_include=["files"],
+                context_window=0,
+                parent_allow_hosts=None,
+            )
+
+        cmd = captured_subprocess_cmd["cmd"]
+        assert "--no-workspace" in cmd
+        assert "--context" not in cmd
+        assert "overrides context_include" in caplog.text
+
+    def test_context_window_positive_warns_instead_of_silent_noop(
+        self, captured_subprocess_cmd, caplog, tmp_path
+    ):
+        """N > 0 cannot be honored in subprocess mode; warn rather than no-op."""
+        import logging
+
+        logdir = tmp_path / "subagent-ctx-positive"
+        logdir.mkdir()
+
+        with (
+            caplog.at_level(logging.WARNING, logger="gptme.tools.subagent.execution"),
+            pytest.raises(RuntimeError, match="stop before spawn"),
+        ):
+            subagent_execution._run_subagent_subprocess(
+                prompt="task",
+                logdir=logdir,
+                model=None,
+                workspace=tmp_path,
+                context_window=3,
+                parent_allow_hosts=None,
+            )
+
+        cmd = captured_subprocess_cmd["cmd"]
+        assert "--no-workspace" not in cmd
+        assert "not supported in subprocess mode" in caplog.text
+
+    def test_context_window_default_leaves_cmd_unchanged(
+        self, captured_subprocess_cmd, tmp_path
+    ):
+        """context_window=None keeps the pre-existing CLI context behavior."""
+        logdir = tmp_path / "subagent-ctx-default"
+        logdir.mkdir()
+
+        with pytest.raises(RuntimeError, match="stop before spawn"):
+            subagent_execution._run_subagent_subprocess(
+                prompt="task",
+                logdir=logdir,
+                model=None,
+                workspace=tmp_path,
+                parent_allow_hosts=None,
+            )
+
+        assert "--no-workspace" not in captured_subprocess_cmd["cmd"]
+
+    @pytest.mark.parametrize(
+        ("parameter", "value"),
+        [("reasoning_effort", "medium"), ("context_window", 0)],
+    )
+    def test_acp_unsupported_context_option_warns(
+        self, caplog, monkeypatch, parameter, value
+    ):
+        """ACP warnings are synchronous; never start a real agent to assert them."""
+        import logging
+
+        start = MagicMock()
+        monkeypatch.setattr(threading.Thread, "start", start)
+        agent_id = f"test-acp-{parameter}-warn"
+
+        with caplog.at_level(logging.WARNING, logger="gptme.tools.subagent.api"):
+            subagent(agent_id, "task", use_acp=True, **{parameter: value})
+
+        assert any(
+            parameter in r.message and "ACP mode" in r.message for r in caplog.records
+        )
+        start.assert_called_once_with()
+        with _subagents_lock:
+            sa = next(s for s in _subagents if s.agent_id == agent_id)
+        assert sa.execution_mode == "acp"
+        assert sa.thread is not None
+        assert not sa.thread.is_alive()
+
+    def test_subprocess_launch_forwards_context_window(self, monkeypatch, tmp_path):
+        """The public API forwards context_window to the subprocess launcher."""
+        cli_main = importlib.import_module("gptme.cli.main")
+        llm_models = importlib.import_module("gptme.llm.models")
+        profiles = importlib.import_module("gptme.profiles")
+        git_worktree = importlib.import_module("gptme.util.git_worktree")
+        monkeypatch.setattr(cli_main, "get_logdir", lambda name: tmp_path / name)
+        monkeypatch.setattr(llm_models, "get_default_model", lambda: None)
+        monkeypatch.setattr(profiles, "get_profile", lambda _: None)
+        monkeypatch.setattr(git_worktree, "get_git_root", lambda _: None)
+
+        captured: dict = {}
+
+        def fake_run_subprocess(**kwargs):
+            captured.update(kwargs)
+            return MagicMock()
+
+        monkeypatch.setattr(
+            subagent_execution, "_run_subagent_subprocess", fake_run_subprocess
+        )
+        monkeypatch.setattr(subagent_execution, "_monitor_subprocess", lambda sa: None)
+
+        subagent(
+            "ctx-forward-agent", "do the thing", use_subprocess=True, context_window=0
+        )
+
+        with _subagents_lock:
+            sa = next(s for s in _subagents if s.agent_id == "ctx-forward-agent")
+        assert sa.thread is not None
+        sa.thread.join(timeout=5)
+        assert not sa.thread.is_alive()
+
+        assert captured["context_window"] == 0
+        assert sa.context_window == 0
+
+        # Clarification replies re-spawn from the registered agent's fields.
+        # A launch-only assertion misses loss of isolation on that next attempt.
+        with _subagent_results_lock:
+            _subagent_results[sa.agent_id] = ReturnType(
+                "clarification_needed", "Which target?"
+            )
+        captured.clear()
+        subagent_api.subagent_reply(sa.agent_id, "The explicit target")
+        with _subagents_lock:
+            replied = next(s for s in _subagents if s.agent_id == sa.agent_id)
+        assert replied.thread is not None
+        replied.thread.join(timeout=5)
+        assert not replied.thread.is_alive()
+        assert captured["context_window"] == 0
+        assert replied.context_window == 0
+
+    def test_subprocess_continuation_forwards_context_window(
+        self, monkeypatch, tmp_path
+    ):
+        """subagent_continue keeps the child's context_window for subprocess mode."""
+        from gptme.logmanager import Log
+        from gptme.message import Message
+        from gptme.tools.subagent.api import subagent_continue
+
+        logdir = tmp_path / "ctx-continuation-log"
+        logdir.mkdir()
+        Log([Message("assistant", "```complete\nFirst result\n```")]).write_jsonl(
+            logdir / "conversation.jsonl"
+        )
+        sa = Subagent(
+            agent_id="ctx-continuation-agent",
+            prompt="first task",
+            thread=None,
+            logdir=logdir,
+            model=None,
+            execution_mode="subprocess",
+            context_window=0,
+        )
+        with _subagents_lock:
+            _subagents.append(sa)
+
+        captured: dict = {}
+
+        def fake_run_subprocess(**kwargs):
+            captured.update(kwargs)
+            return MagicMock()
+
+        monkeypatch.setattr(
+            subagent_execution, "_run_subagent_subprocess", fake_run_subprocess
+        )
+        monkeypatch.setattr(subagent_execution, "_monitor_subprocess", lambda s: None)
+
+        subagent_continue(sa.agent_id, "follow up")
+        with _subagents_lock:
+            continued = next(s for s in _subagents if s.agent_id == sa.agent_id)
+        assert continued.thread is not None
+        continued.thread.join(timeout=5)
+
+        assert captured["context_window"] == 0
+
+    def test_subprocess_continuation_without_result_saves_duration(
+        self, monkeypatch, tmp_path
+    ):
+        """A continuation that dies silently must not look like it is still running."""
+        from gptme.logmanager import Log
+        from gptme.message import Message
+        from gptme.tools.subagent.api import subagent_continue
+
+        logdir = tmp_path / "dead-continuation-log"
+        logdir.mkdir()
+        Log([Message("assistant", "```complete\nFirst result\n```")]).write_jsonl(
+            logdir / "conversation.jsonl"
+        )
+        sa = Subagent(
+            agent_id="dead-continuation-agent",
+            prompt="first task",
+            thread=None,
+            logdir=logdir,
+            model=None,
+            execution_mode="subprocess",
+        )
+        with _subagents_lock:
+            _subagents.append(sa)
+
+        sem = threading.Semaphore(10)
+        monkeypatch.setattr(subagent_api, "get_slot_sem", lambda: sem)
+        monkeypatch.setattr(
+            subagent_execution, "_run_subagent_subprocess", lambda **kw: MagicMock()
+        )
+        monkeypatch.setattr(subagent_execution, "_monitor_subprocess", lambda s: None)
+
+        subagent_continue(sa.agent_id, "follow up")
+        with _subagents_lock:
+            continued = next(s for s in _subagents if s.agent_id == sa.agent_id)
+        assert continued.thread is not None
+        continued.thread.join(timeout=5)
+        assert not continued.thread.is_alive()
+
+        with _subagent_results_lock:
+            cached = _subagent_results["dead-continuation-agent"]
+        assert cached.status == "failure"
+        assert "exited without a result" in str(cached.result)
+        assert cached.duration_s is not None
+        assert 0 <= cached.duration_s < 60
+
+
+class TestTimeoutCompletionContinuationHint:
+    """A timed-out child reports whether the parent can resume it (gptme#4555)."""
+
+    @staticmethod
+    def _register(tmp_path, agent_id: str, **kwargs) -> Subagent:
+        logdir = tmp_path / agent_id
+        logdir.mkdir()
+        (logdir / "conversation.jsonl").write_text(
+            '{"role":"assistant","content":"opened PR, waiting on CI"}\n'
+        )
+        sa = Subagent(
+            agent_id=agent_id,
+            prompt="task",
+            thread=None,
+            logdir=logdir,
+            model=None,
+            execution_mode="subprocess",
+            **kwargs,
+        )
+        with _subagents_lock:
+            _subagents.append(sa)
+        return sa
+
+    def test_timeout_names_continuation_for_resumable_child(self, tmp_path):
+        sa = self._register(tmp_path, "resumable-timeout")
+        msg = _completion_message(sa.agent_id, "timeout", "killed after 1200s")
+        assert "⏱️ Subagent 'resumable-timeout' timed out" in msg.content
+        assert "subagent_continue('resumable-timeout'" in msg.content
+        assert "Once its execution has stopped" in msg.content
+
+    def test_timeout_omits_continuation_for_isolated_child(self, tmp_path):
+        sa = self._register(tmp_path, "isolated-timeout", isolated=True)
+        msg = _completion_message(sa.agent_id, "timeout", "killed after 1200s")
+        assert "subagent_continue" not in msg.content
+
+    def test_timeout_omits_continuation_without_conversation_log(self, tmp_path):
+        sa = self._register(tmp_path, "logless-timeout")
+        (sa.logdir / "conversation.jsonl").unlink()
+        msg = _completion_message(sa.agent_id, "timeout", "killed after 1200s")
+        assert "subagent_continue" not in msg.content
+
+    def test_timeout_survives_unreadable_conversation_path(self, tmp_path, monkeypatch):
+        sa = self._register(tmp_path, "unreadable-timeout")
+
+        def fail_exists(path):
+            raise OSError("stat unavailable")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "exists", fail_exists)
+            msg = _completion_message(sa.agent_id, "timeout", "killed after 1200s")
+        assert (
+            "⏱️ Subagent 'unreadable-timeout' timed out: killed after 1200s"
+            in msg.content
+        )
+        assert "subagent_continue" not in msg.content
+
+    @pytest.mark.parametrize("newest_isolated", [False, True])
+    def test_timeout_omits_continuation_for_reused_id(self, tmp_path, newest_isolated):
+        self._register(tmp_path, "reused-timeout", isolated=not newest_isolated)
+        newer_root = tmp_path / "newer"
+        newer_root.mkdir()
+        self._register(newer_root, "reused-timeout", isolated=newest_isolated)
+        msg = _completion_message("reused-timeout", "timeout", "old run timed out")
+        assert "timed out: old run timed out" in msg.content
+        assert "subagent_continue" not in msg.content
+
+    def test_timeout_omits_continuation_for_unknown_child(self):
+        msg = _completion_message("never-registered", "timeout", "gone")
+        assert "subagent_continue" not in msg.content
+
+    def test_failure_and_cancel_never_offer_continuation(self, tmp_path):
+        sa = self._register(tmp_path, "final-outcome")
+        for msg in (
+            _completion_message(sa.agent_id, "failure", "done"),
+            _completion_message(sa.agent_id, "cancelled", "done"),
+        ):
+            assert "subagent_continue" not in msg.content
+
+
+class TestForwardedHistoryExcludesInFlightStep:
+    """#4956/#4960: chat loops persist a reply before its tools run, so the
+    parent log ends with the call launching the subagent and no result for it.
+    Forwarded history must drop that step (native-tool providers reject an
+    unanswered tool_use)."""
+
+    def _run(self, monkeypatch, msgs, **kwargs):
+        from gptme.logmanager import Log, LogManager
+
+        mock_log = MagicMock(spec=LogManager)
+        mock_log.log = Log(msgs)
+        monkeypatch.setattr(
+            LogManager, "get_current_log", staticmethod(lambda: mock_log)
+        )
+        captured: list = []
+
+        def mock_create_thread(**kw):
+            captured.append(kw)
+
+        monkeypatch.setattr(
+            subagent_execution, "_create_subagent_thread", mock_create_thread
+        )
+        agent_id = f"test-inflight-{len(msgs)}-{sorted(kwargs)}"
+        subagent(agent_id, "do something", **kwargs)
+        for _ in range(20):
+            if captured:
+                break
+            time.sleep(0.05)
+        with _subagents_lock:
+            sa = next((s for s in _subagents if s.agent_id == agent_id), None)
+        if sa and sa.thread:
+            sa.thread.join(timeout=2.0)
+        assert len(captured) == 1
+        return captured[0]
+
+    def _parent(self):
+        from gptme.message import Message
+
+        return [
+            Message("system", "[agent identity]"),
+            Message("user", "turn 1 user"),
+            Message("assistant", "turn 1 assistant"),
+            Message("user", "delegate this"),
+            Message(
+                "assistant",
+                '@subagent(call_abc): {"agent_id": "x", "prompt": "do something"}',
+                metadata={"tool_format": "tool"},
+            ),
+        ]
+
+    def test_fork_drops_launching_call(self, monkeypatch):
+        kw = self._run(monkeypatch, self._parent(), context_mode="fork")
+        contents = [m.content for m in kw["fork_messages"]]
+        assert contents == [
+            "[agent identity]",
+            "turn 1 user",
+            "turn 1 assistant",
+            "delegate this",
+        ]
+
+    def test_context_turns_drops_launching_call(self, monkeypatch):
+        kw = self._run(monkeypatch, self._parent(), context_turns=1)
+        assert [m.content for m in kw["parent_messages"]] == ["delegate this"]
+
+    @pytest.mark.parametrize("new_prompt", [False, True])
+    @pytest.mark.parametrize("mode", ["fork", "turns"])
+    def test_completed_tool_history_is_preserved(self, monkeypatch, new_prompt, mode):
+        from gptme.message import Message
+
+        msgs = self._parent()
+        msgs.append(Message("system", "child completed", call_id="call_abc"))
+        if new_prompt:
+            msgs.append(Message("user", "new prompt: delegate this"))
+        kw = (
+            self._run(monkeypatch, msgs, context_mode="fork")
+            if mode == "fork"
+            else self._run(monkeypatch, msgs, context_turns=1)
+        )
+        expected = msgs if mode == "fork" else msgs[-1:] if new_prompt else msgs[3:]
+        assert kw["fork_messages" if mode == "fork" else "parent_messages"] == expected
+
+    def test_new_user_turn_is_not_discarded(self, monkeypatch):
+        from gptme.message import Message
+
+        msgs = [*self._parent(), Message("user", "continue after interruption")]
+        kw = self._run(monkeypatch, msgs, context_mode="fork")
+        assert kw["fork_messages"] == msgs
+
+    @pytest.mark.parametrize("tool_format", ["markdown", "xml"])
+    def test_non_native_results_preserve_completed_step(self, monkeypatch, tool_format):
+        from gptme.message import Message
+        from gptme.tools import init_tools
+
+        init_tools(allowlist=["shell"])
+        content = (
+            "```shell\npwd\n```"
+            if tool_format == "markdown"
+            else "<tool-use><shell>pwd</shell></tool-use>"
+        )
+        msgs = [
+            Message("user", "inspect"),
+            Message("assistant", content, metadata={"tool_format": tool_format}),
+            Message("system", "/workspace", metadata={"tool_call": 0}),
+        ]
+        kw = self._run(monkeypatch, msgs, context_mode="fork")
+        assert kw["fork_messages"] == msgs
+        # Without the paired result the very same call is still in flight.
+        assert subagent_api._without_in_flight_step(msgs[:-1]) == msgs[:1]
+
+    def test_partial_results_still_drop_launching_step(self, monkeypatch):
+        from gptme.message import Message
+
+        msgs = self._parent()
+        msgs[-1] = msgs[-1].replace(
+            content='@shell(call_first): {"command": "pwd"}\n' + msgs[-1].content
+        )
+        msgs.append(Message("system", "/workspace", call_id="call_first"))
+        kw = self._run(monkeypatch, msgs, context_mode="fork")
+        assert kw["fork_messages"] == msgs[:4]
+
+    def test_completed_history_is_forwarded_unchanged(self, monkeypatch):
+        msgs = self._parent()[:3]
+        kw = self._run(monkeypatch, msgs, context_mode="fork")
+        assert len(kw["fork_messages"]) == len(msgs)
+
+
+@pytest.mark.parametrize(
+    "status", ["success", "failure", "clarification_needed", "blocked_external"]
+)
+def test_completion_message_carries_structured_identity(status):
+    """Clients list subagents from metadata, not by parsing the notice text."""
+    msg = _completion_message("worker-1", status, "done")
+    assert msg.metadata == {
+        "subagent_completion": {"agent_id": "worker-1", "status": status}
+    }
+    assert msg.to_dict()["metadata"]["subagent_completion"]["status"] == status

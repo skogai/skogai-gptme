@@ -1,3 +1,6 @@
+import subprocess
+import sys
+import textwrap
 from dataclasses import replace as dc_replace
 from pathlib import Path
 
@@ -119,6 +122,50 @@ def test_chat_config_load_or_create(tmp_path: Path):
     assert config.interactive is False  # existing value preserved
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="cannot remove an active cwd")
+def test_chat_config_load_or_create_with_removed_cwd(tmp_path: Path) -> None:
+    script = textwrap.dedent(
+        """
+        import os
+        import sys
+        from pathlib import Path
+
+        from gptme.config import ChatConfig
+
+        root = Path(sys.argv[1]).resolve()
+        logdir = root / "conversation"
+        saved_workspace = logdir / "workspace"
+        workspace = root / "explicit-workspace"
+        workspace.mkdir()
+        ChatConfig(_logdir=logdir, workspace=saved_workspace, stream=False).save()
+
+        os.chdir(workspace)
+        config = ChatConfig.load_or_create(logdir, ChatConfig())
+        assert config.workspace == saved_workspace
+        assert not config.stream
+
+        cwd = root / "gone"
+        cwd.mkdir()
+        os.chdir(cwd)
+        cwd.rmdir()
+
+        request = ChatConfig(workspace=workspace)
+        assert ChatConfig.load_or_create(root / "new", request).workspace == workspace
+        resumed = ChatConfig.load_or_create(logdir, request)
+        assert resumed.workspace == workspace
+        assert not resumed.stream
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_chat_config_save_preserves_formatting(tmp_path: Path):
     """Test that saving a config preserves TOML comments and formatting."""
     config_path = tmp_path / "config.toml"
@@ -161,7 +208,7 @@ def test_chat_config_save_roundtrip(tmp_path: Path):
 
     # Verify file is valid TOML
     config_path = tmp_path / "config.toml"
-    with open(config_path) as f:
+    with open(config_path, encoding="utf-8") as f:
         data = tomlkit.load(f).unwrap()
     assert data["chat"]["model"] == "test/model"
     assert data["chat"]["stream"] is False
@@ -230,3 +277,192 @@ def test_chat_config_unknown_chat_key_raises_value_error(tmp_path: Path):
     data["chat"]["foobar"] = 1
     with pytest.raises(ValueError, match="Unknown keys in chat config"):
         ChatConfig.from_dict(data)
+
+
+def test_chat_config_from_logdir_unknown_chat_key_ignored(tmp_path: Path):
+    """Unknown [chat] keys on disk are dropped with a warning, not fatal.
+
+    A config written by a newer gptme (or containing a typo) must not make an
+    existing conversation unreadable: ``from_logdir`` is used by resume and by
+    conversation listing, which do not all catch ValueError.
+    """
+    (tmp_path / "config.toml").write_text(
+        '[chat]\nfoobar = 1\nworkspace = "."\nmodel = "test-model"\n',
+        encoding="utf-8",
+    )
+
+    loaded = ChatConfig.from_logdir(tmp_path, create_workspace=False)
+
+    assert loaded.model == "test-model"
+    assert loaded._logdir == tmp_path
+
+
+def test_chat_config_save_keeps_unknown_saved_chat_keys(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[chat]\nmodel = "test-model"\ntemperature = 0.5\n'
+        '# Written by a newer version\nfuture_key = { mode = "custom" }\n',
+        encoding="utf-8",
+    )
+    config = ChatConfig.from_logdir(tmp_path, create_workspace=False)
+    assert config.temperature == 0.5
+    dc_replace(config, model="new-model", temperature=None).save()
+
+    saved = path.read_text(encoding="utf-8")
+    assert '# Written by a newer version\nfuture_key = { mode = "custom" }' in saved
+    updated = ChatConfig.from_logdir(tmp_path, create_workspace=False)
+    assert updated.model == "new-model"
+    assert updated.temperature is None
+
+
+def test_chat_config_agent_profile_roundtrip(tmp_path: Path):
+    """agent_profile survives a save/load round-trip under [chat]."""
+    config = ChatConfig(_logdir=tmp_path, agent_profile="explorer")
+    config.save()
+
+    loaded = ChatConfig.from_logdir(tmp_path)
+    assert loaded.agent_profile == "explorer"
+    assert loaded.to_dict()["chat"]["agent_profile"] == "explorer"
+
+
+def test_chat_config_agent_profile_absent_by_default(tmp_path: Path):
+    """No profile set → the key is omitted from the saved config."""
+    config = ChatConfig(_logdir=tmp_path)
+    config.save()
+
+    assert "agent_profile" not in config.to_dict()["chat"]
+    assert ChatConfig.from_logdir(tmp_path).agent_profile is None
+
+
+def test_chat_config_load_or_create_agent_profile_precedence(tmp_path: Path):
+    """Explicit CLI profile overrides and persists; an omitted one preserves."""
+    # New conversation: CLI profile is stored.
+    created = ChatConfig.load_or_create(
+        tmp_path, ChatConfig(agent_profile="explorer")
+    ).save()
+    assert created.agent_profile == "explorer"
+
+    # Resume with a different explicit profile: it wins.
+    overridden = ChatConfig.load_or_create(
+        tmp_path, ChatConfig(agent_profile="researcher")
+    ).save()
+    assert overridden.agent_profile == "researcher"
+
+    # Resume without a profile: the persisted value is preserved, not cleared.
+    preserved = ChatConfig.load_or_create(tmp_path, ChatConfig()).save()
+    assert preserved.agent_profile == "researcher"
+    assert ChatConfig.from_logdir(tmp_path).agent_profile == "researcher"
+
+
+def test_chat_config_agent_profile_from_dict_validation(tmp_path: Path):
+    """A non-string agent_profile in from_dict raises ValueError."""
+    config = ChatConfig(_logdir=tmp_path)
+    data = config.to_dict()
+    data["chat"]["agent_profile"] = {"nested": "dict"}
+    with pytest.raises(ValueError, match="chat.agent_profile must be a string"):
+        ChatConfig.from_dict(data)
+
+
+def test_chat_config_name_from_dict_validation(tmp_path: Path):
+    """Non-string name in from_dict raises ValueError.
+
+    A non-string name (e.g. int or dict) must be rejected at the API boundary.
+    Otherwise it is saved and later causes conversation search to 500 for every
+    caller when code does ``conv.name.lower()``.
+    """
+
+    def fresh():
+        config = ChatConfig(_logdir=tmp_path)
+        return config.to_dict()
+
+    data = fresh()
+    data["chat"]["name"] = 123
+    with pytest.raises(ValueError, match="chat.name must be a string"):
+        ChatConfig.from_dict(data)
+
+    data = fresh()
+    data["chat"]["name"] = {"bad": "object"}
+    with pytest.raises(ValueError, match="chat.name must be a string"):
+        ChatConfig.from_dict(data)
+
+    # Valid values still work
+    data = fresh()
+    data["chat"]["name"] = "valid name"
+    cfg = ChatConfig.from_dict(data)
+    assert cfg.name == "valid name"
+
+    data = fresh()
+    data["chat"]["name"] = None
+    cfg = ChatConfig.from_dict(data)
+    assert cfg.name is None
+
+
+def test_chat_config_name_load_degrades_non_string(tmp_path: Path):
+    """Non-string name in a saved config is degraded on load so the conversation remains readable.
+
+    from_logdir uses tolerate_malformed_env=True; a poisoned name must not raise,
+    allowing the chat to be opened and then repaired.
+    """
+    logdir = tmp_path / "conv"
+    logdir.mkdir()
+    # Write a config with a non-string name (TOML can represent integers)
+    (logdir / "config.toml").write_text("[chat]\nname = 123\n")
+    cfg = ChatConfig.from_logdir(logdir)
+    assert cfg.name is None  # degraded to default
+    # And the conversation is still loadable
+    assert cfg.workspace is not None
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("tools", "shell"),
+        ("tools", [1, 2]),
+        ("model", 5),
+        ("name", 5),
+        ("stream", "yes"),
+        ("interactive", "no"),
+        ("no_confirm", "x"),
+    ],
+)
+def test_from_dict_rejects_wrong_scalar_types(key, value):
+    """Wrong-typed scalars raise ValueError at the boundary (not later crashes)."""
+    with pytest.raises(ValueError, match=f"chat.{key}"):
+        ChatConfig.from_dict({"chat": {key: value}}, create_workspace=False)
+
+
+@pytest.mark.parametrize("key", ["tools", "model"])
+def test_saved_wrong_type_is_dropped_and_degraded(tmp_path, key):
+    """A hand-edited config.toml with tools = "shell" / model = 5 loads degraded,
+    without the bad value (tools used to become the characters s,h,e,l,l)."""
+    (tmp_path / "config.toml").write_text(
+        "[chat]\n" + ('tools = "shell"\n' if key == "tools" else "model = 5\n")
+    )
+    config = ChatConfig.load_or_create(tmp_path)
+    assert getattr(config, key) is None
+    assert config._degraded
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"this is = = not toml",
+        b'[chat]\nmodel = "unterminated\n',
+        b"\xff\xfe[chat]\nmodel = 'x'\n",
+    ],
+    ids=["bad-syntax", "unterminated-string", "not-utf8"],
+)
+def test_unreadable_config_save_names_the_file(tmp_path, raw):
+    """Resume on a config.toml that cannot be parsed must name the file, not
+    report the internal 'ChatConfig has no logdir set' invariant."""
+    (tmp_path / "config.toml").write_bytes(raw)
+    config = ChatConfig.load_or_create(tmp_path)
+    with pytest.raises(ValueError, match=r"could not read .*config\.toml"):
+        config.save()
+    assert "_load_failure" not in config.to_dict().get("chat", {})
+    assert (tmp_path / "config.toml").read_bytes() == raw
+
+
+def test_readable_config_has_no_load_failure(tmp_path):
+    (tmp_path / "config.toml").write_text('[chat]\nmodel = "x"\n')
+    assert ChatConfig.load_or_create(tmp_path)._load_failure is None

@@ -4,33 +4,28 @@ Tools to reduce a log to a smaller size.
 Typically used when the log exceeds a token limit and needs to be shortened.
 """
 
-import hashlib
-import json
 import logging
 import re
-import threading
 from collections.abc import Generator
 from typing import Literal
 
 from ..codeblock import Codeblock
-from ..llm.models import get_default_model, get_model
 from ..message import Message, len_tokens
 from . import console
+from .tokens import tokenizer_loaded
 
 logger = logging.getLogger(__name__)
 
-# In-process cache for proactive_summarize_log summaries.
-# Key: SHA-256 of (model, role+content of each message to be summarized).
-# Prevents repeated LLM summarize calls when prepare_messages is invoked on the
-# same stored log across consecutive turns (which breaks prompt-cache stability).
-# Capped to avoid unbounded growth in long-lived processes (servers, daemons).
-# Message is a frozen dataclass so sharing the cached instance by reference is safe.
-_PROACTIVE_SUMMARIZE_CACHE_MAX = 256
-_proactive_summarize_cache: dict[str, "Message"] = {}
-_proactive_summarize_cache_lock = threading.Lock()
-# Per-key coordination: at most one thread calls the LLM for a given key;
-# concurrent callers block on the in-flight Event and adopt the stored result.
-_proactive_summarize_cache_pending: dict[str, threading.Event] = {}
+
+class ContextLimitError(ValueError):
+    """No usable conversational input fits within the model context budget."""
+
+
+_NO_USABLE_INPUT_MESSAGE = (
+    "Context limiting removed all conversational input and no user "
+    "request fits alongside the system instructions. Shorten the "
+    "request or system prompt, or select a larger-context model."
+)
 
 
 def message_contains_tool_use(msg: Message) -> bool:
@@ -62,6 +57,8 @@ def reduce_log(
     _truncations: int = 0,
 ) -> Generator[Message, None, None]:
     """Reduces log until it is below `limit` tokens by continually summarizing the longest messages until below the limit."""
+    from ..llm.models import get_default_model, get_model
+
     # get the token limit
     model = get_default_model() or get_model("gpt-4")
     if limit is None:
@@ -87,56 +84,101 @@ def reduce_log(
             f" limit ~{int(limit) // 1000}k), reducing..."
         )
 
+    # Each pass truncates at most one message. Token counts, the tool-use
+    # classification and the "cannot be truncated" verdicts are all properties
+    # of one message's content, so they are computed once and only refreshed for
+    # the message a pass changed, instead of rescanning the whole log per pass.
+    log = list(log)
+    counts: list[int] = []
+    exhausted: set[int] = set()
+
+    def recount() -> bool:
+        """Recount every message on one basis; True if any count changed.
+
+        A tokenizer that finishes downloading mid-call switches ``len_tokens``
+        from estimates to real counts. Cached counts and "cannot be reduced"
+        verdicts from before the switch are then stale, so they are dropped.
+        """
+        nonlocal counts, tokens
+        fresh = [len_tokens(m.content, model.model) for m in log]
+        changed = fresh != counts
+        counts, tokens = fresh, sum(fresh)
+        if changed:
+            exhausted.clear()
+        return changed
+
+    recount()
     # Filter out pinned messages and assistant tool-call messages. Tool-call
     # messages must remain parseable so paired tool results keep their anchor.
-    non_pinned = [
-        (i, m)
-        for i, m in enumerate(log)
-        if not m.pinned and not message_contains_tool_use(m)
-    ]
-    if not non_pinned:
-        logger.warning(
-            "Cannot reduce log: all messages are pinned or protected tool calls"
-        )
-        if _initial_tokens is not None:
-            blocks_str = f", truncated {_truncations} block(s)" if _truncations else ""
-            console.log(
-                "[context] Could not reduce log further: all remaining messages "
-                f"are pinned or protected tool calls ({tokens // 1000}k tokens "
-                f"still exceeds limit ~{int(limit) // 1000}k{blocks_str})"
+    protected = [m.pinned or message_contains_tool_use(m) for m in log]
+
+    while True:
+        eligible = [i for i, is_protected in enumerate(protected) if not is_protected]
+        if not eligible:
+            logger.warning(
+                "Cannot reduce log: all messages are pinned or protected tool calls"
             )
-        yield from log
-        return
+            if _initial_tokens is not None:
+                blocks_str = (
+                    f", truncated {_truncations} block(s)" if _truncations else ""
+                )
+                console.log(
+                    "[context] Could not reduce log further: all remaining messages "
+                    f"are pinned or protected tool calls ({tokens // 1000}k tokens "
+                    f"still exceeds limit ~{int(limit) // 1000}k{blocks_str})"
+                )
+            yield from log
+            return
 
-    i, longest_msg = max(
-        non_pinned,
-        key=lambda t: len_tokens(t[1].content, model.model),
-    )
+        # Try shorter candidates when the longest message cannot be reduced. Keep
+        # reasoning intact, matching compaction's protected inline reasoning tags.
+        for i in sorted(eligible, key=counts.__getitem__, reverse=True):
+            if i in exhausted:
+                continue
+            candidate = log[i]
+            if candidate.role == "assistant" and any(
+                marker in candidate.content
+                for marker in ("<!-- think-sig:", "<think>", "<thinking>")
+            ):
+                exhausted.add(i)
+                continue
+            truncated = truncate_msg(candidate)
+            if truncated is not None:
+                new_count = len_tokens(truncated.content, model.model)
+                if new_count < counts[i]:
+                    tokens += new_count - counts[i]
+                    counts[i] = new_count
+                    log[i] = truncated
+                    protected[i] = message_contains_tool_use(truncated)
+                    exhausted.discard(i)
+                    _truncations += 1
+                    break
+            exhausted.add(i)
 
-    # attempt to truncate the longest message
-    truncated = truncate_msg(longest_msg)
+        if tokens <= limit:
+            # Confirm on one counting basis before declaring success; the
+            # recursive version recounted on every pass.
+            recount()
+        elif prev_len == tokens and recount():
+            # Stalled, but the counts changed under us: earlier verdicts were
+            # made on a stale basis. Retry unless the log now fits.
+            prev_len = None
+            if tokens > limit:
+                continue
+        if tokens <= limit:
+            if _initial_tokens is not None:
+                saved = _initial_tokens - tokens
+                blocks_str = (
+                    f", truncated {_truncations} block(s)" if _truncations else ""
+                )
+                console.log(
+                    f"[context] Reduced log by ~{saved // 1000}k tokens"
+                    f" ({_initial_tokens // 1000}k → {tokens // 1000}k){blocks_str}"
+                )
+            yield from log
+            return
 
-    # if unchanged after truncate, attempt summarize
-    if truncated:
-        summary_msg = truncated
-        _truncations += 1
-    else:
-        summary_msg = longest_msg
-
-    log = log[:i] + [summary_msg] + log[i + 1 :]
-
-    tokens = len_tokens(log, model.model)
-    if tokens <= limit:
-        if _initial_tokens is not None:
-            saved = _initial_tokens - tokens
-            blocks_str = f", truncated {_truncations} block(s)" if _truncations else ""
-            console.log(
-                f"[context] Reduced log by ~{saved // 1000}k tokens"
-                f" ({_initial_tokens // 1000}k → {tokens // 1000}k){blocks_str}"
-            )
-        yield from log
-    else:
-        # recurse until we are below the limit
+        # keep going until we are below the limit
         # but if prev_len == tokens, we are not making progress, so just return the log as-is
         if prev_len == tokens:
             logger.warning("Not making progress, returning log as-is")
@@ -149,14 +191,8 @@ def reduce_log(
                     f" still exceeds limit ~{int(limit) // 1000}k{blocks_str})"
                 )
             yield from log
-        else:
-            yield from reduce_log(
-                log,
-                limit,
-                prev_len=tokens,
-                _initial_tokens=_initial_tokens,
-                _truncations=_truncations,
-            )
+            return
+        prev_len = tokens
 
 
 def truncate_msg(msg: Message, lines_pre=10, lines_post=10) -> Message | None:
@@ -186,7 +222,8 @@ def truncate_msg(msg: Message, lines_pre=10, lines_post=10) -> Message | None:
         # truncate the middle part of the codeblock, keeping the first and last n lines
         lines = codeblock.content.split("\n")
         if len(lines) > lines_pre + lines_post + 1:
-            content = "\n".join([*lines[:lines_pre], "[...]", *lines[-lines_post:]])
+            tail = lines[-lines_post:] if lines_post else []
+            content = "\n".join([*lines[:lines_pre], "[...]", *tail])
         else:
             logger.warning("Not enough lines in codeblock to truncate")
             continue
@@ -295,259 +332,12 @@ def _truncate_details_blocks(
             lines.pop()
 
         if len(lines) > lines_pre + lines_post + 1:
-            truncated_body = "\n".join(
-                [*lines[:lines_pre], "[...]", *lines[-lines_post:]]
-            )
+            tail = lines[-lines_post:] if lines_post else []
+            truncated_body = "\n".join([*lines[:lines_pre], "[...]", *tail])
             replacement = f"{header}\n{truncated_body}\n{footer}"
             content = content[:block_start] + replacement + content[block_end:]
 
     return content
-
-
-def proactive_summarize_log(
-    log: list[Message],
-    threshold: float | None = None,
-    recent_keep: int = 6,
-) -> list[Message]:
-    """
-    Proactively summarize older conversation turns when approaching the context limit.
-
-    Triggered when token usage exceeds ``threshold`` fraction of the active model's
-    context (e.g. 0.8 = 80 %).  Enable via the ``GPTME_AUTO_SUMMARIZE_THRESHOLD``
-    env var, e.g.::
-
-        export GPTME_AUTO_SUMMARIZE_THRESHOLD=0.8
-
-    Or pass ``threshold`` directly for programmatic use.  When ``threshold`` is 0
-    or ``GPTME_AUTO_SUMMARIZE_THRESHOLD`` is unset, this function is a no-op.
-
-    What is preserved (never summarized):
-    - Initial system messages (the prompt header block at the start of the log).
-    - The most recent ``recent_keep`` non-system turns and any system messages
-      interleaved with them.
-    - Pinned messages in the preserved sections.
-
-    What gets summarized:
-    - The "middle" section between the initial system block and the recent tail.
-      A single summary ``system`` message replaces it.
-
-    Returns:
-        A (possibly shorter) list of messages.  Returns the original log unchanged
-        when the threshold is not exceeded or when there is nothing to summarize.
-    """
-    import os
-
-    if threshold is None:
-        env_val = os.environ.get("GPTME_AUTO_SUMMARIZE_THRESHOLD")
-        if not env_val:
-            return log
-        try:
-            threshold = float(env_val)
-        except ValueError:
-            logger.warning(
-                "Invalid GPTME_AUTO_SUMMARIZE_THRESHOLD value: %s (expected float 0–1)",
-                env_val,
-            )
-            return log
-
-    if threshold <= 0:
-        return log
-
-    model = get_default_model() or get_model("gpt-4")
-    limit = threshold * model.context
-    tokens = len_tokens(log, model=model.model)
-
-    if tokens <= limit:
-        return log
-
-    # Collect initial system messages — the always-kept prompt header.
-    initial_system: list[Message] = []
-    for msg in log:
-        if msg.role != "system":
-            break
-        initial_system.append(msg)
-
-    rest = log[len(initial_system) :]
-    if not rest:
-        return log
-
-    # Walk backwards to collect the recent tail: the last `recent_keep`
-    # non-system turns plus any system messages adjacent to them.
-    recent: list[Message] = []
-    non_system_count = 0
-    for msg in reversed(rest):
-        recent.insert(0, msg)
-        if msg.role != "system":
-            non_system_count += 1
-        if non_system_count >= recent_keep:
-            break
-
-    # Middle = everything between the initial system block and the recent tail.
-    middle = rest[: len(rest) - len(recent)]
-    if not middle:
-        return log
-
-    # Guard: push the cut backward until no tool-call/result pair straddles the boundary.
-    # An assistant message with a tool call must stay together with its tool result
-    # (the immediately-following system message).  A system message at the head of
-    # `recent` whose anchor (nearest preceding non-system message) is still in `middle`
-    # would become orphaned — so we absorb it into `recent` until the boundary is safe.
-    while middle and (
-        message_contains_tool_use(middle[-1]) or (recent and recent[0].role == "system")
-    ):
-        recent.insert(0, middle.pop())
-        if not middle:
-            break
-
-    if not middle:
-        return log
-
-    # Separate pinned messages from the middle block — they must never be compressed.
-    # When a pinned assistant message contains a tool use, its immediately following
-    # system message is the tool result and must be preserved with it — otherwise the
-    # result log contains a tool-use without its matching result, which provider APIs
-    # reject.  We therefore walk the middle list and pull the paired result alongside
-    # any pinned tool-use message.
-    pinned_middle: list[Message] = []
-    summarize_middle: list[Message] = []
-    i = 0
-    while i < len(middle):
-        m = middle[i]
-        if m.pinned:
-            pinned_middle.append(m)
-            if message_contains_tool_use(m):
-                # Pull ALL consecutive system messages (tool results) so we don't
-                # orphan any result from a multi-result tool call.
-                while i + 1 < len(middle) and middle[i + 1].role == "system":
-                    i += 1
-                    pinned_middle.append(middle[i])
-        else:
-            if message_contains_tool_use(m):
-                # Scan ALL consecutive system messages (tool results) following
-                # this anchor.  If ANY is pinned the entire chain must travel to
-                # pinned_middle — a pinned result requires its anchor and all
-                # sibling results before it; separating them causes provider
-                # validation errors (tool-use with missing or partial results).
-                j = i + 1
-                while j < len(middle) and middle[j].role == "system":
-                    j += 1
-                result_msgs = middle[i + 1 : j]
-                if any(r.pinned for r in result_msgs):
-                    pinned_middle.append(m)
-                    pinned_middle.extend(result_msgs)
-                    i = j - 1  # outer i += 1 will advance past all results
-                else:
-                    summarize_middle.append(m)
-            else:
-                summarize_middle.append(m)
-        i += 1
-    if not summarize_middle:
-        return log
-
-    # Lazy import avoids circular dependency at module load time.
-    from ..llm import summarize as _llm_summarize  # fmt: skip
-
-    # Build a cache key from the model identity (name + provider) and the content
-    # of messages to summarize. Including provider prevents cross-provider cache
-    # collisions when two providers expose a model with the same name but produce
-    # different summaries (different endpoints, defaults, or prompting behaviour).
-    # model.context (context-window size) is intentionally excluded: it controls
-    # when summarization fires, not what summary the model produces, so two calls
-    # with the same model+provider+messages but different context windows are safe
-    # to share a cached summary.
-    key_parts = [model.model, model.provider] + [
-        [m.role, m.content] for m in summarize_middle
-    ]
-    # Use json.dumps for unambiguous serialization: a NUL-delimited join would
-    # map distinct message sequences containing NUL to the same byte string.
-    cache_key = hashlib.sha256(
-        json.dumps(key_parts, ensure_ascii=False).encode()
-    ).hexdigest()
-
-    # Optimistic lock-free read (CPython dict.get is GIL-atomic).
-    summary_msg = _proactive_summarize_cache.get(cache_key)
-    if summary_msg is not None:
-        logger.debug(
-            "Proactive summarize cache hit: %d middle messages → reusing summary",
-            len(summarize_middle),
-        )
-    else:
-        # Coordinate concurrent identical requests: only one thread calls the LLM;
-        # all others wait and adopt the stored result.  This eliminates the eviction
-        # race in the old winner-adoption pattern: the result is in the cache and
-        # the Event is set atomically under the lock, so waiters always find it.
-        compute_event = None
-        while summary_msg is None and compute_event is None:
-            with _proactive_summarize_cache_lock:
-                summary_msg = _proactive_summarize_cache.get(cache_key)
-                if summary_msg is not None:
-                    break
-                in_progress = _proactive_summarize_cache_pending.get(cache_key)
-                if in_progress is None:
-                    # Claim this key; we will compute and store the result.
-                    compute_event = threading.Event()
-                    _proactive_summarize_cache_pending[cache_key] = compute_event
-                    break
-            # Another thread claimed the key; wait outside the lock.
-            in_progress.wait(timeout=120)
-            # After the Event fires, loop back to read the result from the cache.
-
-        if summary_msg is not None:
-            logger.debug(
-                "Proactive summarize cache hit: %d middle messages → reusing summary",
-                len(summarize_middle),
-            )
-        else:
-            assert compute_event is not None
-            logger.info(
-                "Proactive summarize triggered: %dk tokens (threshold %d%% of %dk context)"
-                " — summarizing %d middle messages (%d pinned preserved)",
-                tokens // 1000,
-                int(threshold * 100),
-                model.context // 1000,
-                len(summarize_middle),
-                len(pinned_middle),
-            )
-            console.log(
-                f"[context] Approaching context limit ({tokens // 1000}k / {int(limit) // 1000}k),"
-                f" summarizing {len(summarize_middle)} older messages..."
-            )
-            try:
-                summary_msg = _llm_summarize(summarize_middle)
-            except Exception:
-                logger.warning(
-                    "Proactive summarize failed; falling back to unreduced log",
-                    exc_info=True,
-                )
-                summary_msg = None
-            finally:
-                # Release the claim in `finally` so a BaseException (KeyboardInterrupt
-                # from a Ctrl+C mid-generation, SystemExit) also clears it. Otherwise
-                # the pending entry outlives this thread and every waiter loops on
-                # `wait(timeout=120)` forever, never seeing the key released.
-                with _proactive_summarize_cache_lock:
-                    if summary_msg is not None:
-                        if (
-                            len(_proactive_summarize_cache)
-                            >= _PROACTIVE_SUMMARIZE_CACHE_MAX
-                        ):
-                            _proactive_summarize_cache.pop(
-                                next(iter(_proactive_summarize_cache))
-                            )
-                        _proactive_summarize_cache[cache_key] = summary_msg
-                    _proactive_summarize_cache_pending.pop(cache_key, None)
-                    compute_event.set()
-            if summary_msg is None:
-                return log
-
-    result = initial_system + [summary_msg] + pinned_middle + recent
-    new_tokens = len_tokens(result, model=model.model)
-    saved = tokens - new_tokens
-    console.log(
-        f"[context] Proactive summarize complete:"
-        f" {tokens // 1000}k → {new_tokens // 1000}k tokens (saved ~{saved // 1000}k)"
-    )
-    return result
 
 
 def _drop_orphaned_tool_pairs(
@@ -621,14 +411,34 @@ def _drop_orphaned_tool_pairs(
     return [m for m in pruned if id(m) in kept_ids]
 
 
+# Tail tokens ``limit_log`` keeps even when pinned messages exceed the input limit.
+_MIN_TAIL_TOKENS = 1000
+
+
+def _utf8_bound(msgs: list[Message]) -> int:
+    """Upper bound on ``len_tokens(msgs)`` that needs no tokenizer.
+
+    ``len_tokens`` counts message content with a tiktoken byte-level BPE
+    encoding (every token covers at least one byte) or, without a tokenizer,
+    approximates ``len(content) // 4``; both are at most the UTF-8 byte length.
+    Strict encoding matches ``len_tokens``, which also raises on lone surrogates.
+    """
+    return sum(len(m.content.encode("utf-8")) for m in msgs)
+
+
 def limit_log(log: list[Message]) -> list[Message]:
     """
     Picks messages until the total number of tokens exceeds limit,
     then removes the last message to get below the limit.
     Will always pick the first few system messages and any pinned messages.
     """
+    from ..llm.models import get_default_model
+    from .context_budget import get_request_input_limit
+
     model = get_default_model()
     assert model, "No model loaded"
+    context = model.context
+    input_limit = get_request_input_limit(model)
 
     # Always pick the first system messages
     initial_system_msgs = []
@@ -659,23 +469,57 @@ def limit_log(log: list[Message]) -> list[Message]:
                         break
     extra_pinned = [m for m in log_tail if id(m) in extra_pinned_ids]
 
-    # Reserve budget for always-included messages.
-    always_tokens = len_tokens(initial_system_msgs + extra_pinned, model.model)
-    tail_budget = max(0, model.context - always_tokens)
+    # Reserve budget for always-included messages and the model's output.
+    def _tail_budget(always_tokens: int) -> int:
+        # When the always-included messages use up the input limit (a large
+        # system prompt on a small window), the tail still gets a small share
+        # so the model sees the latest step. The share is at most the limit's
+        # headroom and at most half of what is left, so output keeps room too.
+        room = max(0, context - always_tokens)
+        return max(input_limit - always_tokens, min(_MIN_TAIL_TOKENS, room // 2))
+
+    # Loading the tokenizer costs ~150 ms, which would otherwise sit on the
+    # critical path of the first request. The byte bound (see _utf8_bound) is
+    # used only to *prove* that a candidate fits; when it cannot, we count
+    # exactly against the exact budget, so the selection is identical to
+    # counting every time. The count is a running sum: recounting the whole
+    # tail for each message is quadratic in long conversations.
+    always_msgs = initial_system_msgs + extra_pinned
+    # Lower bound on the tail budget: real always-tokens <= always-bytes.
+    tail_budget_lb = _tail_budget(_utf8_bound(always_msgs))
+    tail_budget: int | None = None
 
     # Pick the non-pinned messages in latest-first order within the remaining budget.
-    msgs = []
+    msgs: list[Message] = []
+    msgs_bytes = 0
+    msgs_tokens = 0  # kept once msgs_bytes no longer proves a fit
+    exact = False  # whether msgs_tokens is free of estimates
     for msg in reversed(log_tail):
         if id(msg) in extra_pinned_ids:
             continue  # already included
         msgs.append(msg)
-        if len_tokens(msgs, model.model) > tail_budget:
+        msgs_bytes += _utf8_bound([msg])
+        if msgs_bytes <= tail_budget_lb:
+            continue  # tokens <= bytes <= lower bound of the budget
+        if tail_budget is None:
+            exact = tokenizer_loaded(model.model)
+            tail_budget = _tail_budget(len_tokens(always_msgs, model.model))
+            msgs_tokens = len_tokens(msgs, model.model)
+        else:
+            msgs_tokens += len_tokens(msg, model.model)
+        if not exact and tokenizer_loaded(model.model):
+            # The tokenizer arrived after counting began, maybe loaded by another
+            # thread, so earlier counts may be estimates. Those can be far too
+            # low; count again.
+            exact = True
+            tail_budget = _tail_budget(len_tokens(always_msgs, model.model))
+            msgs_tokens = len_tokens(msgs, model.model)
+        if msgs_tokens > tail_budget:
+            # Remove the message that put us over the limit. It is only ever
+            # more than one after such a recount.
+            while msgs and msgs_tokens > tail_budget:
+                msgs_tokens -= len_tokens(msgs.pop(), model.model)
             break
-
-    # Remove the message that put us over the limit
-    if len_tokens(msgs, model.model) > tail_budget:
-        # skip the last message
-        msgs.pop()
 
     # Reconstruct in original log order, preserving initial + pinned + tail selection.
     kept_ids = (
@@ -715,5 +559,36 @@ def limit_log(log: list[Message]) -> list[Message]:
     # matching function_call_outputs.  _drop_orphaned_tool_pairs handles
     # both directions (and is idempotent with pass 1 for call_id messages).
     result = _drop_orphaned_tool_pairs(log, result)
+
+    # An oversized trailing tool result can stop tail selection before any
+    # conversational message fits. Orphan cleanup then leaves only system
+    # instructions, which become an empty input on the Responses API. Recover
+    # a real user request, never a synthetic prompt or an incomplete tool call.
+    if not any(m.role != "system" for m in result):
+        has_user_request = False
+        for msg in reversed(log_tail):
+            if msg.role != "user":
+                continue
+            has_user_request = True
+            if "compaction_checkpoint_view" in (msg.metadata or {}):
+                continue
+            # The request itself may use the output reserve: a short reply
+            # beats no request at all.
+            if len_tokens([*result, msg], model.model) <= model.context:
+                kept_ids = {id(m) for m in result} | {id(msg)}
+                logger.warning(
+                    "Context limiting dropped the conversation tail; preserving "
+                    "the latest user request without the oversized tool output"
+                )
+                return [m for m in log if id(m) in kept_ids]
+            # Never substitute an older request for a newer one that cannot fit.
+            raise ContextLimitError(_NO_USABLE_INPUT_MESSAGE)
+
+        # A user request was present but none is usable (for example, the log
+        # keeps only an internal compaction view next to an oversized tool
+        # result). Returning system instructions alone would again produce
+        # empty Responses input, so fail here instead of returning them.
+        if has_user_request:
+            raise ContextLimitError(_NO_USABLE_INPUT_MESSAGE)
 
     return result

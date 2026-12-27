@@ -101,6 +101,55 @@ def test_tokens_count(tmp_path):
     assert result.exit_code == 1
     assert "No text provided" in result.output
 
+    # Unknown model → warning emitted on stderr (count still succeeds on stdout).
+    result = runner.invoke(
+        main, ["tokens", "count", "--model", "claude-3-5-sonnet", "hello"]
+    )
+    assert result.exit_code == 0
+    assert "Token count" in result.stdout
+    assert "No native tokenizer" in result.stderr
+    assert "count is an estimate" in result.stderr
+    assert "cl100k_base" not in result.stderr
+
+    # Known model → no warning emitted.
+    result = runner.invoke(main, ["tokens", "count", "--model", "gpt-4o", "hello"])
+    assert result.exit_code == 0
+    assert "Token count" in result.stdout
+    assert result.stderr == ""
+
+    # Routed OpenAI model names retain native tokenizer detection.
+    result = runner.invoke(
+        main,
+        [
+            "tokens",
+            "count",
+            "--model",
+            "requesty/openai/gpt-4o-mini",
+            "hello",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "Token count" in result.stdout
+    assert result.stderr == ""
+
+    # A custom model merely containing a known model name remains unknown.
+    result = runner.invoke(
+        main, ["tokens", "count", "--model", "local/gpt-4o-gguf", "hello"]
+    )
+    assert result.exit_code == 0
+    assert "Token count" in result.stdout
+    assert "No native tokenizer" in result.stderr
+
+    # Both --file and text argument provided → file takes precedence + warning.
+    tmp_file2 = Path(tmp_path) / "file2.txt"
+    tmp_file2.write_text("from file")
+    result = runner.invoke(
+        main, ["tokens", "count", "-f", str(tmp_file2), "text arg ignored"]
+    )
+    assert result.exit_code == 0
+    assert "Token count" in result.stdout
+    assert "text argument ignored" in result.stderr
+
 
 def test_chats_list(tmp_path, mocker):
     """Test the chats list command."""
@@ -281,12 +330,84 @@ def test_chats_search_matches_and_context_options(tmp_path, monkeypatch, mocker)
     )
 
     assert result.exit_code == 0, result.output
-    assert "Match 1 (message 0, user):" in result.output
-    assert "Match 2 (message 1, assistant):" in result.output
+    assert "Match 1 (message 1, user):" in result.output
+    assert "Match 2 (message 2, assistant):" in result.output
     assert "1| before" in result.output
     assert "2| **needle** first" in result.output
     assert "1| one" in result.output
     assert "2| **needle** second" in result.output
+
+
+def test_chats_search_scans_history_before_applying_limit(
+    tmp_path, monkeypatch, mocker
+):
+    """Search limits matching conversations, not the history scan."""
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path))
+    mocker.patch("gptme.cli.cmd_chats.get_tools", return_value=[SimpleNamespace()])
+    runner = CliRunner()
+
+    base = time.time() - 10_000
+    for index in range(12):
+        conv_id = f"2026-01-01-chat-{index:02d}"
+        conv_dir = tmp_path / conv_id
+        conv_dir.mkdir()
+        metadata = (
+            {
+                "model": "test-model",
+                "cost": 0.125,
+                "usage": {"input_tokens": 10, "output_tokens": 4},
+            }
+            if index == 1
+            else None
+        )
+        message: dict[str, object] = {
+            "role": "user",
+            "content": "history-needle" if index < 2 else "unmatched",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+        }
+        if metadata:
+            message["metadata"] = metadata
+        (conv_dir / "conversation.jsonl").write_text(json.dumps(message) + "\n")
+        # The two matching conversations are older than the ten unmatched ones.
+        os.utime(conv_dir / "conversation.jsonl", (base + index, base + index))
+
+    # Matching test output must remain excluded from native user history.
+    test_dir = tmp_path / "test-ignored-match"
+    test_dir.mkdir()
+    (test_dir / "conversation.jsonl").write_text(
+        json.dumps(
+            {
+                "role": "user",
+                "content": "history-needle",
+                "timestamp": "2026-01-01T00:00:00+00:00",
+            }
+        )
+        + "\n"
+    )
+    os.utime(test_dir / "conversation.jsonl", (base + 100, base + 100))
+
+    text_result = runner.invoke(
+        main, ["chats", "search", "history-needle", "--limit", "1"]
+    )
+    assert text_result.exit_code == 0, text_result.output
+    assert "2026-01-01-chat-01" in text_result.output
+    assert "2026-01-01-chat-00" not in text_result.output
+    assert "test-ignored-match" not in text_result.output
+    assert "Search results for 'history-needle' (showing 1):" in text_result.output
+    assert "(2 conversations, showing 1)" not in text_result.output
+
+    json_result = runner.invoke(
+        main, ["chats", "search", "history-needle", "--limit", "1", "--json"]
+    )
+    assert json_result.exit_code == 0, json_result.output
+    results = json.loads(json_result.output)
+    assert [result["id"] for result in results] == ["2026-01-01-chat-01"]
+    assert all(result["matches"] == 1 for result in results)
+    assert results[0]["model"] == "test-model"
+    assert results[0]["total_cost"] == 0.125
+    assert results[0]["total_input_tokens"] == 10
+    assert results[0]["total_output_tokens"] == 4
+    assert "test-ignored-match" not in json_result.output
 
 
 def test_chats_read_start_and_context_options(tmp_path, monkeypatch, mocker):
@@ -311,9 +432,9 @@ def test_chats_read_start_and_context_options(tmp_path, monkeypatch, mocker):
 
     assert result.exit_code == 0, result.output
     assert f"Reading conversation: {conv_id} ({conv_id})" in result.output
-    assert "1. User: first line..." in result.output
-    assert "2. Assistant: second line..." in result.output
-    assert "3. User: third line..." not in result.output
+    assert "1. User: first line" in result.output
+    assert "2. Assistant: second line" in result.output
+    assert "3. User: third line" not in result.output
 
 
 def test_context_index_and_retrieve(tmp_path):
@@ -354,6 +475,15 @@ def test_context_index_and_retrieve(tmp_path):
         )
 
 
+def _runner_separate_stderr() -> CliRunner:
+    # Click < 8.2 defaults to mix_stderr=True; Click 8.2 removed that kwarg
+    # and separates streams by default. Use try/except to handle both.
+    try:
+        return CliRunner(mix_stderr=False)  # type: ignore[call-arg]
+    except TypeError:
+        return CliRunner()
+
+
 def test_prompts_expand_ignores_disable_path_include(tmp_path, monkeypatch):
     """`prompts expand` should still show path expansion under disabled include env.
 
@@ -363,15 +493,253 @@ def test_prompts_expand_ignores_disable_path_include(tmp_path, monkeypatch):
     """
     runner = CliRunner()
     test_file = tmp_path / "hello.txt"
-    test_file.write_text("hello\n")
+    test_file.write_text("attached-content-marker\n")
 
     monkeypatch.setenv("GPTME_DISABLE_PATH_INCLUDE", "1")
-    result = runner.invoke(main, ["prompts", "expand", str(test_file)])
+    result = runner.invoke(main, ["prompts", "expand", f"@{test_file}"])
 
     assert result.exit_code == 0
-    assert "hello" in result.output
+    assert "attached-content-marker" in result.output
     assert str(test_file) in result.output
     assert os.environ["GPTME_DISABLE_PATH_INCLUDE"] == "1"
+
+
+def test_prompts_expand_warns_on_missing_path(tmp_path, monkeypatch):
+    """Missing explicit paths warn on stderr; stdout stays the unexpanded path."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+    missing = "/nonexistent/gptme-prompts-expand-missing.txt"
+
+    result = runner.invoke(main, ["prompts", "expand", missing])
+
+    assert result.exit_code == 0
+    assert f"warning: path not found, not expanded: {missing}" in result.stderr
+    assert missing in result.stdout
+    assert "warning:" not in result.stdout
+
+
+def test_prompts_expand_no_warning_for_existing_path(tmp_path, monkeypatch):
+    """Existing files expand on stdout and do not emit a missing-path warning."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+    test_file = tmp_path / "hello.txt"
+    test_file.write_text("attached-content-marker\n")
+
+    result = runner.invoke(main, ["prompts", "expand", f"@{test_file}"])
+
+    assert result.exit_code == 0
+    assert "warning:" not in result.stderr
+    assert "attached-content-marker" in result.stdout
+    assert str(test_file) in result.stdout
+
+
+def test_prompts_expand_warns_on_parent_relative_and_windows_paths(
+    tmp_path, monkeypatch
+):
+    """Whole-prompt parent-relative and Windows drive paths still warn."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+
+    parent = runner.invoke(
+        main, ["prompts", "expand", "../gptme-definitely-missing.txt"]
+    )
+    windows = runner.invoke(
+        main, ["prompts", "expand", "C:/gptme-definitely-missing.txt"]
+    )
+
+    assert parent.exit_code == 0
+    assert windows.exit_code == 0
+    assert "warning: path not found, not expanded: ../gptme-definitely-missing.txt" in (
+        parent.stderr
+    )
+    assert "warning: path not found, not expanded: C:/gptme-definitely-missing.txt" in (
+        windows.stderr
+    )
+    assert "warning:" not in parent.stdout
+    assert "warning:" not in windows.stdout
+
+
+def test_prompts_expand_skips_slash_commands(tmp_path, monkeypatch):
+    """Slash commands are not missing files — include_paths skips them too."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+
+    result = runner.invoke(main, ["prompts", "expand", "/shell"])
+
+    assert result.exit_code == 0
+    assert "warning:" not in result.stderr
+    assert "/shell" in result.stdout
+
+
+def test_prompts_expand_warns_on_single_component_missing_path(tmp_path, monkeypatch):
+    """Single-component absolute paths are files, not slash commands."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+    missing = "/nonexistent"
+
+    result = runner.invoke(main, ["prompts", "expand", missing])
+
+    assert result.exit_code == 0
+    assert f"warning: path not found, not expanded: {missing}" in result.stderr
+    assert missing in result.stdout
+    assert "warning:" not in result.stdout
+
+
+def test_prompts_expand_mixed_prompt_does_not_warn(tmp_path, monkeypatch):
+    """Heuristic mixed text stays silent even if a later token looks like a path."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+    first = "/tmp" if Path("/tmp").exists() else "/nonexistent-cmd-lookalike"
+    missing = "/nonexistent/gptme-prompts-expand-later.txt"
+
+    result = runner.invoke(main, ["prompts", "expand", first, missing])
+
+    assert result.exit_code == 0
+    assert "warning:" not in result.stderr
+    assert "warning:" not in result.stdout
+
+
+def test_prompts_expand_mixed_relative_path_no_warning(tmp_path, monkeypatch):
+    """Expand README; missing ./file.txt in the same sentence is not a warning."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "README.md").write_text("hello from readme\n")
+    runner = _runner_separate_stderr()
+
+    result = runner.invoke(
+        main,
+        ["prompts", "expand", "see @README.md about something about a ./file.txt"],
+    )
+
+    assert result.exit_code == 0
+    assert "warning:" not in result.stderr
+    assert "hello from readme" in result.stdout
+
+
+def test_prompts_expand_relative_to_other_path_no_warning(tmp_path, monkeypatch):
+    """./file.txt next to proj/README.md may be relative to proj, not cwd."""
+    monkeypatch.chdir(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "README.md").write_text("proj readme\n")
+    runner = _runner_separate_stderr()
+
+    result = runner.invoke(
+        main,
+        ["prompts", "expand", "see @proj/README.md about something about a ./file.txt"],
+    )
+
+    assert result.exit_code == 0
+    assert "warning:" not in result.stderr
+    assert "proj readme" in result.stdout
+
+
+def test_prompts_expand_plain_text_no_warning(tmp_path, monkeypatch):
+    """Bare words are not paths and must not warn."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+
+    result = runner.invoke(main, ["prompts", "expand", "hello"])
+
+    assert result.exit_code == 0
+    assert "warning:" not in result.stderr
+    assert "hello" in result.stdout
+
+
+def test_prompts_expand_warns_on_quoted_path_with_spaces(tmp_path, monkeypatch):
+    """A single Click argument with spaces is still one explicit path."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+    missing = str(tmp_path / "missing file.txt")
+
+    result = runner.invoke(main, ["prompts", "expand", missing])
+
+    assert result.exit_code == 0
+    assert f"warning: path not found, not expanded: {missing}" in result.stderr
+    assert missing in result.stdout
+    assert "warning:" not in result.stdout
+
+
+def test_prompts_expand_warns_on_relative_and_dotted_dir_spaced_paths(
+    tmp_path, monkeypatch
+):
+    """A dot from `./`, `../`, or a directory component is not prose."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+    dotted_dir = tmp_path / "v1.2"
+    dotted_dir.mkdir()
+
+    for missing in (
+        "./missing file.txt",
+        "../missing file.txt",
+        str(dotted_dir / "missing file.txt"),
+    ):
+        result = runner.invoke(main, ["prompts", "expand", missing])
+
+        assert result.exit_code == 0
+        assert f"warning: path not found, not expanded: {missing}" in result.stderr
+        assert "warning:" not in result.stdout
+
+
+def test_prompts_expand_no_warning_for_existing_path_with_trailing_punct(
+    tmp_path, monkeypatch
+):
+    """Trailing punctuation is stripped by path discovery; do not false-warn."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+    test_file = tmp_path / "hello.txt"
+    test_file.write_text("attached-content-marker\n")
+
+    result = runner.invoke(main, ["prompts", "expand", f"@{test_file}."])
+
+    assert result.exit_code == 0
+    assert "warning:" not in result.stderr
+    assert "attached-content-marker" in result.stdout
+
+
+def test_prompts_expand_quoted_mixed_prose_starting_with_path_no_warning(
+    tmp_path, monkeypatch
+):
+    """Quoted mixed prose that starts with a path prefix stays silent."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+
+    result = runner.invoke(
+        main, ["prompts", "expand", "./missing.txt is discussed here"]
+    )
+
+    assert result.exit_code == 0
+    assert "warning:" not in result.stderr
+    assert "warning:" not in result.stdout
+
+
+def test_prompts_expand_quoted_mixed_prose_with_dotted_dir_no_warning(
+    tmp_path, monkeypatch
+):
+    """A dot in a directory component still marks the first token as file-ish."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+    missing = f"{tmp_path}/v1.2/readme is discussed here"
+
+    result = runner.invoke(main, ["prompts", "expand", missing])
+
+    assert result.exit_code == 0
+    assert "warning:" not in result.stderr
+    assert "warning:" not in result.stdout
+
+
+def test_prompts_expand_warns_on_missing_path_with_trailing_punct(
+    tmp_path, monkeypatch
+):
+    """A missing explicit path still warns after trailing-punctuation strip."""
+    monkeypatch.chdir(tmp_path)
+    runner = _runner_separate_stderr()
+    missing = "/nonexistent/gptme-prompts-expand-missing.txt."
+
+    result = runner.invoke(main, ["prompts", "expand", missing])
+
+    assert result.exit_code == 0
+    assert f"warning: path not found, not expanded: {missing}" in result.stderr
+    assert "warning:" not in result.stdout
 
 
 def test_chats_send(tmp_path, monkeypatch):
@@ -482,10 +850,25 @@ def test_tools_info():
     assert result.exit_code != 0  # returns non-zero for not found tool
     assert "not found" in result.output
 
+    # Error message must only list tools whose dependencies are installed
+    from gptme.tools import get_available_tools as _get_available_tools
+
+    available_in_env = {t.name for t in _get_available_tools() if t.is_available}
+    listed_in_error = {
+        line.strip().lstrip("- ")
+        for line in result.output.splitlines()
+        if line.strip().startswith("- ")
+    }
+    assert listed_in_error.issubset(available_in_env), (
+        f"tools info error lists unavailable tools: {listed_in_error - available_in_env}"
+    )
+
     # Test JSON output (stable schema — instructions/examples always present)
     result = runner.invoke(main, ["tools", "info", "shell", "--json"])
     assert result.exit_code == 0
     data = json.loads(result.output)
+    assert data["instructions"]
+    assert "{%" not in data["instructions"]
     assert data["name"] == "shell"
     assert data["available"] is True
     assert "instructions" in data
@@ -495,6 +878,55 @@ def test_tools_info():
     assert isinstance(data["examples"], str)
     assert "is_mcp" in data
     assert isinstance(data["is_mcp"], bool)
+
+
+def test_tools_commands_survive_a_broken_plugin(monkeypatch: pytest.MonkeyPatch):
+    """A plugin that crashes on load is reported, and the built-in tools still show."""
+
+    def boom() -> None:
+        print("plugin noise")
+        raise RuntimeError("plugin startup exploded")
+
+    monkeypatch.setattr("gptme.init._init_plugins", boom)
+    runner_cls: Any = CliRunner
+    try:
+        runner = runner_cls(mix_stderr=False)
+    except TypeError:  # click >= 8.2 always keeps them apart
+        runner = runner_cls()
+
+    for args in (["list", "--langtags"], ["info", "shell"], ["list", "--json"]):
+        result = runner.invoke(main, ["tools", *args])
+        assert result.exit_code == 0, result.output
+        assert "shell" in result.stdout
+        assert "plugin noise" not in result.stdout
+        assert "plugin startup exploded" in result.stderr
+
+
+def test_tools_json_ignores_log_handlers_bound_to_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """A plugin warning logged to the real stdout must not precede the JSON."""
+    import logging
+    import sys
+
+    log = logging.getLogger("gptme.plugins")
+    monkeypatch.setattr("gptme.init._init_plugins", lambda: log.warning("blocked"))
+    handler = logging.StreamHandler(sys.stdout)
+    log.addHandler(handler)
+    try:
+        for args in (["list", "--json"], ["info", "shell", "--json"]):
+            main(["tools", *args], standalone_mode=False)
+            json.loads(capsys.readouterr().out)
+    finally:
+        log.removeHandler(handler)
+
+
+def test_tools_call_loads_plugins(monkeypatch: pytest.MonkeyPatch):
+    """``tools call`` reaches the plugin tools that ``tools list`` shows."""
+    calls: list[str] = []
+    monkeypatch.setattr("gptme.init._init_plugins", lambda: calls.append("plugins"))
+    CliRunner().invoke(main, ["tools", "call", "subagent", "nosuchfn"])
+    assert calls == ["plugins"]
 
 
 def test_tools_info_json_invalid_tool_stays_machine_readable():
@@ -510,6 +942,55 @@ def test_tools_info_json_invalid_tool_stays_machine_readable():
     assert data["tool"] == "nonexistent-tool"
     assert "not found" in data["error"]
     assert "shell" in data["available_tools"]
+
+    # available_tools must only contain tools whose deps are installed
+    from gptme.tools import get_available_tools as _get_available_tools
+
+    available_in_env = {t.name for t in _get_available_tools() if t.is_available}
+    assert set(data["available_tools"]).issubset(available_in_env), (
+        f"JSON available_tools contains unavailable tools: "
+        f"{set(data['available_tools']) - available_in_env}"
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["tools", "info", "nonexistent-tool"],
+        ["tools", "info", "nonexistent-tool", "--json"],
+        ["tools", "call", "nonexistent-tool", "fn"],
+    ],
+    ids=["info-text", "info-json", "call-text"],
+)
+def test_missing_tool_suggestions_exclude_unavailable(
+    monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    """Suggestions filter mixed discovery results regardless of host dependencies."""
+    discovered = [
+        SimpleNamespace(name="unavailable-tool", is_available=False),
+        SimpleNamespace(name="available-tool", is_available=True),
+    ]
+    monkeypatch.setattr("gptme.tools.get_available_tools", lambda **kw: discovered)
+    monkeypatch.setattr("gptme.tools.get_tool", lambda name: None)
+    monkeypatch.setattr("gptme.tools.init_tools", lambda: None)
+    monkeypatch.setattr("gptme.init._init_plugins", lambda: None)
+
+    result = CliRunner().invoke(main, args)
+
+    assert result.exit_code == 1
+    if "--json" in args:
+        data = json.loads(result.output)
+        assert data["tool"] == "nonexistent-tool"
+        assert "not found" in data["error"]
+        assert data["available_tools"] == ["available-tool"]
+    else:
+        assert "Tool 'nonexistent-tool' not found. Available tools:" in result.output
+        listed = [
+            line.strip().removeprefix("- ")
+            for line in result.output.splitlines()
+            if line.strip().startswith("- ")
+        ]
+        assert listed == ["available-tool"]
 
 
 def test_tools_call_non_default_tool():
@@ -752,10 +1233,9 @@ def test_models_info():
     assert "price_input" in data
     assert "price_output" in data
 
-    # Test unknown model (falls back to defaults — exit code 0)
+    # Test unrecognized provider exits 1 (new behavior: don't silently return fabricated metadata)
     result = runner.invoke(main, ["models", "info", "nonexistent/model"])
-    assert result.exit_code == 0
-    assert "nonexistent" in result.output
+    assert result.exit_code == 1
 
 
 def test_profile_validate_success(mocker):
@@ -1069,7 +1549,7 @@ def test_context_git_in_repo(tmp_path):
             capture_output=True,
             env=git_env,
         )
-        Path("readme.txt").write_text("hello")
+        Path("readme.txt").write_text("hello", encoding="utf-8")
         subprocess.run(
             ["git", "add", "."], check=True, capture_output=True, env=git_env
         )
@@ -1101,6 +1581,299 @@ def test_context_tree(tmp_path):
     assert result.exit_code == 0, result.output
     assert "Workspace structure" in result.output
     assert "\x1b[" not in result.output
+
+
+def test_context_tree_respects_gitignore_anchored_and_negation(tmp_path):
+    """context tree honors root-anchored patterns and ! negation.
+
+    Regression: Path.match() on absolute paths ignored `/dist` and treated
+    `!src/keep.log` as a literal glob that never matched.
+    """
+    from gptme.cli.util import (
+        _parse_gitignore_pattern,
+        _path_is_ignored,
+        _read_gitignore,
+    )
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist" / "out.bin").write_text("artifact")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "dist").mkdir()
+    (tmp_path / "other" / "dist" / "keep.bin").write_text("not-root")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "pkg.js").write_text("dep")
+    (tmp_path / "src" / "app.py").write_text("print(1)\n")
+    (tmp_path / "src" / "app.pyc").write_text("ignored")
+    (tmp_path / "src" / "keep.log").write_text("keep")
+    (tmp_path / "src" / "drop.log").write_text("drop")
+    (tmp_path / ".env").write_text("secret")
+    (tmp_path / ".gitignore").write_text(
+        "*.pyc\nnode_modules/\n.env\n*.log\n!src/keep.log\n/dist\n"
+    )
+
+    rules = _read_gitignore(str(tmp_path))
+    assert _path_is_ignored("dist", True, rules)
+    assert _path_is_ignored("dist/out.bin", False, rules)
+    assert not _path_is_ignored("other/dist", True, rules)
+    assert _path_is_ignored("src/app.pyc", False, rules)
+    assert _path_is_ignored("src/drop.log", False, rules)
+    assert not _path_is_ignored("src/keep.log", False, rules)
+    assert not _path_is_ignored("src/app.py", False, rules)
+    assert _path_is_ignored(".env", False, rules)
+    assert _path_is_ignored("node_modules", True, rules)
+    git_rule = _parse_gitignore_pattern(".git/")
+    assert git_rule is not None
+    assert _path_is_ignored(".git", True, [git_rule])
+
+    runner = CliRunner()
+    result = runner.invoke(
+        main, ["context", "tree", "--path", str(tmp_path), "--max-depth", "3"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "app.py" in result.output
+    assert "keep.log" in result.output
+    assert "drop.log" not in result.output
+    assert "app.pyc" not in result.output
+    assert ".env" not in result.output
+    assert "node_modules" not in result.output
+    assert "out.bin" not in result.output
+    # Root-anchored /dist hides the root dist dir, not other/dist.
+    assert "keep.bin" in result.output
+    assert ".gitignore" in result.output
+
+
+def test_gitignore_negation_does_not_unignore_descendants():
+    """Negating a basename un-ignores that entry, not its descendants.
+
+    Regression: matching unanchored patterns against every path component made
+    ``*.log`` + ``!important`` expose ``important/file.log``. Git applies
+    ``!important`` only to an entry named ``important``.
+    """
+    from gptme.cli.util import _parse_gitignore_pattern, _path_is_ignored
+
+    def rules_from(*raw: str):
+        rules = []
+        for line in raw:
+            rule = _parse_gitignore_pattern(line)
+            assert rule is not None
+            rules.append(rule)
+        return rules
+
+    rules = rules_from("*.log", "!important")
+    assert not _path_is_ignored("important", True, rules)
+    assert not _path_is_ignored("important", False, rules)
+    # ``!important`` is exact-basename, not a prefix of ``important.log``.
+    assert _path_is_ignored("important.log", False, rules)
+    assert _path_is_ignored("important/file.log", False, rules)
+    assert _path_is_ignored("other/file.log", False, rules)
+
+    # Same leak on the anchored prefix branch: ``!/src`` un-ignores the
+    # directory, not ``src/secret.log``.
+    rules = rules_from("*.log", "!/src")
+    assert not _path_is_ignored("src", True, rules)
+    assert _path_is_ignored("src/secret.log", False, rules)
+
+
+def test_gitignore_globstar_matches_nested_paths():
+    """``**`` matches zero or more directories (git wildmatch)."""
+    from gptme.cli.util import _parse_gitignore_pattern, _path_is_ignored
+
+    rules = []
+    for raw in ("**/*.pyc", "a/**/keep.txt", "build/**"):
+        rule = _parse_gitignore_pattern(raw)
+        assert rule is not None
+        rules.append(rule)
+    assert _path_is_ignored("cache.pyc", False, rules)
+    assert _path_is_ignored("a/b/cache.pyc", False, rules)
+    assert not _path_is_ignored("a/b/cache.py", False, rules)
+    assert _path_is_ignored("a/keep.txt", False, rules)
+    assert _path_is_ignored("a/x/y/keep.txt", False, rules)
+    assert not _path_is_ignored("b/keep.txt", False, rules)
+    assert not _path_is_ignored("build", True, rules)
+    assert _path_is_ignored("build/js/app.js", False, rules)
+
+
+def test_gitignore_globstar_is_linear():
+    """Many ``**/`` components must not explode or RecursionError."""
+    import time
+
+    from gptme.cli.util import _glob_match_parts
+
+    pattern = ["**"] * 40 + ["nomatch"]
+    text = ["a"] * 20
+    start = time.perf_counter()
+    assert not _glob_match_parts(text, pattern)
+    assert time.perf_counter() - start < 0.25
+    assert _glob_match_parts(["a", "b", "cache.pyc"], ["**", "*.pyc"])
+    assert _glob_match_parts(["build", "js"], ["build", "**"])
+    assert not _glob_match_parts(["build"], ["build", "**"])
+
+
+def test_parse_gitignore_preserves_leading_whitespace():
+    """Git keeps leading spaces; `` !secret`` is not a negation of ``secret``."""
+    from gptme.cli.util import _parse_gitignore_pattern, _path_is_ignored
+
+    star = _parse_gitignore_pattern("*")
+    spaced = _parse_gitignore_pattern(" !secret")
+    assert star is not None
+    assert spaced is not None
+    assert not spaced.negated
+    rules = [star, spaced]
+    assert _path_is_ignored("secret", False, rules)
+
+    negated = _parse_gitignore_pattern("!secret")
+    assert negated is not None and negated.negated
+    assert not _path_is_ignored("secret", False, [star, negated])
+
+    trailing = _parse_gitignore_pattern("foo  \n")
+    assert trailing is not None
+    assert trailing.pattern == "foo"
+
+
+def test_parse_gitignore_unescapes_backslash_before_trailing_space():
+    """Three backslashes + escaped space match one literal backslash + space.
+
+    Git: ``foo\\\\\\ `` (three ``\\`` then space) keeps the space and decodes
+    the remaining ``\\\\`` pair. Python fnmatch does not, so the parser must.
+    """
+    from gptme.cli.util import _parse_gitignore_pattern, _path_is_ignored
+
+    rule = _parse_gitignore_pattern("foo\\\\\\ \n")
+    assert rule is not None
+    assert rule.pattern == "foo\\ "
+    assert _path_is_ignored("foo\\ ", False, [rule], ignore_case=False)
+    assert not _path_is_ignored("foo\\\\ ", False, [rule], ignore_case=False)
+
+    hashed = _parse_gitignore_pattern("\\#secret\n")
+    assert hashed is not None
+    assert hashed.pattern == "#secret"
+    assert _path_is_ignored("#secret", False, [hashed], ignore_case=False)
+
+
+def test_gitignore_matching_honors_ignore_case():
+    """core.ignoreCase=false must not fold Build/ onto build/."""
+    from gptme.cli.util import _parse_gitignore_pattern, _path_is_ignored
+
+    rule = _parse_gitignore_pattern("Build/")
+    assert rule is not None
+    rules = [rule]
+    assert _path_is_ignored("Build", True, rules, ignore_case=False)
+    assert not _path_is_ignored("build", True, rules, ignore_case=False)
+    assert _path_is_ignored("build", True, rules, ignore_case=True)
+    assert _path_is_ignored("BUILD", True, rules, ignore_case=True)
+
+
+def test_git_ignore_case_reads_config(monkeypatch):
+    """Use git's core.ignoreCase when set; otherwise the platform default."""
+    from gptme.cli import util as util_mod
+
+    monkeypatch.setattr(util_mod, "_git_run", lambda *a, **k: ("false", True))
+    assert util_mod._git_ignore_case("/tmp/ws") is False
+    monkeypatch.setattr(util_mod, "_git_run", lambda *a, **k: ("true", True))
+    assert util_mod._git_ignore_case("/tmp/ws") is True
+    monkeypatch.setattr(util_mod, "_git_run", lambda *a, **k: ("", False))
+    monkeypatch.setattr(util_mod, "_default_ignore_case", lambda: False)
+    assert util_mod._git_ignore_case("/tmp/ws") is False
+
+
+def test_git_run_missing_binary_does_not_raise(monkeypatch):
+    """context tree must still render when git is not installed."""
+    from gptme.cli import util as util_mod
+
+    def boom(*a, **k):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(util_mod.subprocess, "run", boom)
+    out, ok = util_mod._git_run(["config", "--get", "--bool", "core.ignoreCase"])
+    assert out == ""
+    assert ok is False
+    monkeypatch.setattr(util_mod, "_default_ignore_case", lambda: True)
+    assert util_mod._git_ignore_case("/tmp/ws") is True
+
+
+def test_parse_gitignore_trailing_backslash_never_matches():
+    """Unmatched trailing backslash is an invalid gitignore rule (git)."""
+    from gptme.cli.util import _parse_gitignore_pattern, _path_is_ignored
+
+    assert _parse_gitignore_pattern("foo\\\n") is None
+    escaped = _parse_gitignore_pattern("foo\\\\\n")
+    assert escaped is not None
+    assert escaped.pattern == "foo\\"
+    assert _path_is_ignored("foo\\", False, [escaped], ignore_case=False)
+
+
+def test_forced_git_rule_hides_git_file():
+    """Always-hide ``.git`` covers the control file used by linked worktrees."""
+    from gptme.cli.util import _IgnoreRule, _path_is_ignored
+
+    rule = _IgnoreRule(pattern=".git", negated=False, dir_only=False, anchored=False)
+    assert _path_is_ignored(".git", True, [rule])
+    assert _path_is_ignored(".git", False, [rule])
+    assert _path_is_ignored("sub/.git", False, [rule])
+
+
+def test_repo_gitignore_outranks_global(tmp_path, monkeypatch):
+    """Repository .gitignore wins over ~/.config/git/ignore (git precedence)."""
+    from gptme.cli.util import _path_is_ignored, _read_gitignore
+
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    (xdg / "ignore").write_text("*.log\n")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "src" / "keep.log").write_text("keep")
+    (repo / "src" / "drop.log").write_text("drop")
+    (repo / ".gitignore").write_text("!src/keep.log\n")
+
+    monkeypatch.setattr(
+        "gptme.cli.util._global_gitignore_path", lambda: str(xdg / "ignore")
+    )
+    rules = _read_gitignore(str(repo))
+    assert _path_is_ignored("src/drop.log", False, rules)
+    assert not _path_is_ignored("src/keep.log", False, rules)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        main, ["context", "tree", "--path", str(repo), "--max-depth", "3"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "keep.log" in result.output
+    assert "drop.log" not in result.output
+
+
+def test_context_tree_gitignore_globstar_and_descendant_negation(tmp_path):
+    """context tree hides nested ``**/*.pyc`` and does not leak negated dirs."""
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "important").mkdir()
+    (tmp_path / "a" / "b" / "cache.pyc").write_text("ignored")
+    (tmp_path / "a" / "b" / "app.py").write_text("print(1)\n")
+    (tmp_path / "important" / "file.log").write_text("still-ignored")
+    (tmp_path / "important.log").write_text("kept")
+    (tmp_path / ".gitignore").write_text(
+        "**/*.pyc\n*.log\n!important\n!important.log\n"
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(
+        main, ["context", "tree", "--path", str(tmp_path), "--max-depth", "4"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "app.py" in result.output
+    assert "cache.pyc" not in result.output
+    assert "important.log" in result.output
+    assert "file.log" not in result.output
+
+
+def test_context_tree_rejects_file_path(tmp_path):
+    """context tree --path must be a directory, not a file."""
+    runner = CliRunner()
+    target = tmp_path / "notes.txt"
+    target.write_text("hello")
+    result = runner.invoke(main, ["context", "tree", "--path", str(target)])
+    assert result.exit_code == 2
+    assert "Invalid value for '--path'" in result.output
 
 
 def test_context_tree_rejects_negative_max_depth(tmp_path):
@@ -1208,6 +1981,32 @@ def test_context_journal_no_entries(tmp_path):
     assert "No journal entries" in result.output
 
 
+def test_context_journal_rejects_nonpositive_days(tmp_path):
+    """--days must be a positive integer instead of a silent no-op."""
+    runner = CliRunner()
+    journal_dir = tmp_path / "journal"
+    journal_dir.mkdir()
+    (journal_dir / "2026-01-01-topic.md").write_text("# Entry\n")
+
+    for value in ("0", "-1"):
+        result = runner.invoke(
+            main, ["context", "journal", "--path", str(journal_dir), "--days", value]
+        )
+        assert result.exit_code == 2, result.output
+        assert "days" in result.output.lower()
+
+
+@pytest.mark.parametrize("days", ["36501", "99999999"])
+def test_context_journal_rejects_oversized_days(tmp_path: Path, days: str) -> None:
+    """Reject excessive lookbacks as CLI usage errors before scanning entries."""
+    result = CliRunner().invoke(
+        main, ["context", "journal", "--path", str(tmp_path), "--days", days]
+    )
+    assert result.exit_code == 2, result.output
+    assert "Invalid value for '--days'" in result.output
+    assert "36500" in result.output
+
+
 def test_context_journal_rejects_file_path(tmp_path):
     """context journal should reject a file passed to --path."""
     runner = CliRunner()
@@ -1310,104 +2109,6 @@ def test_context_rag_search_runtime_error(command):
 # ---------------------------------------------------------------------------
 
 
-def test_knowledge_save_search_delete_roundtrip(tmp_path, monkeypatch):
-    """save → search → delete works with the JSONL store."""
-    from unittest.mock import patch
-
-    runner = CliRunner()
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
-
-    # Stub out gptme-rag so tests run without it installed.
-    with (
-        patch("shutil.which", return_value=None),
-    ):
-        result = runner.invoke(
-            main, ["knowledge", "save", "pytest finds no tests", "add test_ prefix"]
-        )
-    assert result.exit_code == 0, result.output
-    assert "Saved knowledge entry" in result.output
-
-    with (
-        patch("shutil.which", return_value=None),
-    ):
-        result = runner.invoke(main, ["knowledge", "search", "pytest"])
-    assert result.exit_code == 0, result.output
-    assert "pytest finds no tests" in result.output
-
-    # Grab the entry id from the saved output
-    entry_id = result.output.split("[1]")[1].split()[0]
-
-    with (
-        patch("shutil.which", return_value=None),
-    ):
-        result = runner.invoke(main, ["knowledge", "delete", entry_id])
-    assert result.exit_code == 0, result.output
-    assert "Deleted entry" in result.output
-
-    # Should be empty after delete
-    with (
-        patch("shutil.which", return_value=None),
-    ):
-        result = runner.invoke(main, ["knowledge", "search", "pytest"])
-    assert result.exit_code == 0, result.output
-    assert "No matching entries" in result.output
-
-
-def test_knowledge_save_uses_popen_not_blocking_run(tmp_path, monkeypatch):
-    """knowledge save fires gptme-rag in the background (Popen), not subprocess.run.
-
-    Regression test for the 30-second blocking-wait bug: when gptme-rag is
-    installed but slow, ``gptme-util knowledge save`` must not block the CLI.
-    The fix replaces subprocess.run(timeout=30) with subprocess.Popen so the
-    process runs asynchronously.
-    """
-    from unittest.mock import MagicMock, patch
-
-    runner = CliRunner()
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
-
-    mock_proc = MagicMock()
-    with (
-        patch("shutil.which", return_value="/usr/bin/gptme-rag"),
-        patch(
-            "gptme.cli.cmd_knowledge._export_for_rag",
-            return_value=None,
-        ),
-        patch("subprocess.Popen", return_value=mock_proc) as mock_popen,
-    ):
-        result = runner.invoke(
-            main, ["knowledge", "save", "blocking rag bug", "use Popen not run"]
-        )
-
-    assert result.exit_code == 0, result.output
-    assert "Saved knowledge entry" in result.output
-
-    # Popen must be called (not subprocess.run)
-    mock_popen.assert_called_once()
-    args, kwargs = mock_popen.call_args
-    assert args[0][0] == "gptme-rag", f"Expected gptme-rag as command, got {args[0]}"
-    assert args[0][1] == "index", f"Expected 'index' subcommand, got {args[0]}"
-    # Must be fire-and-forget: DEVNULL fds, no wait
-    import subprocess
-
-    assert kwargs.get("stdout") == subprocess.DEVNULL
-    assert kwargs.get("stderr") == subprocess.DEVNULL
-    # MagicMock.wait()/communicate() do not block, so without these
-    # assertions the test would still pass if production later added a
-    # proc.wait(timeout=30) and reintroduced the original bug.
-    mock_proc.wait.assert_not_called()
-    mock_proc.communicate.assert_not_called()
-
-
-def test_knowledge_search_empty_query_exits_nonzero(tmp_path, monkeypatch):
-    """knowledge search with empty query must exit 1 (guarded input)."""
-    runner = CliRunner()
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
-    result = runner.invoke(main, ["knowledge", "search", ""])
-    assert result.exit_code != 0
-    assert "empty" in result.output.lower() or "empty" in (result.stderr or "").lower()
-
-
 def test_models_list_json_suppresses_warning_level_logs(mocker):
     """WARNING/ERROR provider logs must not prefix the JSON document.
 
@@ -1466,4 +2167,156 @@ def test_models_list_json_suppresses_warning_level_logs(mocker):
     parsed = json.loads(result.output)
     assert parsed[0]["full"] == "openai/gpt-5"
     # Logging must be restored for the rest of the suite.
+    assert logging.root.manager.disable == logging.NOTSET
+
+
+def test_models_list_unknown_provider_errors():
+    """A mistyped --provider must error, not silently list nothing."""
+    runner = CliRunner()
+    for extra in ([], ["--json"], ["--simple"]):
+        result = runner.invoke(
+            main, ["models", "list", "--provider", "antropic", *extra]
+        )
+        assert result.exit_code == 2, result.output
+        assert "unknown provider 'antropic'" in result.output
+        assert "anthropic" in result.output
+
+
+def test_models_list_json_provider_validation_is_log_silent(mocker):
+    """Provider validation loads config; its warnings must not reach --json output."""
+    import logging as _logging
+
+    observed: dict[str, int | None] = {"disabled": None}
+
+    def noisy_known_providers():
+        observed["disabled"] = _logging.root.manager.disable
+        return ["openai"]
+
+    mocker.patch(
+        "gptme.llm.models.listing.get_known_providers",
+        side_effect=noisy_known_providers,
+    )
+    mocker.patch("gptme.cli.util.get_model_list", return_value=[])
+
+    result = CliRunner().invoke(
+        main, ["models", "list", "--json", "--provider", "openai"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == []
+    assert observed["disabled"] == _logging.CRITICAL
+    assert _logging.root.manager.disable == _logging.NOTSET
+
+
+def test_models_list_includes_gptme_plugins_provider(monkeypatch):
+    """Providers registered via ``gptme.plugins`` show up in ``models list``.
+
+    ``models`` must initialise the plugin registry itself: without it the
+    listing falls back to the legacy ``gptme.providers`` group only.
+    """
+    from gptme.llm.models.types import ModelMeta, ProviderPlugin
+    from gptme.plugins import registry
+    from gptme.plugins.plugin import GptmePlugin
+
+    provider = ProviderPlugin(
+        name="fakeplug",
+        base_url="https://api.fakeplug.test/v1",
+        models=[
+            ModelMeta(
+                provider="unknown",
+                model="fakeplug/model-a",
+                context=32_000,
+                price_input=1.0,
+                price_output=2.0,
+            )
+        ],
+    )
+
+    def fake_discover(folder_paths=None, enabled_plugins=None, errors=None):
+        registry._all_plugins[:] = [GptmePlugin(name="fakeplug", provider=provider)]
+        registry._initialized = True
+        return list(registry._all_plugins)
+
+    registry.clear_registry()
+    monkeypatch.setattr("gptme.plugins.discover_all_plugins", fake_discover)
+    try:
+        result = CliRunner().invoke(
+            main, ["models", "list", "--provider", "fakeplug", "--simple"]
+        )
+    finally:
+        registry.clear_registry()
+
+    assert result.exit_code == 0, result.output
+    assert "fakeplug/model-a" in result.output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["models", "list", "--json", "--provider", "anthropic"],
+        ["models", "info", "anthropic/claude-sonnet-4-6", "--json"],
+        ["models", "recommended", "--format", "json"],
+        ["models", "list", "--simple", "--provider", "anthropic"],
+    ],
+)
+def test_models_startup_noise_goes_to_stderr(
+    monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    """Plugin imports and init callbacks must not prefix machine-readable stdout."""
+    import logging
+
+    from gptme.plugins import registry
+    from gptme.plugins.plugin import GptmePlugin
+
+    observed_logging_disable = []
+
+    def noisy_init(_config):
+        print("plugin init message")
+        observed_logging_disable.append(logging.root.manager.disable)
+
+    def noisy_discover(_enabled, errors=None):
+        print("plugin import message")
+        return [GptmePlugin(name="noisy", init=noisy_init)]
+
+    monkeypatch.setattr(
+        "gptme.init.get_config",
+        lambda: SimpleNamespace(
+            get_plugin_config=lambda: (None, None), plugins_disabled=lambda: False
+        ),
+    )
+    monkeypatch.setattr(registry, "discover_entrypoint_plugins", noisy_discover)
+    monkeypatch.setattr(registry, "_discover_legacy_provider_plugins", lambda: [])
+    registry.clear_registry()
+    try:
+        result = CliRunner().invoke(main, args)
+    finally:
+        registry.clear_registry()
+
+    assert result.exit_code == 0, result.output
+    if "--simple" in args:
+        assert result.stdout.strip()
+        assert all(line.startswith("anthropic/") for line in result.stdout.splitlines())
+    else:
+        assert json.loads(result.stdout)
+    assert "plugin import message" in result.stderr
+    assert "plugin init message" in result.stderr
+    assert observed_logging_disable == [logging.CRITICAL]
+    assert logging.root.manager.disable == logging.NOTSET
+
+
+def test_models_plugin_startup_failure_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failing plugin startup is reported at debug level, not swallowed by logging.disable."""
+    import logging
+
+    def boom() -> None:
+        raise RuntimeError("plugin startup exploded")
+
+    monkeypatch.setattr("gptme.init._init_plugins", boom)
+    with caplog.at_level(logging.DEBUG, logger="gptme.cli.util"):
+        result = CliRunner().invoke(main, ["models", "list", "--simple"])
+
+    assert result.exit_code == 0, result.output
+    assert "plugin startup exploded" in caplog.text
     assert logging.root.manager.disable == logging.NOTSET

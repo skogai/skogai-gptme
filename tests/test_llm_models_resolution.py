@@ -27,7 +27,7 @@ from gptme.llm.models.resolution import (
     log_warn_once,
     set_default_model,
 )
-from gptme.llm.models.types import MODEL_ALIASES, PROVIDER_ALIASES
+from gptme.llm.models.types import MODEL_ALIASES, PROVIDER_ALIASES, Provider
 
 # ── Fixtures ─────────────────────────────────────────────────────────────
 
@@ -123,11 +123,11 @@ class TestGetSummaryModel:
     @pytest.mark.parametrize(
         ("provider", "expected_substr"),
         [
-            ("openai", "mini"),
+            ("openai", "luna"),
             ("anthropic", "haiku"),
             ("gemini", "flash"),
-            ("deepseek", "deepseek-v4-flash"),
-            ("xai", "fast"),
+            ("deepseek", "deepseek-flash"),
+            ("xai", "grok-4.3"),
         ],
     )
     def test_known_providers_return_summary_model(self, provider, expected_substr):
@@ -214,6 +214,21 @@ class TestAliasResolution:
         assert model.model == "gpt-5.6-sol"
         assert model.context == 1_000_000
         assert model.price_input > 0
+
+    def test_models_the_chatgpt_login_refuses_are_not_offered(self):
+        """OpenAI retired GPT-5.5 and older for ChatGPT logins, not for API keys."""
+        from gptme.llm.models import MODELS, get_recommended_model
+
+        provider: Provider = "openai-subscription"
+        offered = {n for n, m in MODELS[provider].items() if not m.get("deprecated")}
+        assert get_recommended_model(provider) in offered
+        assert "gpt-6-luna" in offered
+        old = ("gpt-5.1", "gpt-5.2", "gpt-5.3", "gpt-5.4", "gpt-5.5")
+        assert not [name for name in offered if name.startswith(old)]
+        # A bare name goes to the API, as for the other models that both have.
+        assert get_model("gpt-6.3-astra").provider == "openai"
+        # Still known, so that a saved one keeps its limits in the error path.
+        assert get_model(f"{provider}/gpt-5.4").context == 1_050_000
 
     def test_subscription_gpt56_bare_alias_resolves_via_model_aliases(self):
         """openai-subscription/gpt-5.6 resolves via MODEL_ALIASES to gpt-5.6-sol metadata.
@@ -313,6 +328,18 @@ class TestDateSuffixStripping:
         assert props is not None
         assert props["context"] >= 200_000  # real model, not fallback 128k
 
+    def test_iso_dated_openai_snapshot_inherits_base_properties(self):
+        """OpenAI snapshots use -YYYY-MM-DD; they must resolve to the base model,
+        not fall through to the family match (gptme/gptme#5218 item 2)."""
+        model = get_model("openai/gpt-4o-2024-11-20")
+        base_model = get_model("openai/gpt-4o")
+        assert model.context == 128_000
+        assert model.price_input == base_model.price_input > 0
+        assert model.price_output == base_model.price_output > 0
+        assert model.supports_reasoning is False
+        assert model.supports_responses_api is False
+        assert model.full == "openai/gpt-4o-2024-11-20"
+
     def test_date_suffix_on_unknown_base_returns_none(self):
         """Date suffix stripping on a non-existent base should return None."""
         props = _find_base_model_properties("anthropic", "nonexistent-model-20260101")
@@ -363,6 +390,14 @@ class TestClosestMatchEdgeCases:
         props = _find_closest_model_properties("gptme", "claude-sonnet-5-0")
         # gptme has an empty model dict in MODELS, so no candidates exist
         assert props is None
+
+    def test_closest_match_strips_context_budget(self):
+        """Unlisted models must not inherit the validated context_budget opt-out."""
+        props = _find_closest_model_properties("anthropic", "claude-opus-4-9")
+        assert props is not None
+        assert "context_budget" not in props
+        # Other metadata still inherited
+        assert props.get("supports_vision") is True
 
 
 # ── OpenAI-subscription reasoning suffix ─────────────────────────────────
@@ -479,23 +514,20 @@ class TestLogWarnOnce:
 
         assert state["calls"] == 1
 
-    def test_get_model_unknown_warns_once(self, caplog):
+    def test_get_model_unknown_warns_once(self):
         """get_model on an unknown model should warn once across repeated calls.
 
         Regression: the bare-name fallback used raw logger.warning instead of
         log_warn_once, so resolving the same unknown model twice (as the CLI
         does during setup) logged "Unknown model ..." twice.
         """
-        import logging
-
         unknown = f"definitely-not-a-real-model-{id(self)}"
-        with caplog.at_level(logging.WARNING):
+        with patch("gptme.llm.models.resolution.logger.warning") as warning:
             get_model(unknown)
             get_model(unknown)
-        warnings = [
-            r for r in caplog.records if f"Unknown model {unknown}" in r.getMessage()
-        ]
-        assert len(warnings) == 1
+        warning.assert_called_once_with(
+            f"Unknown model {unknown}, using fallback metadata"
+        )
 
 
 # ── Custom provider resolution ───────────────────────────────────────────
@@ -615,6 +647,15 @@ class TestModelToDict:
         )
         d = model_to_dict(m)
         assert d["max_output"] == 64_000
+
+    def test_context_budget_included_when_set(self):
+        m = ModelMeta(
+            provider="anthropic",
+            model="test",
+            context=1_000_000,
+            context_budget=0.9,
+        )
+        assert model_to_dict(m)["context_budget"] == 0.9
 
     def test_max_output_excluded_when_none(self):
         m = ModelMeta(provider="openai", model="test", context=128_000)
@@ -914,6 +955,18 @@ class TestGetModelIntegration:
         assert model.provider == "gemini"
         assert model.context >= 1_000_000
 
+    @pytest.mark.parametrize("prompt_tokens", [200_000, 200_001])
+    def test_gemini_25_pro_uses_redirect_target_rates(self, prompt_tokens):
+        """Google serves gemini-2.5-pro as gemini-3.8-flash at Flash rates."""
+        model = get_model("gemini/gemini-2.5-pro")
+        target = get_model("gemini/gemini-3.8-flash")
+        assert model.effective_prices(prompt_tokens) == target.effective_prices(
+            prompt_tokens
+        )
+        # Still selectable, and the ID sent to Google is unchanged.
+        assert model.model == "gemini-2.5-pro"
+        assert not model.deprecated
+
     def test_xai_model(self):
         """xAI/Grok models resolve correctly."""
         model = get_model("xai/grok-4")
@@ -1065,3 +1118,155 @@ class TestModelMetaEdgeCases:
         m1 = ModelMeta(provider="openai", model="test", context=128_000)
         m2 = ModelMeta(provider="openai", model="test", context=64_000)
         assert m1 != m2
+
+
+@pytest.mark.parametrize(
+    ("bare", "expected_provider"),
+    [
+        ("grok-4.6", "xai"),
+        ("deepseek-v4-pro", "deepseek"),
+        # Already vendor-first by dict order; must stay that way.
+        ("gpt-5.5", "openai"),
+    ],
+)
+def test_bare_model_name_prefers_vendor_api(bare, expected_provider):
+    from gptme.llm.models import get_model
+
+    assert get_model(bare).provider == expected_provider
+
+
+def test_shared_bare_names_prefer_non_reseller_providers() -> None:
+    """Shared bare names prefer a matching provider outside the reseller set.
+
+    This guards the configured reseller ordering, not model ownership; the
+    explicit vendor cases above independently check the known collisions.
+    """
+    from gptme.llm.models import MODELS, get_model
+    from gptme.llm.models.resolution import _RESELLER_PROVIDERS
+
+    non_resellers_by_name: dict[str, set[str]] = {}
+    reseller_names: set[str] = set()
+    for provider, models in MODELS.items():
+        names = set(models) | {
+            alias
+            for alias, target in MODEL_ALIASES.get(provider, {}).items()
+            if target in models
+        }
+        # Provider-qualified names take a separate path before bare lookup.
+        names = {name for name in names if "/" not in name}
+        if provider in _RESELLER_PROVIDERS:
+            reseller_names.update(names)
+        else:
+            for name in names:
+                non_resellers_by_name.setdefault(name, set()).add(provider)
+
+    shared = reseller_names.intersection(non_resellers_by_name)
+    assert shared  # the guard is vacuous if no names overlap
+    for name in sorted(shared):
+        assert get_model(name).provider in non_resellers_by_name[name], name
+
+
+def test_claude_haiku_5_5_has_first_class_metadata():
+    """Haiku 5.5 must not fall back to closest-match Haiku 4.5 metadata."""
+    from gptme.llm.models import get_model
+
+    meta = get_model("anthropic/claude-haiku-5-5")
+    assert meta.model == "claude-haiku-5-5"
+    assert meta.context == 1_000_000
+    assert meta.max_output == 128_000
+    assert meta.price_input == 0.1
+    assert meta.price_output == 0.5
+
+
+@pytest.mark.parametrize(
+    ("name", "context", "price_input"),
+    [
+        ("gpt-5.4-pro", 1_050_000, 30),
+        ("gpt-5.4-mini", 400_000, 0.75),
+        ("gpt-5.4-nano", 400_000, 0.2),
+        ("gpt-5.4", 1_050_000, 2.5),
+        ("gpt-5.2", 400_000, 1.75),
+        ("gpt-5.2-pro", 400_000, 21),
+        ("gpt-5.2-2025-12-11", 400_000, 1.75),
+        ("gpt-5.1", 400_000, 1.25),
+        ("gpt-5.3-codex", 400_000, 1.75),
+    ],
+)
+def test_openai_models_that_still_work_have_their_own_limits(
+    name, context, price_input
+):
+    """They would borrow from a neighbour, 1M tokens from GPT-5.5 for example."""
+    model = get_model(f"openai/{name}")
+    assert (model.context, model.price_input) == (context, price_input)
+    assert model.pricing_type == "per_token"
+    assert model.supports_responses_api
+    # The ChatGPT list's own retirements don't count for the API.
+    assert model.deprecated == (name == "gpt-5.4-nano")
+
+
+@pytest.mark.parametrize("prefix", ["openai", "requesty/openai"])
+def test_model_without_an_api_price_does_not_count_as_free(prefix):
+    """Codex Spark is in our ChatGPT list only, where nothing is paid per token."""
+    model = get_model(f"{prefix}/gpt-5.3-codex-spark")
+    assert model.price_input > 0
+    assert model.price_output > 0
+
+
+@pytest.mark.parametrize("name", ["gpt-5.4", "gpt-5.2", "gpt-5.1", "gpt-5.3-codex"])
+def test_bare_name_stays_with_the_chatgpt_login(name):
+    """Moving it to the API would bill people per token who pay a flat rate."""
+    assert get_model(name).provider == "openai-subscription"
+
+
+@pytest.mark.parametrize(
+    "name", ["gpt-5", "gpt-5-nano", "o1", "o3", "o3-mini", "o4-mini"]
+)
+def test_openai_models_that_are_switched_off_are_deprecated(name):
+    assert get_model(f"openai/{name}").deprecated
+
+
+@pytest.mark.parametrize(
+    ("name", "vendor_model"),
+    [
+        ("anthropic/claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"),
+        ("openai/gpt-6-luna", "openai/gpt-6-luna"),
+        ("openai/gpt-4o-2024-11-20", "openai/gpt-4o"),
+        # only in our ChatGPT list: not the limits and price of GPT-5.4 Pro
+        ("openai/gpt-5.2", "openai/gpt-5.2"),
+        ("openai/gpt-5.3-codex", "openai/gpt-5.3-codex"),
+        ("google/gemini-4-hydrogen", "gemini/gemini-4-hydrogen"),
+        ("xai/grok-4.6", "xai/grok-4.6"),
+        # not in the vendor's list: its closest model, not Requesty's Haiku
+        ("anthropic/claude-sonnet-5-1", "anthropic/claude-sonnet-5-1"),
+        ("anthropic/claude-opus-5-2", "anthropic/claude-opus-5-2"),
+    ],
+)
+def test_requesty_model_takes_limits_and_price_from_its_vendor(name, vendor_model):
+    """Not from the one other model we happen to list for Requesty."""
+    model, vendor = get_model(f"requesty/{name}"), get_model(vendor_model)
+    assert model.full == f"requesty/{name}"
+    assert model.context == vendor.context
+    assert model.price_input == vendor.price_input
+    assert model.default_tool_format == "tool"
+
+
+@pytest.mark.parametrize("name", ["some-vendor/some-model", "google/gemma-4-31b-it"])
+def test_requesty_model_without_a_vendor_list_gets_the_generic_fallback(name):
+    model = get_model(f"requesty/{name}")
+    assert model.context == 128_000
+    assert model.price_input == 0
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "gemini-1.5-flash-latest",
+        "gemini-2.0-flash-lite",
+        "gemini-2.0-flash-thinking-exp-01-21",
+        "gemini-2.5-flash-preview-04-17",
+        "gemini-2.5-pro-preview-05-06",
+        "gemini-3-pro-preview",
+    ],
+)
+def test_gemini_models_that_google_retired_are_deprecated(name):
+    assert get_model(f"gemini/{name}").deprecated

@@ -18,7 +18,7 @@ import click
 )
 @click.option(
     "--workspace",
-    type=click.Path(path_type=Path),
+    type=click.Path(exists=True, file_okay=False, executable=True, path_type=Path),
     default=None,
     help="Workspace whose gptme.toml to resolve (default: cwd)",
 )
@@ -66,7 +66,7 @@ def capabilities(
     if from_json:
         try:
             snapshot = json.loads(from_json.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise click.ClickException(f"invalid JSON in {from_json}: {exc}") from exc
     else:
         snapshot = collect_live(

@@ -15,7 +15,6 @@ from functools import lru_cache
 from pathlib import Path
 
 import click
-import yaml
 
 FAQ_PATH = Path(__file__).parent.parent / "data" / "faq.yaml"
 
@@ -99,9 +98,11 @@ def _tokens(text: str) -> set[str]:
 @lru_cache(maxsize=1)
 def load_faq(path: str | None = None) -> list[FAQEntry]:
     """Load FAQ entries from the bundled YAML file."""
+    import yaml  # fmt: skip  # deferred: ~10 ms, only needed to answer a query
+
     faq_path = Path(path) if path else FAQ_PATH
     try:
-        text = faq_path.read_text()
+        text = faq_path.read_text(encoding="utf-8")
     except OSError as e:
         raise click.ClickException(f"Could not read FAQ file {faq_path}: {e}") from e
     try:

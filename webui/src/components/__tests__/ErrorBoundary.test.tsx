@@ -27,6 +27,8 @@ describe('ErrorBoundary', () => {
   });
 
   it('shows fallback UI on render error', () => {
+    // Clear any record from an earlier test so the assertion proves a fresh write.
+    localStorage.removeItem('gptme-last-render-error');
     render(
       <ErrorBoundary>
         <Bomb shouldThrow={true} />
@@ -34,6 +36,10 @@ describe('ErrorBoundary', () => {
     );
     expect(screen.queryByTestId('ok')).not.toBeInTheDocument();
     expect(screen.getByText('Something went wrong')).toBeInTheDocument();
+    expect(JSON.parse(localStorage.getItem('gptme-last-render-error')!)).toMatchObject({
+      name: 'Error',
+      message: 'Test render error',
+    });
     expect(screen.getByRole('button', { name: /reload/i })).toBeInTheDocument();
   });
 
@@ -56,5 +62,20 @@ describe('ErrorBoundary', () => {
       </ErrorBoundary>
     );
     expect(screen.getByTestId('custom-fallback')).toBeInTheDocument();
+  });
+
+  it('catches a view that fails right after a resetKey change only once', () => {
+    const Bad = () => {
+      throw new Error('bad view');
+    };
+    const { rerender } = render(<ErrorBoundary resetKey="a">fine</ErrorBoundary>);
+    rerender(
+      <ErrorBoundary resetKey="b">
+        <Bad />
+      </ErrorBoundary>
+    );
+    const calls = (console.error as jest.Mock).mock.calls;
+    const caught = calls.filter(([m]) => m === 'ErrorBoundary caught:');
+    expect(caught).toHaveLength(1);
   });
 });

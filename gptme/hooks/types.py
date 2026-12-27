@@ -4,19 +4,25 @@ Contains Protocol classes, enums, dataclasses, and type aliases used
 throughout the hook infrastructure.
 """
 
+import contextvars
+import logging
+import threading
 from collections.abc import Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     Protocol,
 )
 
 from ..message import Message
 from .confirm import ToolConfirmHook
 from .elicitation import ElicitationHook
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..logmanager import Log, LogManager  # fmt: skip
@@ -37,7 +43,25 @@ class ToolExecuteData:
 
 @dataclass
 class ToolExecutePreData(ToolExecuteData):
-    """Data passed to TOOL_EXECUTE_PRE hooks."""
+    """Data passed to TOOL_EXECUTE_PRE hooks.
+
+    A hook that decides a call must not run calls :meth:`deny`. This is the
+    central policy seam: it fires for every tool, before any tool-specific
+    confirmation, so a hook does not have to become the confirmer (and consume
+    the user's decision) to block a call.
+    """
+
+    denials: list[str] = field(default_factory=list)
+
+    def deny(self, reason: str) -> None:
+        """Prevent execution, using a fallback explanation for blank reasons."""
+        reason = reason.strip() or "Denied by policy"
+        if reason not in self.denials:
+            self.denials.append(reason)
+
+    @property
+    def denied(self) -> bool:
+        return bool(self.denials)
 
 
 @dataclass
@@ -49,6 +73,21 @@ class ToolExecutePostData(ToolExecuteData):
     """
 
     result_msgs: tuple["Message", ...] | None = None
+
+
+@dataclass
+class TurnBlockedData:
+    """Data passed to TURN_BLOCKED observation hooks.
+
+    Fired when the agent is about to block on human input, before the
+    blocking call. This is a non-terminal observation event: hooks must not
+    answer the prompt (that would act on the human's behalf). Use it to
+    notify an out-of-band channel that attention is needed.
+    """
+
+    kind: Literal["confirmation", "elicitation"]
+    summary: str
+    tool: str | None = None
 
 
 class StopPropagation:
@@ -93,16 +132,10 @@ class HookType(str, Enum):
     # Turn: Complete user-assistant exchange
     TURN_PRE = "turn.pre"  # Before turn begins (once per turn)
     TURN_POST = "turn.post"  # After all steps complete (once per turn)
-    # Transform: Modify message content before storage/display
-    # Applied after assistant response, allows hook to rewrite content.
-    # The transform persists (modifies the stored message).
-    MESSAGE_TRANSFORM = "message.transform"
 
     # Tool lifecycle
     TOOL_EXECUTE_PRE = "tool.execute.pre"  # Before executing any tool
     TOOL_EXECUTE_POST = "tool.execute.post"  # After executing any tool
-    # Transform: Modify tool execution (input/output)
-    TOOL_TRANSFORM = "tool.transform"
 
     # File operations
     FILE_SAVE_PRE = "file.save.pre"  # Before saving a file
@@ -118,7 +151,6 @@ class HookType(str, Enum):
     GENERATION_PRE = "generation.pre"  # Before generating response
     GENERATION_POST = "generation.post"  # After generating response
     GENERATION_CHUNK = "generation.chunk"  # On each streamed response line
-    GENERATION_INTERRUPT = "generation.interrupt"  # Interrupt generation
 
     # Loop control
     LOOP_CONTINUE = "loop.continue"  # Decide whether/how to continue the chat loop
@@ -134,6 +166,18 @@ class HookType(str, Enum):
 
     # Elicitation (agent requests structured input from user)
     ELICIT = "elicit"  # Agent requests user input (text, choice, secret, form, etc.)
+
+    # Non-terminal observation: the agent is about to block waiting for human
+    # input (tool confirmation or elicitation). Fires just before the blocking
+    # call, so an out-of-band sink (e.g. phone notification) can raise
+    # attention. Hooks must NOT answer the prompt — that would act on the
+    # human's behalf.
+    TURN_BLOCKED = "turn.blocked"
+
+
+# Keep the public import available to plugins that filter supported hooks.
+# Every remaining HookType has a dispatch site (tests/test_hook_fire_sites.py).
+UNFIRED_HOOK_TYPES: dict[HookType, str] = {}
 
 
 # Protocol classes for different hook signatures
@@ -319,6 +363,18 @@ class CwdChangedHook(Protocol):
     ) -> Generator[Message | StopPropagation, None, None]: ...
 
 
+class TurnBlockedHook(Protocol):
+    """Observation hook fired before the agent blocks on human input.
+
+    This is a non-terminal event: it fires just before a tool confirmation or
+    elicitation waits for the user. The hook returns ``None`` and must not
+    answer the prompt. Register with ``async_mode=True`` so a slow
+    notification sink never delays the human prompt.
+    """
+
+    def __call__(self, data: TurnBlockedData) -> None: ...
+
+
 class FilePreSaveHook(Protocol):
     """Hook called before saving a file.
 
@@ -376,7 +432,53 @@ HookFunc = (
     | CacheInvalidatedHook
     | ToolConfirmHook
     | ElicitationHook
+    | TurnBlockedHook
 )
+
+
+def emit_turn_blocked(
+    kind: Literal["confirmation", "elicitation"],
+    summary: str,
+    tool: str | None = None,
+) -> None:
+    """Fire TURN_BLOCKED observation hooks just before the agent blocks.
+
+    Observation-only and never blocking: the emission runs in a daemon thread
+    under a copied context, regardless of each hook's ``async_mode``. A slow
+    sink must not delay the human prompt, and the ACP handler emits from the
+    event loop — a synchronous hook there would stall every session until the
+    permission timeout. Exceptions are logged and swallowed. Hooks that yield
+    messages are ignored — this is an observation event, not a message source.
+    """
+    from .registry import get_hooks, trigger_hook
+
+    # Nothing is listening: don't create a thread at all. This is the common
+    # case, and it keeps a thread-creation failure off the confirmation path.
+    if not any(hook.enabled for hook in get_hooks(HookType.TURN_BLOCKED)):
+        return
+
+    data = TurnBlockedData(kind=kind, summary=summary, tool=tool)
+    ctx = contextvars.copy_context()
+
+    def _run() -> None:
+        try:
+            for _ in trigger_hook(HookType.TURN_BLOCKED, data):
+                pass
+        except Exception:
+            logger.exception("Error emitting TURN_BLOCKED hooks")
+
+    try:
+        threading.Thread(
+            target=ctx.run,
+            args=(_run,),
+            daemon=True,
+            name=f"turn-blocked-{kind}",
+        ).start()
+    except Exception:
+        # Thread creation can fail (e.g. resource exhaustion). Emission is
+        # observation-only, so the prompt must still happen: callers treat an
+        # exception here as a failed confirmation and would skip the tool.
+        logger.exception("Failed to start TURN_BLOCKED emission thread")
 
 
 @dataclass

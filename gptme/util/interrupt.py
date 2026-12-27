@@ -5,9 +5,25 @@ Sets up a KeyboardInterrupt handler to handle Ctrl-C during the chat loop.
 import os
 import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import SupportsIndex
 
 from . import console
+
+
+class CliTermination(SystemExit):
+    """External CLI termination that must escape tool error capture."""
+
+
+class UserInterrupt(KeyboardInterrupt):
+    """The user's Ctrl+C or Stop, unlike one that code in a cell raises itself."""
+
+
+# Tracebacks print the class name, and the model reads "KeyboardInterrupt" there.
+UserInterrupt.__name__ = UserInterrupt.__qualname__ = "KeyboardInterrupt"
+
 
 # Use ContextVar for thread/session isolation
 # In server/multi-session scenarios, each session has its own interrupt state
@@ -34,7 +50,7 @@ def handle_keyboard_interrupt(signum, frame):  # pragma: no cover
     testing = bool(os.getenv("PYTEST_CURRENT_TEST"))
 
     if _interruptible_var.get() or testing:
-        raise KeyboardInterrupt
+        raise UserInterrupt
 
     _last_interrupt_time_var.set(current_time)
     console.print()
@@ -49,3 +65,272 @@ def set_interruptible():
 def clear_interruptible():
     """Clear the interruptible flag for the current context/session."""
     _interruptible_var.set(False)
+
+
+@contextmanager
+def interruptible() -> Generator[None, None, None]:
+    """Let Ctrl-C raise KeyboardInterrupt in this block, then restore the flag."""
+    before = _interruptible_var.get()
+    _interruptible_var.set(True)
+    try:
+        yield
+    finally:
+        _interruptible_var.set(before)
+
+
+# --- Interrupting a tool on another thread -----------------------------------
+#
+# Tools run on whatever thread runs the chat loop. In the TUI that is a worker
+# thread, which Ctrl+C (a key press in raw mode, not SIGINT) and signal-based
+# timeouts can't reach. These helpers interrupt such a thread: the exception
+# lands at its next Python bytecode, so a blocking C call (time.sleep, a
+# subprocess wait, a socket read) delays it. Killing the processes the tool
+# started unblocks a subprocess wait; interruptible_sleep() covers time.sleep.
+
+
+_raised_in: set[int] = set()  # threads that clear_pending() has something to do for
+
+
+def raise_in_thread(thread_id: int, exc: type[BaseException]) -> bool:
+    """Raise ``exc`` in another thread at its next bytecode."""
+    import ctypes
+
+    if exc is KeyboardInterrupt:
+        exc = UserInterrupt
+    _raised_in.add(thread_id)
+    return (
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(thread_id), ctypes.py_object(exc)
+        )
+        == 1
+    )
+
+
+def clear_pending(thread_id: int) -> None:
+    """Drop an exception raised with raise_in_thread() that hasn't landed yet.
+
+    Does nothing when none was raised: on Python 3.11, clearing an empty slot
+    makes the thread spin forever under a profiler or tracer (``--profile``).
+    """
+    if thread_id not in _raised_in:
+        return
+    import ctypes
+
+    _raised_in.discard(thread_id)
+    ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread_id), None)
+
+
+_tracking: dict[int, list[set[int]]] = {}  # thread id -> stack of pid sets
+_tracking_lock = threading.Lock()
+_popen_hooked = False
+
+
+def _hook_popen() -> None:
+    """Record the pid of each subprocess.Popen started on a tracking thread."""
+    global _popen_hooked
+    import subprocess
+
+    with _tracking_lock:
+        if _popen_hooked:
+            return
+        _popen_hooked = True
+    original = subprocess.Popen.__init__
+
+    def __init__(self, *args, **kwargs) -> None:
+        original(self, *args, **kwargs)
+        with _tracking_lock:
+            for pids in _tracking.get(threading.get_ident(), ()):
+                pids.add(self.pid)
+
+    subprocess.Popen.__init__ = __init__  # type: ignore[method-assign]
+
+
+def start_tracking() -> set[int]:
+    """Start recording processes this thread starts (via subprocess); the
+    returned set fills as they start. Nests; end with stop_tracking()."""
+    _hook_popen()
+    pids: set[int] = set()
+    with _tracking_lock:
+        _tracking.setdefault(threading.get_ident(), []).append(pids)
+    return pids
+
+
+def stop_tracking(pids: set[int]) -> None:
+    with _tracking_lock:
+        stack = _tracking.get(threading.get_ident(), [])
+        # by identity: nested sets are often equal (e.g. both empty), and
+        # removing an outer one would stop it from recording new processes
+        for i in reversed(range(len(stack))):
+            if stack[i] is pids:
+                del stack[i]
+                break
+        if not stack:
+            _tracking.pop(threading.get_ident(), None)
+
+
+def kill_processes(pids: set[int]) -> None:
+    """Kill tracked processes and their descendants: SIGTERM, then SIGKILL.
+
+    Only those in this process's group: persistent shells and background
+    jobs run in their own sessions and are managed separately. The tree is
+    listed once, so workers re-parented after SIGTERM are still killed.
+    """
+    import signal
+
+    from ..tools.shell import _descendant_pids
+
+    group = os.getpgrp()
+    targets: list[int] = []
+    for pid in pids:
+        try:
+            if os.getpgid(pid) != group:
+                continue
+        except ProcessLookupError:
+            continue
+        targets += [*_descendant_pids(pid), pid]
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in targets:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        if sig == signal.SIGTERM and targets:
+            time.sleep(0.2)
+
+
+class ToolInterrupt:
+    """Lets another thread stop the tool that this thread is running.
+
+    The worker calls start() before a tool and end() after it. interrupt()
+    does nothing outside that window, so it never lands in other code.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._thread_id: int | None = None
+        self._processes: set[int] = set()
+
+    def start(self) -> None:
+        self._processes = start_tracking()
+        with self._lock:
+            self._thread_id = threading.get_ident()
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._thread_id is not None
+
+    def end(self) -> None:
+        # Set once this call has closed the window, so a retry after an
+        # interrupt that landed below still stops the tracking.
+        closed = False
+        while True:
+            # The interrupt can still land here, or be pending.
+            try:
+                with self._lock:
+                    if self._thread_id is not None:
+                        closed = True
+                        self._thread_id = None
+                    elif not closed:
+                        return
+                    clear_pending(threading.get_ident())
+                break
+            except KeyboardInterrupt:
+                continue
+        stop_tracking(self._processes)
+
+    def interrupt(self, *, wait: bool = False) -> None:
+        with self._lock:
+            if self._thread_id is None:
+                return
+            raise_in_thread(self._thread_id, KeyboardInterrupt)
+            processes = set(self._processes)
+        if os.name == "nt":  # kill_processes needs POSIX process groups
+            return
+        # A stopping headless parent must finish escalation before it exits.
+        if wait:
+            kill_processes(processes)
+        else:
+            threading.Thread(
+                target=kill_processes, args=(processes,), daemon=True
+            ).start()
+
+
+# Chat loops on worker threads whose running tool another thread may stop
+# (thread-mode sub-agents). Outside stoppable_worker(), tool_window() does nothing.
+_workers: dict[threading.Thread, tuple[ToolInterrupt, threading.Event]] = {}
+
+
+@contextmanager
+def stoppable_worker() -> Generator[None, None, None]:
+    """Let stop_worker_tool() reach the tools this thread runs in this block."""
+    thread = threading.current_thread()
+    tool = ToolInterrupt()
+    _workers[thread] = (tool, threading.Event())
+    try:
+        yield
+    finally:
+        tool.end()
+        _workers.pop(thread, None)
+
+
+def enter_tool_window() -> ToolInterrupt | None:
+    """Open the window in which stop_worker_tool() reaches this thread.
+
+    Returns what to call end() on, or None on a thread that isn't stoppable
+    or whose window is already open: a tool run by another tool shares its
+    caller's window, and closing that would put the caller out of reach.
+    """
+    worker = _workers.get(threading.current_thread())
+    if worker is None or worker[0].active:
+        return None
+    worker[0].start()
+    return worker[0]
+
+
+def raise_if_worker_stopped() -> None:
+    """Raise if this thread was stopped before its next tool started."""
+    worker = _workers.get(threading.current_thread())
+    if worker is not None and worker[1].is_set():
+        raise KeyboardInterrupt
+
+
+def stop_worker_tool(thread: threading.Thread) -> None:
+    """Stop the tool that a stoppable worker runs, and any it would start next."""
+    worker = _workers.get(thread)
+    if worker is None or worker[1].is_set():
+        return
+    worker[1].set()
+    worker[0].interrupt(wait=True)
+
+
+_real_sleep = time.sleep
+
+
+def _sliced_sleep(secs: "float | SupportsIndex") -> None:
+    """time.sleep that an exception raised from another thread can stop."""
+    secs = float(secs)
+    if secs < 0:
+        raise ValueError("sleep length must be non-negative")
+    end = time.monotonic() + secs
+    while (left := end - time.monotonic()) > 0:
+        _real_sleep(min(left, 0.1))
+
+
+class interruptible_sleep:
+    """Within this block, ``time.sleep`` can be interrupted from another
+    thread (it sleeps in short slices). Process-wide while active; nests."""
+
+    _depth = 0
+    _lock = threading.Lock()
+
+    def __enter__(self) -> None:
+        with self._lock:
+            type(self)._depth += 1
+            time.sleep = _sliced_sleep
+
+    def __exit__(self, *exc: object) -> None:
+        with self._lock:
+            type(self)._depth -= 1
+            if not self._depth:
+                time.sleep = _real_sleep

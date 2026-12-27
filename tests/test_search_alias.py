@@ -8,10 +8,22 @@ import sys
 from pathlib import Path
 from unittest.mock import ANY, patch
 
+import click
 import pytest
 from click.testing import CliRunner
 
 from gptme.cli.main import main
+from gptme.tui.main import main as tui
+
+
+@pytest.fixture(autouse=True)
+def _no_same_env_gptme_util(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the mocked PATH lookup the only gptme-util source in this module.
+
+    Otherwise the real gptme-util beside the test interpreter wins.
+    """
+    monkeypatch.setattr("gptme.cli.main._env_bin_dir", lambda: tmp_path)
+
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,7 +65,9 @@ class TestSearchAlias:
         """
         with (
             patch("gptme.tools.chats.search_chats") as mock_search,
-            patch.object(importlib.import_module("gptme.chat"), "chat"),
+            patch.object(
+                importlib.import_module("gptme.chat"), "chat", return_value=False
+            ),
         ):
             runner.invoke(
                 main,
@@ -91,7 +105,9 @@ class TestSearchAlias:
         with (
             patch("gptme.tools.chats.search_chats") as mock_search,
             patch("gptme.cli.main.shutil.which", return_value=None),
-            patch.object(importlib.import_module("gptme.chat"), "chat") as mock_chat,
+            patch.object(
+                importlib.import_module("gptme.chat"), "chat", return_value=False
+            ) as mock_chat,
         ):
             result = runner.invoke(main, ["--", "search"])
         assert result.exit_code == 0
@@ -134,7 +150,9 @@ class TestPluginDispatch:
         """gptme unknowncmd with no gptme-unknowncmd in PATH falls through to normal CLI."""
         with (
             patch("gptme.cli.main.shutil.which", return_value=None),
-            patch.object(importlib.import_module("gptme.chat"), "chat"),
+            patch.object(
+                importlib.import_module("gptme.chat"), "chat", return_value=False
+            ),
         ):
             # Normal CLI starts a chat session; shutil.which returning None means no dispatch
             runner.invoke(main, ["unknowncmd"])
@@ -156,7 +174,9 @@ class TestPluginDispatch:
                 return_value="/usr/local/bin/gptme-sessions",
             ),
             patch("gptme.cli.main.subprocess.call") as mock_call,
-            patch.object(importlib.import_module("gptme.chat"), "chat"),
+            patch.object(
+                importlib.import_module("gptme.chat"), "chat", return_value=False
+            ),
         ):
             result = runner.invoke(main, ["--", "sessions"])
         assert result.exit_code == 0
@@ -311,33 +331,29 @@ class TestUtilSubcommandMirroring:
     def test_util_subcmd_after_unknown_option_does_not_dispatch(
         self, runner: CliRunner
     ):
-        """gptme --bogus chats list --help shows gptme help, not gptme-util.
-
-        With ignore_unknown_options=True, Click treats '--bogus' as a positional.
-        The scanner mirrors this: unknown long options stop the scan without
-        enabling util dispatch, so allow_interspersed_args stays True and
-        --help fires as an eager option showing gptme's top-level help.
-        """
+        """Unknown leading long options fail without utility dispatch."""
         with (
             patch("gptme.cli.main.shutil.which", return_value=None),
             patch("gptme.cli.main.subprocess.call") as mock_call,
         ):
             result = runner.invoke(main, ["--bogus", "chats", "list", "--help"])
-        assert "Usage:" in result.output
-        assert result.exit_code == 0
+        assert "No such option" in result.output
+        assert "--bogus" in result.output
+        assert result.exit_code == 2
         mock_call.assert_not_called()
 
     def test_util_subcmd_after_unknown_short_option_does_not_dispatch(
         self, runner: CliRunner
     ):
-        """gptme -x chats list --help shows gptme help, not gptme-util."""
+        """Unknown leading short options fail without utility dispatch."""
         with (
             patch("gptme.cli.main.shutil.which", return_value=None),
             patch("gptme.cli.main.subprocess.call") as mock_call,
         ):
             result = runner.invoke(main, ["-x", "chats", "list", "--help"])
-        assert "Usage:" in result.output
-        assert result.exit_code == 0
+        assert "No such option" in result.output
+        assert "-x" in result.output
+        assert result.exit_code == 2
         mock_call.assert_not_called()
 
     def test_util_subcmd_skipped_for_version_flag(self, runner: CliRunner):
@@ -452,3 +468,157 @@ class TestUtilParentProgName:
         output = _util_stats_days_zero_output(parent_prog=None)
         assert "Usage: gptme-util stats" in output
         assert "Try 'gptme-util stats --help'" in output
+
+
+@pytest.mark.parametrize(
+    ("args", "unknown"),
+    [
+        (["--modle", "gpt-4o", "fix the bug"], "--modle"),
+        (["--modle=gpt-4o", "fix the bug"], "--modle"),
+        (["-c", "fix the bug"], "-c"),
+        (["-nx", "fix the bug"], "-x"),
+        (["--workspace", ".", "--modle", "fix the bug"], "--modle"),
+    ],
+)
+def test_unknown_leading_option_never_starts_session(
+    runner: CliRunner, args: list[str], unknown: str
+) -> None:
+    with patch.object(main, "callback") as session:
+        result = runner.invoke(main, args)
+    assert result.exit_code == 2, result.output
+    assert "No such option" in result.output
+    assert unknown in result.output
+    if unknown == "--modle":
+        assert "Did you mean" in result.output
+        assert "--model" in result.output
+    session.assert_not_called()
+
+
+@pytest.mark.parametrize("args", [["--", "--modle"], ["hello", "--modle"]])
+def test_option_like_prompt_text_is_preserved(args: list[str]) -> None:
+    with main.make_context("gptme", args) as ctx:
+        assert ctx.params["prompts"][-1] == "--modle"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["hello", "-", "- item"],
+        ["- item"],
+        ["-  item", "-m", "mock/echo"],
+        ["hello", "-", "- item", "--model", "mock/echo"],
+    ],
+)
+@pytest.mark.parametrize("command", [main, tui], ids=["gptme", "gptme-tui"])
+def test_markdown_list_item_prompt_is_not_an_option(
+    command: click.Command, args: list[str]
+) -> None:
+    # Click used to split "- item" as a short-option cluster: "-t em".
+    with command.make_context("gptme", args[:]) as ctx:
+        item = next(a for a in args if a[:1] == "-" and a[1:2].isspace())
+        assert item in ctx.params["prompts"]
+        assert not ctx.params.get("tool_allowlist")
+        assert "\ue000" not in "".join(ctx.params["prompts"])
+        if "mock/echo" in args:
+            assert ctx.params["model"] == "mock/echo"
+
+
+@pytest.mark.parametrize("command", [main, tui], ids=["gptme", "gptme-tui"])
+@pytest.mark.parametrize("option", ["-w", "-vw", "-vvw", "-vw- workspace"])
+def test_dash_text_workspace_option_value_is_kept(
+    command: click.Command,
+    option: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    workspace = tmp_path / "- workspace"
+    workspace.mkdir()
+    args = [option]
+    if option != "-vw- workspace":
+        args.append("- workspace")
+    with command.make_context("gptme", [*args, "- item"]) as ctx:
+        assert Path(ctx.params["workspace"]).resolve() == workspace
+        assert ctx.params["prompts"] == ("- item",)
+
+
+@pytest.mark.parametrize(
+    ("args", "resume", "prompts"),
+    [
+        (["-r", "- item"], "", ("- item",)),
+        (["--resume", "- item"], "", ("- item",)),
+        (["-vr", "- item"], "", ("- item",)),
+        (["-r", "- item", "-m", "mock/echo"], "", ("- item",)),
+        (["hello", "-r", "- item"], "", ("hello", "- item")),
+        (["-r", "my-conv", "- item"], "my-conv", ("- item",)),
+        (["--resume=my-conv", "- item"], "my-conv", ("- item",)),
+        (["-rmy-conv", "- item"], "my-conv", ("- item",)),
+        (["-r", "-", "- item"], "-", ("- item",)),
+        (["-r", "--", "- item"], "", ("- item",)),
+        (["-r", "-m", "mock/echo", "- item"], "", ("- item",)),
+    ],
+)
+def test_tui_optional_resume_value_keeps_dash_text_prompt(
+    args: list[str], resume: str, prompts: tuple[str, ...]
+) -> None:
+    with tui.make_context("gptme-tui", args[:]) as ctx:
+        assert ctx.params["resume"] == resume
+        assert ctx.params["prompts"] == prompts
+        assert not ctx.params.get("tool_allowlist")
+        assert ctx.params["model"] == ("mock/echo" if "mock/echo" in args else None)
+
+
+@pytest.mark.parametrize("command", [main, tui], ids=["gptme", "gptme-tui"])
+@pytest.mark.parametrize(
+    "literal",
+    [
+        "\ue000gptme-dash-text-0",
+        "\ue000gptme-dash-text-1",
+        "\ue000gptme-dash-text-0\ue000",
+        "x\ue000gptme-dash-text-",
+    ],
+)
+def test_placeholder_shaped_argument_is_kept_literally(
+    command: click.Command, literal: str
+) -> None:
+    with command.make_context("gptme", ["- item", literal, "-  other"]) as ctx:
+        assert ctx.params["prompts"] == ("- item", literal, "-  other")
+
+
+def test_option_value_that_names_an_option_does_not_consume_prompt() -> None:
+    with main.make_context("gptme", ["--system", "--model", "- item"]) as ctx:
+        assert ctx.params["prompt_system"] == "--model"
+        assert ctx.params["prompts"] == ("- item",)
+        assert not ctx.params["tool_allowlist"]
+
+
+def test_markdown_list_item_as_option_value_is_kept() -> None:
+    with main.make_context("gptme", ["--system", "- be terse", "hello"]) as ctx:
+        assert ctx.params["prompt_system"] == "- be terse"
+        assert ctx.params["prompts"] == ("hello",)
+
+
+@pytest.mark.parametrize(
+    ("option", "name"),
+    [("--no-stream", "stream"), ("--no-prune-tool-output", "prune_tool_output")],
+)
+def test_negative_boolean_options_remain_valid(option: str, name: str) -> None:
+    with main.make_context("gptme", [option, "hello"]) as ctx:
+        assert ctx.params[name] is False
+
+
+def test_option_like_value_is_not_rejected() -> None:
+    with main.make_context("gptme", ["--system", "--modle", "hello"]) as ctx:
+        assert ctx.params["prompt_system"] == "--modle"
+
+
+def test_utility_shortcut_keeps_unknown_options(runner: CliRunner) -> None:
+    with (
+        patch("gptme.cli.main.shutil.which", return_value="/usr/local/bin/gptme-util"),
+        patch("gptme.cli.main.subprocess.call", return_value=0) as forward,
+    ):
+        result = runner.invoke(main, ["chats", "list", "--flag"])
+    assert result.exit_code == 0, result.output
+    forward.assert_called_once_with(
+        ["/usr/local/bin/gptme-util", "chats", "list", "--flag"], env=ANY
+    )

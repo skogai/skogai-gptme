@@ -1,5 +1,6 @@
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useState } from 'react';
 import { stopSpeaking, type TtsProvider } from '../utils/tts';
+import { WINDOW_TITLE_MODES, type WindowTitleMode } from '../utils/title';
 
 export interface Settings {
   chimeEnabled: boolean;
@@ -58,15 +59,18 @@ export interface Settings {
    */
   sttAuthToken: string;
   /**
-   * WebSocket URL for the gptme-voice-server /voice endpoint, e.g. ws://localhost:5700/voice.
-   * Leave empty to hide the VoiceButton.
+   * When true (default), consecutive assistant steps and their tool results within
+   * a turn are collapsed into a single expandable group — one block per turn.
+   * Disable to fall back to one-block-per-message view for debugging.
    */
-  voiceServerUrl: string;
+  groupTurns: boolean;
   /**
-   * When true, tool execution prompts are skipped and all tools are auto-confirmed.
-   * Equivalent to --no-confirm in the CLI (also known as "YOLO mode").
+   * What the (native) window title exposes about the viewed session, so tools
+   * like ActivityWatch can attribute focused time to a session. See
+   * utils/title.ts for the marker format. Default 'title' keeps the historical
+   * "gptme - <title>" title; 'app' exposes nothing.
    */
-  noConfirmMode: boolean;
+  windowTitleMode: WindowTitleMode;
 }
 
 interface SettingsContextType {
@@ -88,8 +92,8 @@ const defaultSettings: Settings = {
   ttsServerUrl: '',
   ttsAuthToken: '',
   sttAuthToken: '',
-  voiceServerUrl: '',
-  noConfirmMode: false,
+  groupTurns: true,
+  windowTitleMode: 'title',
 };
 
 function loadSettingsFromStorage(): Settings {
@@ -99,7 +103,10 @@ function loadSettingsFromStorage(): Settings {
       const parsed = JSON.parse(savedSettings);
       // Existing users who pre-date hasCompletedSetup should not see the wizard
       const hasCompletedSetup = parsed.hasCompletedSetup ?? true;
-      return { ...defaultSettings, ...parsed, hasCompletedSetup };
+      const windowTitleMode = WINDOW_TITLE_MODES.includes(parsed.windowTitleMode)
+        ? parsed.windowTitleMode
+        : defaultSettings.windowTitleMode;
+      return { ...defaultSettings, ...parsed, hasCompletedSetup, windowTitleMode };
     }
   } catch (error) {
     console.error('Failed to load settings from localStorage:', error);
@@ -121,7 +128,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // Initialize synchronously from localStorage to prevent a flash of the setup wizard
   const [settings, setSettings] = useState<Settings>(loadSettingsFromStorage);
 
-  const updateSettings = (updates: Partial<Settings>) => {
+  const updateSettings = useCallback((updates: Partial<Settings>) => {
     if (updates.ttsEnabled === false) {
       stopSpeaking();
     }
@@ -135,7 +142,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       return newSettings;
     });
-  };
+  }, []);
 
   const resetSettings = () => {
     stopSpeaking();

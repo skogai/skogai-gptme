@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -14,10 +15,12 @@ from gptme.llm.llm_grok_subscription import (
     OAUTH_ISSUER,
     SubscriptionAuth,
     _load_grok_cli_tokens,
+    _load_grok_cli_tokens_with_key,
     _load_stored_tokens,
     _parse_expires_at,
     _refresh_access_token,
     _save_tokens,
+    _update_grok_cli_tokens,
     get_auth,
     init,
 )
@@ -134,6 +137,334 @@ def test_load_grok_cli_tokens_fallback_rejects_different_client(tmp_path):
     ):
         auth = _load_grok_cli_tokens()
     assert auth is None
+
+
+def test_update_grok_cli_tokens_writes_back_variant_key(tmp_path):
+    """Write-back uses the same key the loader accepted, not only GROK_AUTH_KEY.
+
+    Otherwise a refresh spends the refresh token stored under a variant key and
+    auth.json keeps the spent one (gptme/gptme#5218 item 9).
+    """
+    variant_key = f"https://auth2.x.ai::{OAUTH_CLIENT_ID}"
+    other_key = "https://auth.x.ai::different-client-id"
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {
+                variant_key: {
+                    "key": "old-token",
+                    "refresh_token": "spent-refresh",
+                    "expires_at": "2000-01-01T00:00:00.000000000Z",
+                },
+                other_key: {"key": "other", "refresh_token": "other-refresh"},
+            }
+        )
+    )
+    refreshed = SubscriptionAuth(
+        access_token="new-token",
+        refresh_token="new-refresh",
+        expires_at=time.time() + 3600,
+    )
+    with patch(
+        "gptme.llm.llm_grok_subscription._get_grok_cli_auth_path",
+        return_value=auth_file,
+    ):
+        _update_grok_cli_tokens(refreshed)
+        reloaded = _load_grok_cli_tokens()
+
+    data = json.loads(auth_file.read_text())
+    assert data[variant_key]["key"] == "new-token"
+    assert data[variant_key]["refresh_token"] == "new-refresh"
+    assert GROK_AUTH_KEY not in data
+    assert data[other_key] == {"key": "other", "refresh_token": "other-refresh"}
+    assert reloaded is not None
+    assert reloaded.refresh_token == "new-refresh"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="grok CLI write-back uses flock")
+def test_update_grok_cli_tokens_fsyncs_before_replace(tmp_path):
+    """Rotated tokens must reach disk before the rename publishes them, and the
+    directory is synced after it (power-loss durability, gptme/gptme#6084).
+
+    The provider may already have spent the old refresh token, so a crash after
+    the rename must not leave an empty auth.json (forces ``grok login``).
+    """
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {
+                GROK_AUTH_KEY: {
+                    "key": "old-token",
+                    "refresh_token": "old-refresh",
+                    "expires_at": "2000-01-01T00:00:00.000000000Z",
+                }
+            }
+        )
+    )
+    refreshed = SubscriptionAuth(
+        access_token="new-token",
+        refresh_token="new-refresh",
+        expires_at=time.time() + 3600,
+    )
+    events: list[str] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def _fsync(fd: int) -> None:
+        events.append("fsync")
+        real_fsync(fd)
+
+    def _replace(src, dst):
+        events.append("replace")
+        real_replace(src, dst)
+
+    with (
+        patch(
+            "gptme.llm.llm_grok_subscription._get_grok_cli_auth_path",
+            return_value=auth_file,
+        ),
+        patch("os.fsync", _fsync),
+        patch("os.replace", _replace),
+        patch(
+            "gptme.llm.llm_grok_subscription.fsync_directory",
+            lambda d: events.append(f"dir:{d}"),
+        ),
+    ):
+        _update_grok_cli_tokens(refreshed)
+
+    assert events == ["fsync", "replace", f"dir:{tmp_path}"]
+    assert json.loads(auth_file.read_text())[GROK_AUTH_KEY]["key"] == "new-token"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="st_mode is not an ACL on Windows")
+@pytest.mark.parametrize("initial_mode", [0o600, 0o644])
+def test_update_grok_cli_tokens_keeps_auth_file_private(tmp_path, initial_mode):
+    """Write-back must not install a world-readable auth.json.
+
+    The temp file used to be created at 0666 & ~umask and swapped in, so every
+    refresh permanently widened ~/.grok/auth.json and exposed the live refresh
+    token to other local users (gptme/gptme#5226).
+    """
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {
+                GROK_AUTH_KEY: {
+                    "key": "old-token",
+                    "refresh_token": "old-refresh",
+                    "expires_at": "2000-01-01T00:00:00.000000000Z",
+                }
+            }
+        )
+    )
+    auth_file.chmod(initial_mode)
+    refreshed = SubscriptionAuth(
+        access_token="new-token",
+        refresh_token="new-refresh",
+        expires_at=time.time() + 3600,
+    )
+    with patch(
+        "gptme.llm.llm_grok_subscription._get_grok_cli_auth_path",
+        return_value=auth_file,
+    ):
+        _update_grok_cli_tokens(refreshed)
+
+    data = json.loads(auth_file.read_text())
+    assert data[GROK_AUTH_KEY]["refresh_token"] == "new-refresh"
+    mode = stat.S_IMODE(auth_file.stat().st_mode)
+    assert mode & 0o077 == 0
+    if initial_mode == 0o600:
+        assert mode == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="grok CLI write-back uses flock")
+def test_update_grok_cli_tokens_survives_stale_temp_file(tmp_path):
+    """A staging path from a crashed run must not discard the refreshed tokens."""
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {
+                GROK_AUTH_KEY: {
+                    "key": "old-token",
+                    "refresh_token": "spent-refresh",
+                    "expires_at": "2000-01-01T00:00:00.000000000Z",
+                }
+            }
+        )
+    )
+    # Occupy the old PID-named staging path with something no open can reuse:
+    # a fixed ``auth.json.tmp.<pid>`` name would fail here, a fresh name won't.
+    (tmp_path / f"auth.json.tmp.{os.getpid()}").mkdir()
+    refreshed = SubscriptionAuth(
+        access_token="new-token",
+        refresh_token="new-refresh",
+        expires_at=time.time() + 3600,
+    )
+    with patch(
+        "gptme.llm.llm_grok_subscription._get_grok_cli_auth_path",
+        return_value=auth_file,
+    ):
+        _update_grok_cli_tokens(refreshed)
+
+    data = json.loads(auth_file.read_text())
+    assert data[GROK_AUTH_KEY]["refresh_token"] == "new-refresh"
+    leftovers = sorted(p.name for p in tmp_path.glob("auth.json.tmp.*"))
+    assert leftovers == [f"auth.json.tmp.{os.getpid()}"]  # only the planted one
+
+
+def test_update_grok_cli_tokens_ignores_other_clients(tmp_path):
+    """Write-back never touches an entry belonging to a different OAuth client."""
+    other_key = "https://auth.x.ai::different-client-id"
+    original = {other_key: {"key": "other", "refresh_token": "other-refresh"}}
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps(original))
+    with patch(
+        "gptme.llm.llm_grok_subscription._get_grok_cli_auth_path",
+        return_value=auth_file,
+    ):
+        _update_grok_cli_tokens(_make_auth())
+    assert json.loads(auth_file.read_text()) == original
+
+
+def test_update_grok_cli_tokens_writes_only_the_loaded_key(tmp_path):
+    """A new login under another key is never overwritten by our refresh.
+
+    ``GROK_AUTH_KEY`` is present so a write-back that ignored ``source_key``
+    would pick it via the fallback lookup and fail the assertions below.
+    """
+    loaded_key = f"https://auth2.x.ai::{OAUTH_CLIENT_ID}"
+    new_login_key = f"https://auth3.x.ai::{OAUTH_CLIENT_ID}"
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {
+                GROK_AUTH_KEY: {
+                    "key": "exact-key-token",
+                    "refresh_token": "exact-key-refresh",
+                },
+                loaded_key: {
+                    "key": "old-token",
+                    "refresh_token": "spent-refresh",
+                    "expires_at": "2000-01-01T00:00:00.000000000Z",
+                },
+                new_login_key: {
+                    "key": "new-login",
+                    "refresh_token": "new-login-refresh",
+                },
+            }
+        )
+    )
+    refreshed = SubscriptionAuth(
+        access_token="new-token",
+        refresh_token="new-refresh",
+        expires_at=time.time() + 3600,
+    )
+    with patch(
+        "gptme.llm.llm_grok_subscription._get_grok_cli_auth_path",
+        return_value=auth_file,
+    ):
+        _update_grok_cli_tokens(
+            refreshed,
+            source_key=loaded_key,
+            expected_refresh_token="spent-refresh",
+        )
+
+    data = json.loads(auth_file.read_text())
+    assert data[loaded_key]["refresh_token"] == "new-refresh"
+    assert data[new_login_key] == {
+        "key": "new-login",
+        "refresh_token": "new-login-refresh",
+    }
+    assert data[GROK_AUTH_KEY] == {
+        "key": "exact-key-token",
+        "refresh_token": "exact-key-refresh",
+    }
+
+
+def test_update_grok_cli_tokens_skips_when_entry_changed(tmp_path):
+    """If the same key was re-logged-in, do not clobber the fresher session."""
+    key = f"https://auth2.x.ai::{OAUTH_CLIENT_ID}"
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps({key: {"key": "relogin", "refresh_token": "relogin-refresh"}})
+    )
+    refreshed = SubscriptionAuth(
+        access_token="new-token",
+        refresh_token="new-refresh",
+        expires_at=time.time() + 3600,
+    )
+    with patch(
+        "gptme.llm.llm_grok_subscription._get_grok_cli_auth_path",
+        return_value=auth_file,
+    ):
+        _update_grok_cli_tokens(
+            refreshed,
+            source_key=key,
+            expected_refresh_token="spent-refresh",
+        )
+
+    data = json.loads(auth_file.read_text())
+    assert data[key] == {"key": "relogin", "refresh_token": "relogin-refresh"}
+
+
+def test_load_grok_cli_tokens_null_exact_key_falls_back(tmp_path):
+    """A null ``GROK_AUTH_KEY`` must not shadow a usable variant entry."""
+    variant_key = f"https://auth2.x.ai::{OAUTH_CLIENT_ID}"
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {
+                GROK_AUTH_KEY: None,
+                variant_key: {
+                    "key": "tok",
+                    "refresh_token": "ref",
+                    "expires_at": "2000-01-01T00:00:00.000000000Z",
+                },
+            }
+        )
+    )
+    with patch(
+        "gptme.llm.llm_grok_subscription._get_grok_cli_auth_path",
+        return_value=auth_file,
+    ):
+        loaded = _load_grok_cli_tokens_with_key()
+        assert loaded is not None
+        assert loaded[0] == variant_key
+
+        _update_grok_cli_tokens(
+            SubscriptionAuth(
+                access_token="new-token",
+                refresh_token="new-refresh",
+                expires_at=time.time() + 3600,
+            ),
+            source_key=variant_key,
+            expected_refresh_token="ref",
+        )
+
+    data = json.loads(auth_file.read_text())
+    assert data[variant_key]["refresh_token"] == "new-refresh"
+    assert data[GROK_AUTH_KEY] is None
+
+
+def test_load_grok_cli_tokens_with_key_returns_loaded_key(tmp_path):
+    """The loader exposes the key so the write-back can target it."""
+    variant_key = f"https://auth2.x.ai::{OAUTH_CLIENT_ID}"
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {variant_key: {"key": "tok", "refresh_token": "ref", "expires_at": ""}}
+        )
+    )
+    with patch(
+        "gptme.llm.llm_grok_subscription._get_grok_cli_auth_path",
+        return_value=auth_file,
+    ):
+        loaded = _load_grok_cli_tokens_with_key()
+
+    assert loaded is not None
+    key, auth = loaded
+    assert key == variant_key
+    assert auth.access_token == "tok"
 
 
 # ── _save_tokens / _load_stored_tokens ──────────────────────────────────────
@@ -333,7 +664,12 @@ def test_init_registers_openai_client(tmp_path):
     assert call_args.args[0] == "grok-subscription"
     assert call_args.kwargs["api_key"] == "cli-access-token"
     assert "cli-chat-proxy.grok.com" in call_args.kwargs["base_url"]
-    assert call_args.kwargs.get("default_headers", {}).get("x-grok-client-version")
+    sent_version = call_args.kwargs.get("default_headers", {}).get(
+        "x-grok-client-version"
+    )
+    assert sent_version
+    # xAI's proxy answers HTTP 426 below 1.0.13 (0.1.202 was rejected 2026-10-02).
+    assert tuple(int(p) for p in sent_version.split(".")) >= (1, 0, 13)
 
     mod._auth = None
 
@@ -446,3 +782,113 @@ def test_grok_46_is_registered():
     assert meta.provider == "grok-subscription"
     assert meta.model == "grok-4.6"
     assert meta.context == 500_000
+
+
+# ── client-reuse regression ──────────────────────────────────────────────────
+
+
+def _run_grok_paths(auth):
+    """Run the production _chat_complete and _stream paths for grok-subscription
+    with the downstream OpenAI call stubbed, counting _init_openai_client calls."""
+    from gptme.llm import _chat_complete, _stream, llm_openai
+    from gptme.message import Message
+
+    builds = 0
+    original_init = llm_openai._init_openai_client
+
+    def counting_init(provider, **kwargs):
+        nonlocal builds
+        if provider == "grok-subscription":
+            builds += 1
+        return original_init(provider, **kwargs)
+
+    messages = [Message(role="user", content="hello")]
+
+    def stream_stub(*args, **kwargs):
+        yield "ok"
+
+    with (
+        patch("gptme.llm.llm_grok_subscription.get_auth", return_value=auth),
+        patch("gptme.llm.llm_openai._init_openai_client", side_effect=counting_init),
+        patch("gptme.llm.llm_openai.chat", return_value=("ok", None)),
+        patch("gptme.llm.llm_openai.stream", side_effect=stream_stub),
+    ):
+        try:
+            _chat_complete(messages, "grok-subscription/grok-4.6", tools=None)
+            _chat_complete(messages, "grok-subscription/grok-4.6", tools=None)
+            list(_stream(messages, "grok-subscription/grok-4.6", tools=None))
+            list(_stream(messages, "grok-subscription/grok-4.6", tools=None))
+        finally:
+            llm_openai.clients.pop("grok-subscription", None)
+    return builds
+
+
+def test_grok_client_not_rebuilt_when_token_unchanged():
+    """Two consecutive production-path requests with a stable token must build
+    the client exactly once — rebuilding per-request leaks the old pool."""
+    auth = SubscriptionAuth(
+        access_token="stable-token",
+        refresh_token="rt",
+        expires_at=9_999_999_999.0,
+    )
+    builds = _run_grok_paths(auth)
+    assert builds == 1, (
+        f"_init_openai_client was called {builds} time(s) across 4 production-path "
+        "requests with an unchanged token; expected 1"
+    )
+
+
+def test_grok_client_rebuilt_when_token_changes():
+    """A rotated access token must trigger exactly one rebuild."""
+    auth_a = SubscriptionAuth(
+        access_token="old-token", refresh_token="rt", expires_at=9_999_999_999.0
+    )
+    auth_b = SubscriptionAuth(
+        access_token="new-token", refresh_token="rt", expires_at=9_999_999_999.0
+    )
+
+    # Alternate get_auth results: old token for first pair, new for the rest.
+    responses = iter([auth_a, auth_a, auth_b, auth_b])
+
+    def rotating_auth():
+        return next(responses)
+
+    from gptme.llm import llm_openai
+
+    builds = 0
+    original_init = llm_openai._init_openai_client
+
+    def counting_init(provider, **kwargs):
+        nonlocal builds
+        if provider == "grok-subscription":
+            builds += 1
+        return original_init(provider, **kwargs)
+
+    from gptme.llm import _chat_complete, _stream
+    from gptme.message import Message
+
+    messages = [Message(role="user", content="hello")]
+
+    def stream_stub(*args, **kwargs):
+        yield "ok"
+
+    with (
+        patch(
+            "gptme.llm.llm_grok_subscription.get_auth",
+            side_effect=rotating_auth,
+        ),
+        patch("gptme.llm.llm_openai._init_openai_client", side_effect=counting_init),
+        patch("gptme.llm.llm_openai.chat", return_value=("ok", None)),
+        patch("gptme.llm.llm_openai.stream", side_effect=stream_stub),
+    ):
+        try:
+            _chat_complete(messages, "grok-subscription/grok-4.6", tools=None)
+            _chat_complete(messages, "grok-subscription/grok-4.6", tools=None)
+            list(_stream(messages, "grok-subscription/grok-4.6", tools=None))
+            list(_stream(messages, "grok-subscription/grok-4.6", tools=None))
+        finally:
+            llm_openai.clients.pop("grok-subscription", None)
+
+    assert builds == 2, (
+        f"Expected exactly 2 rebuilds (initial + rotation), got {builds}"
+    )

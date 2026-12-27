@@ -38,10 +38,13 @@ if TYPE_CHECKING:
 _REQUIRED_X11_TOOLS = ("Xvfb", "xdotool", "scrot", "xterm", "fluxbox", "convert")
 _MISSING_X11_TOOLS = [c for c in _REQUIRED_X11_TOOLS if not shutil.which(c)]
 
-pytestmark = pytest.mark.skipif(
-    bool(_MISSING_X11_TOOLS),
-    reason=f"x11 tools missing: {', '.join(_MISSING_X11_TOOLS)}",
-)
+pytestmark = [
+    pytest.mark.slow,
+    pytest.mark.skipif(
+        bool(_MISSING_X11_TOOLS),
+        reason=f"x11 tools missing: {', '.join(_MISSING_X11_TOOLS)}",
+    ),
+]
 
 
 def _cmd_ok(*cmds: str) -> bool:
@@ -334,6 +337,7 @@ def test_type_changes_screen(xterm_window, monkeypatch):
 
 @pytest.mark.x11
 @pytest.mark.integration
+@pytest.mark.timeout(15)
 def test_wait_for_change_detects_terminal_output(xterm_window, monkeypatch):
     """wait_for_change returns as soon as the xterm renders new output.
 

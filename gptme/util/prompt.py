@@ -1,13 +1,14 @@
-import io
 import logging
 import os
 import re
+import shlex
+import threading
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, cast
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
@@ -22,13 +23,23 @@ from prompt_toolkit.shortcuts import CompleteStyle
 from prompt_toolkit.styles import Style
 from pygments.lexer import RegexLexer
 from pygments.token import Name, Text
-from rich.console import Console
 
 from ..dirs import get_pt_history_file
 from .history import LockedFileHistory
+from .rich_text import rich_to_str
 
 # Make cache management functions available at module level
-__all__ = ["clear_path_cache", "check_cwd", "is_valid_path", "PathLexer"]
+__all__ = [
+    "NOTIFICATION_WAKE",
+    "PathLexer",
+    "arm_idle_prompt",
+    "check_cwd",
+    "clear_path_cache",
+    "disarm_idle_prompt",
+    "is_valid_path",
+    "request_idle_wake",
+    "reset_idle_prompt_state",
+]
 
 
 logger = logging.getLogger(__name__)
@@ -292,13 +303,35 @@ class GptmeCompleter(Completer):
 
     def __init__(self):
         self.path_completer = PathCompleter2(expanduser=True)
+        self._open_directory_completions: set[str] = set()
+
+    def reset_submission(self) -> None:
+        """Discard completion authorization when starting an independent prompt."""
+        self._open_directory_completions.clear()
+
+    def finish_submission(self, text: str) -> str:
+        """Close only an unchanged open directory reference we just completed.
+
+        Keep the editing buffer open for child completion, without teaching the
+        attachment parser to interpret arbitrary unclosed backtick prose.
+        """
+        completed_directory = text in self._open_directory_completions
+        self._open_directory_completions.clear()
+        return text + "`" if completed_directory else text
 
     def get_completions(self, document, complete_event):
         from ..commands import get_command_completer, get_user_commands  # fmt: skip
 
+        # Automatic completion may run again after Tab inserts the directory.
+        # Retain that exact buffer as a submit candidate while offering children.
+        self._open_directory_completions.intersection_update({document.text})
         document.get_word_before_cursor()
         text = document.text_before_cursor
-        path_seg = text.split(" ")[-1]
+        quoted = text.count("`") % 2 == 1
+        path_seg = text[text.rindex("`") + 1 :] if quoted else text.split(" ")[-1]
+        # Explicit attachments keep the @ in the buffer; complete the path
+        # after it so `@REA` matches README.md the same way `REA` does.
+        complete_seg = path_seg.removeprefix("@")
 
         completions = get_user_commands()  # Already includes "/" prefix
 
@@ -352,21 +385,74 @@ class GptmeCompleter(Completer):
         # Path completion
         elif (
             # Handle absolute/home/parent paths
-            any(path_seg.startswith(prefix) for prefix in ["../", "~/", "./", "/"])
+            any(complete_seg.startswith(prefix) for prefix in ["../", "~/", "./", "/"])
             or
             # Handle simple files in pwd using cache
             (
-                "/" not in path_seg
-                and "\\" not in path_seg
-                and any(f.startswith(path_seg) for f in _get_pwd_files())
+                "/" not in complete_seg
+                and "\\" not in complete_seg
+                and any(f.startswith(complete_seg) for f in _get_pwd_files())
             )
             or
             # Handle partial paths that might match files in subdirectories
-            any(Path.cwd().glob(f"{path_seg}*"))
+            any(Path.cwd().glob(f"{complete_seg}*"))
         ):
-            yield from self.path_completer.get_completions(
-                Document(path_seg), complete_event
-            )
+            for completion in self.path_completer.get_completions(
+                Document(complete_seg), complete_event
+            ):
+                completed = (
+                    complete_seg[: len(complete_seg) + completion.start_position]
+                    + completion.text
+                )
+                # Nested ticks would close the wrapper early and expose an
+                # inner `@path` token. Skip those names; the user can type them.
+                if "`" in completed:
+                    continue
+                if (
+                    path_seg.startswith("@")
+                    and completed.endswith("/")
+                    and document.is_cursor_at_the_end
+                    and (quoted or any(ch.isspace() for ch in completed))
+                ):
+                    prefix = text[: -len(path_seg)]
+                    reference = f"@{completed}" if quoted else f"`@{completed}"
+                    self._open_directory_completions.add(prefix + reference)
+                if quoted:
+                    if (
+                        path_seg.startswith("@")
+                        and (
+                            not completed.endswith("/")
+                            or not document.is_cursor_at_the_end
+                        )
+                        and not document.text_after_cursor.startswith("`")
+                    ):
+                        yield Completion(
+                            completion.text + "`",
+                            start_position=completion.start_position,
+                            display=completion.display,
+                            display_meta=completion.display_meta,
+                        )
+                    else:
+                        yield completion
+                    continue
+                if not path_seg.startswith("@"):
+                    yield completion
+                    continue
+                if not any(ch.isspace() for ch in completed):
+                    yield completion
+                    continue
+                # Only end-of-input directories stay open for child completion.
+                # Before trailing prose, close now (or reuse an existing close).
+                close_reference = (
+                    not completed.endswith("/") or not document.is_cursor_at_the_end
+                ) and not document.text_after_cursor.startswith("`")
+                wrapped = f"`@{completed}" + ("`" if close_reference else "")
+                yield Completion(
+                    wrapped,
+                    start_position=-len(path_seg),
+                    display=completion.display,
+                    display_meta=completion.display_meta,
+                )
 
         # LLM suggestions
         elif len(text) > 2:
@@ -419,6 +505,149 @@ Only 10 lines.""",
 
 _prompt_session: PromptSession | None = None
 
+# Idle-prompt wake: a distinct internal result, not Enter/EOF/Ctrl-C.
+# Callbacks only set a pending flag and ask the prompt_toolkit loop to
+# snapshot+exit; they never drain inboxes or start generation.
+_idle_lock = threading.Lock()
+_idle_armed = False
+_pending_wake = False
+
+
+class NotificationWake:
+    """Sentinel: the idle prompt exited to deliver a child/watch event."""
+
+
+NOTIFICATION_WAKE = NotificationWake()
+
+
+@dataclass
+class IdleDraft:
+    """Unsent main-prompt buffer restored after a notification wake."""
+
+    text: str
+    cursor: int
+    selection: object | None = None
+    completed_directory: bool = False
+
+
+_saved_draft: IdleDraft | None = None
+
+
+def arm_idle_prompt() -> None:
+    """Allow a readiness callback to wake the main chat prompt."""
+    global _idle_armed, _pending_wake
+    with _idle_lock:
+        _idle_armed = True
+        _pending_wake = False
+
+
+def disarm_idle_prompt() -> None:
+    """Ignore further wake requests; keep any unsent draft for the next prompt."""
+    global _idle_armed
+    with _idle_lock:
+        _idle_armed = False
+
+
+def reset_idle_prompt_state() -> None:
+    """Test helper: drop arming, pending wakes, and the saved draft."""
+    global _idle_armed, _pending_wake, _saved_draft
+    with _idle_lock:
+        _idle_armed = False
+        _pending_wake = False
+        _saved_draft = None
+
+
+@contextmanager
+def idle_prompt_scope() -> Iterator[None]:
+    """Keep unsent input and wake state local to one (possibly nested) chat."""
+    global _idle_armed, _pending_wake, _saved_draft
+    with _idle_lock:
+        previous = (_idle_armed, _pending_wake, _saved_draft)
+        _idle_armed, _pending_wake, _saved_draft = False, False, None
+    try:
+        yield
+    finally:
+        with _idle_lock:
+            _idle_armed, _pending_wake, _saved_draft = previous
+
+
+def get_saved_draft() -> IdleDraft | None:
+    """Return the unsent draft captured by the last idle wake, if any."""
+    with _idle_lock:
+        return _saved_draft
+
+
+def request_idle_wake() -> None:
+    """Thread-safe readiness callback: snapshot and exit the armed main prompt.
+
+    Confirmation prompts share the PromptSession but never arm this path, so a
+    child completion cannot steal y/n/edit input.
+    """
+    global _pending_wake
+    with _idle_lock:
+        if not _idle_armed:
+            return
+        _pending_wake = True
+    session = _prompt_session
+    if session is None:
+        return
+    app = session.app
+    loop = getattr(app, "loop", None)
+    if loop is None or not getattr(app, "is_running", False):
+        return
+
+    def _on_loop() -> None:
+        _snapshot_and_exit(app)
+
+    try:
+        loop.call_soon_threadsafe(_on_loop)
+    except Exception:
+        logger.debug("Could not wake idle prompt", exc_info=True)
+
+
+def _copy_selection(selection: object | None) -> object | None:
+    if selection is None:
+        return None
+    try:
+        from prompt_toolkit.selection import SelectionState
+
+        return SelectionState(
+            getattr(selection, "original_cursor_position", 0),
+            selection.type,  # type: ignore[attr-defined]
+        )
+    except Exception:
+        return selection
+
+
+def _snapshot_and_exit(app: object) -> None:
+    """Capture buffer state on the prompt_toolkit thread, then exit with WAKE."""
+    global _pending_wake, _saved_draft
+    if not getattr(app, "is_running", False) or getattr(app, "is_done", False):
+        return
+    # History search can own focus; restore into the same main buffer we save.
+    session = _prompt_session
+    buf = session.default_buffer if session is not None else None
+    with _idle_lock:
+        if not _idle_armed:
+            return
+        _pending_wake = False
+        if buf is not None:
+            _saved_draft = IdleDraft(
+                text=getattr(buf, "text", "") or "",
+                cursor=int(getattr(buf, "cursor_position", 0) or 0),
+                selection=_copy_selection(getattr(buf, "selection_state", None)),
+                completed_directory=(
+                    _prompt_session is not None
+                    and isinstance(_prompt_session.completer, GptmeCompleter)
+                    and buf.text
+                    in _prompt_session.completer._open_directory_completions
+                ),
+            )
+    exit_fn = getattr(app, "exit", None)
+    if exit_fn is not None:
+        exit_fn(result=NOTIFICATION_WAKE)
+
+
 # Alert style for confirmation prompts (yellow text on red background)
 STYLE_ALERT = "bold fg:ansiyellow bg:ansired"
 
@@ -436,16 +665,15 @@ def prompt_alert(prompt: str) -> str:
         The user's response, lowercased and stripped
     """
     session = get_prompt_session()
-    return (
-        session.prompt(
+    while True:
+        response = session.prompt(
             [
                 (STYLE_ALERT, " " + prompt + " "),
                 ("", " "),
             ]
         )
-        .lower()
-        .strip()
-    )
+        if isinstance(response, str):
+            return response.lower().strip()
 
 
 def get_prompt_session() -> PromptSession:
@@ -470,12 +698,29 @@ def get_prompt_session() -> PromptSession:
             """Insert newline on Meta-ENTER (Esc+Enter)."""
             event.current_buffer.insert_text("\n")
 
+        def _clipboard_image_reference(path: str | Path) -> str:
+            """Reject names that cannot safely fit the attachment delimiter.
+
+            Return a nonempty notice so rejected image paths never fall through
+            to raw text paste, which could expose an inner attachment token.
+            """
+            if any(char in str(path) for char in ("`", "\n", "\r")):
+                return "[Image paste rejected: rename the file without backticks or line breaks.]"
+            return f"`@{path}`"
+
+        def _is_image_file(path: str) -> bool:
+            suffixes = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg")
+            try:
+                return path.lower().endswith(suffixes) and Path(path).is_file()
+            except OSError:  # e.g. a name that is too long
+                return False
+
         def _check_clipboard_for_image(text: str | None) -> str | None:
             """Check if text looks like an image URL or existing image path.
 
             For image URLs: returns 'View this image: <url>' to prompt the model to view it.
-            For local image file paths: returns the bare path, so include_paths() can
-            auto-attach the image as binary data (model sees it directly via vision).
+            For local image paths: returns an explicit attachment reference so
+            include_paths() attaches binary data for the model's vision input.
             """
             if not text:
                 return None
@@ -487,14 +732,17 @@ def get_prompt_session() -> PromptSession:
                 )
                 if is_likely_image:
                     return f"View this image: {text_stripped}"
-            elif (
-                Path(text_stripped).suffix.lower()
-                in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg")
-                and Path(text_stripped).exists()
-            ):
-                # Return bare path — include_paths() will auto-attach as binary image
-                # data, so the model sees it directly without needing to call view_image()
-                return text_stripped
+                return None
+            # A file dropped on the terminal arrives as the shell would need it:
+            # `Screenshot\ 2026.png` on macOS, `'Screenshot 2026.png'` on Linux.
+            candidates = [[text_stripped]]
+            try:
+                candidates.append(shlex.split(text_stripped))
+            except ValueError:  # unbalanced quotes: ordinary text
+                pass
+            for paths in candidates:
+                if paths and all(_is_image_file(path) for path in paths):
+                    return " ".join(_clipboard_image_reference(path) for path in paths)
             return None
 
         @kb.add("c-v")  # Ctrl+V for pasting images or text
@@ -508,9 +756,9 @@ def get_prompt_session() -> PromptSession:
             image_result = paste_image()
             if image_result:
                 logger.debug(f"Pasted image from clipboard: {image_result}")
-                # Insert bare path — include_paths() auto-attaches the image as
-                # binary data so the model sees it directly via vision
-                event.current_buffer.insert_text(str(image_result))
+                event.current_buffer.insert_text(
+                    _clipboard_image_reference(image_result)
+                )
                 return
 
             # No image - check if clipboard text is an image URL or path
@@ -536,29 +784,35 @@ def get_prompt_session() -> PromptSession:
 
             When the terminal emulator pastes text (via Cmd+V on macOS or
             Ctrl+Shift+V on many Linux terminals), it sends a bracketed paste
-            sequence. We intercept this to check the OS clipboard for image
-            content first (same approach as Claude Code), then check if the
-            pasted text looks like an image URL/path, otherwise insert as-is.
+            sequence. A paste without text can be an image: check the OS clipboard
+            for one. Otherwise check if the pasted text looks like an image
+            URL/path, and insert it as-is if not.
             """
             from ..util.clipboard import paste_image
 
             data = event.data
-            # Normalize line endings (iTerm2 sends \r\n in bracketed paste)
-            data = data.replace("\r\n", "\n").replace("\r", "\n")
-
             logger.debug(f"BracketedPaste handler triggered ({len(data)} chars)")
 
-            # First, check OS clipboard for image content directly.
-            # This mirrors Claude Code's approach: intercept the paste keypress,
-            # then query the OS clipboard independently of what the terminal
-            # delivered. This allows Cmd+V to paste images on macOS.
-            image_path = paste_image()
+            # Text wins: Excel, Numbers and Word put a picture of the copied cells
+            # next to the text, and a file dropped on the terminal arrives as a
+            # paste while the clipboard may still hold an unrelated image.
+            image_path = None if data else paste_image()
             if image_path:
                 logger.debug(f"BracketedPaste: found image in clipboard: {image_path}")
-                # Insert bare path — include_paths() auto-attaches the image as
-                # binary data so the model sees it directly via vision
-                event.current_buffer.insert_text(str(image_path))
+                event.current_buffer.insert_text(_clipboard_image_reference(image_path))
                 return
+
+            # Check the original filesystem identity before CR normalization can
+            # turn an existing unsafe image path into a nonexistent LF alias.
+            # URLs and ordinary text retain their existing normalization below.
+            if "\r" in data and not re.match(r"https?://", data.strip()):
+                original_image = _check_clipboard_for_image(data)
+                if original_image:
+                    event.current_buffer.insert_text(original_image)
+                    return
+
+            # Normalize line endings (iTerm2 sends \r\n in bracketed paste).
+            data = data.replace("\r\n", "\n").replace("\r", "\n")
 
             # Check if pasted text is an image URL or path
             image_text = _check_clipboard_for_image(data)
@@ -596,7 +850,9 @@ def get_prompt_session() -> PromptSession:
                     # No closing bracket yet - insert newline
                     event.current_buffer.insert_text("\n")
             else:
-                # Normal mode - submit on enter
+                # Finalize only unchanged directory completions, not arbitrary
+                # open backticks typed as prose or an unfinished child path.
+                event.current_buffer.text = completer.finish_submission(text)
                 event.current_buffer.validate_and_handle()
 
         _prompt_session = PromptSession(
@@ -609,15 +865,41 @@ def get_prompt_session() -> PromptSession:
             multiline=True,
             key_bindings=kb,
         )
+        # PromptSession reuses its completer across reads, including Ctrl-C.
+        # Application reset runs for each new prompt, not for child suggestions.
+        _prompt_session.app.on_reset += lambda app: completer.reset_submission()
     return _prompt_session
 
 
-def get_input(prompt: str) -> str:
+def get_input(prompt: str) -> str | NotificationWake:
     """Get input from user with completion support."""
+    global _saved_draft, _pending_wake
     # Check working directory and clear cache if needed
     check_cwd()
 
     session = get_prompt_session()
+    with _idle_lock:
+        draft = _saved_draft
+    default = draft.text if draft is not None else ""
+
+    def pre_run() -> None:
+        buf = session.default_buffer
+        with _idle_lock:
+            current = _saved_draft
+            should_wake = _pending_wake
+        if current is not None:
+            # Application reset clears authorization for independent prompts.
+            # This read resumes the exact draft instead, including its Tab state.
+            if current.completed_directory and isinstance(
+                session.completer, GptmeCompleter
+            ):
+                session.completer._open_directory_completions.add(current.text)
+            buf.cursor_position = min(current.cursor, len(buf.text))
+            if current.selection is not None:
+                buf.selection_state = current.selection  # type: ignore[assignment]
+        if should_wake:
+            _snapshot_and_exit(session.app)
+
     try:
         with patch_stdout(raw=True):
             result = session.prompt(
@@ -633,33 +915,25 @@ def get_input(prompt: str) -> str:
                 include_default_pygments_style=False,
                 enable_suspend=True,
                 enable_open_in_editor=True,
+                pre_run=pre_run,
+                default=default,
             )
+        if result is NOTIFICATION_WAKE:
+            return NOTIFICATION_WAKE
+        # A real submission consumes the unsent draft.
+        with _idle_lock:
+            _saved_draft = None
+            _pending_wake = False
         return result
-    except (EOFError, KeyboardInterrupt) as e:
-        # Re-raise EOFError to handle Ctrl+D properly
-        if isinstance(e, EOFError):
-            raise
-        return ""
+    except (EOFError, KeyboardInterrupt):
+        # Cancellation discards the draft. Propagate Ctrl-C to prompt_user so
+        # it can pause automatic continuation, rather than treating it as Enter.
+        with _idle_lock:
+            _saved_draft = None
+        raise
 
 
 def add_history(line: str) -> None:
     """Add a line to the prompt_toolkit history."""
     session = get_prompt_session()
     session.history.append_string(line)
-
-
-def rich_to_str(text: str | Any, **kwargs) -> str:
-    """Convert rich text to ANSI string.
-
-    Args:
-        text: The text to convert, can be any type that rich can print
-        **kwargs: Additional arguments passed to Console
-
-    Returns:
-        str: The text converted to ANSI escape sequences
-    """
-    # kwargs.setdefault("color_system", "256")
-    # kwargs.setdefault("force_terminal", True)  # Ensure ANSI codes are generated
-    console = Console(file=io.StringIO(), **kwargs)
-    console.print(text, end="")
-    return cast(io.StringIO, console.file).getvalue()

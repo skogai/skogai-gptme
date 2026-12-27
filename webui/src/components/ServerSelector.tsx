@@ -25,24 +25,10 @@ import { useEmbeddedContext } from '@/contexts/EmbeddedContext';
 import { use$ } from '@legendapp/state/react';
 import { serverRegistry$, addServer, connectServer, disconnectServer } from '@/stores/servers';
 import { getClientForServer } from '@/stores/serverClients';
-import { PRESET_LOCAL } from '@/types/servers';
+import { isDefaultPreset, isImplicitLocalServer } from '@/utils/localServer';
 import { settingsModal$ } from './SettingsModal';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
-
-/** In embedded/hosted mode, a server is considered "user-configured" only if
- *  it is not the default preset (i.e. the user explicitly changed something).
- *  The auto-created Local preset at the default URL is invisible in hosted mode.
- *  Normalizes both `localhost` and `127.0.0.1` to treat them as equivalent. */
-export function isDefaultPreset(server: { isPreset?: boolean; baseUrl: string }): boolean {
-  if (server.isPreset !== true) return false;
-  const normalize = (url: string) =>
-    url
-      .toLowerCase()
-      .replace(/\/+$/, '')
-      .replace(/\blocalhost\b/g, '127.0.0.1');
-  return normalize(server.baseUrl) === normalize(PRESET_LOCAL.baseUrl);
-}
 
 /** Check actual connectivity for a server via its client in the pool. */
 function useServerConnected(serverId: string): boolean {
@@ -65,8 +51,10 @@ const ServerDot: FC<{ serverId: string; className?: string }> = ({ serverId, cla
   );
 };
 
+export { isDefaultPreset };
+
 export const ServerSelector: FC = () => {
-  const { switchServer, isConnected$, isConnecting$, isAutoConnecting$, stopAutoConnect } =
+  const { connect, switchServer, isConnected$, isConnecting$, isAutoConnecting$, stopAutoConnect } =
     useApi();
   const { isEmbedded } = useEmbeddedContext();
   const registry = use$(serverRegistry$);
@@ -86,10 +74,8 @@ export const ServerSelector: FC = () => {
 
   // In embedded/hosted mode, hide the auto-created Local preset so users
   // don't see a permanently-disconnected "Local" entry in the server list.
-  // User-configured presets (changed URL) and all non-preset servers remain visible.
-  const visibleServers = isEmbedded
-    ? registry.servers.filter((s) => !isDefaultPreset(s))
-    : registry.servers;
+  // User-configured presets (changed URL or token) and all non-preset servers remain visible.
+  const visibleServers = registry.servers.filter((s) => !isImplicitLocalServer(s, isEmbedded));
 
   // If the stored active server is hidden (filtered out in embedded mode), fall back
   // to the first visible server for trigger display so the button never shows a
@@ -133,7 +119,8 @@ export const ServerSelector: FC = () => {
   /** Disconnect a server and clear its client's isConnected$ so the dot turns gray. */
   const handleDisconnect = (serverId: string) => {
     const server = registry.servers.find((s) => s.id === serverId);
-    if (registry.connectedServerIds.length <= 1) {
+    // Count only listed servers: the hidden Local preset is not one to fall back on.
+    if (visibleServers.filter((s) => registry.connectedServerIds.includes(s.id)).length <= 1) {
       toast.error('At least one server must be connected');
       return;
     }
@@ -166,7 +153,9 @@ export const ServerSelector: FC = () => {
     toast.success(`Connected to "${server.name}"`);
   };
 
-  /** Row click: if not connected → connect. If connected but not primary → set primary. */
+  /** Row click: if not connected → connect. If connected but not primary → set
+   *  primary. If the primary's connection has dropped → retry it (previously
+   *  this was a no-op, so the row could not recover a lost connection). */
   const handleServerClick = async (serverId: string) => {
     const isInList = registry.connectedServerIds.includes(serverId);
     const isPrimary = serverId === registry.activeServerId;
@@ -181,6 +170,21 @@ export const ServerSelector: FC = () => {
       } catch {
         const server = registry.servers.find((s) => s.id === serverId);
         toast.error(`Failed to switch to "${server?.name || 'server'}"`);
+      }
+    } else {
+      // Already primary: only re-probe when its connection is down, so a
+      // repeated click retries instead of silently doing nothing. Re-probe
+      // directly rather than via handleConnect: a failed retry must not drop
+      // the server from the registry, which would silently switch the primary.
+      const client = getClientForServer(serverId);
+      if (client && !client.isConnected$.get()) {
+        const name = registry.servers.find((s) => s.id === serverId)?.name ?? 'server';
+        const ok = await client.checkConnection();
+        if (ok) {
+          toast.success(`Connected to "${name}"`);
+        } else {
+          toast.error(`Still unable to connect to "${name}"`);
+        }
       }
     }
   };
@@ -215,7 +219,13 @@ export const ServerSelector: FC = () => {
       setAddDialogOpen(false);
       setFormState({ name: '', baseUrl: '', authToken: '', useAuthToken: false });
 
-      await switchServer(server.id);
+      // Claiming the hidden Local preset can return the server that is already
+      // primary, which switchServer() treats as nothing to do.
+      if (server.id === serverRegistry$.get().activeServerId) {
+        await connect(undefined, server.id);
+      } else {
+        await switchServer(server.id);
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Failed to add server');
     }
@@ -249,9 +259,16 @@ export const ServerSelector: FC = () => {
         <Tooltip>
           <TooltipTrigger asChild>
             <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="xs" className="text-muted-foreground">
+              <Button
+                variant="ghost"
+                size="xs"
+                className="text-muted-foreground coarse:h-11 coarse:min-w-11"
+              >
                 <span className={cn('mr-1.5 inline-block h-2 w-2 rounded-full', dotColor)} />
-                <span className="max-w-[120px] truncate text-xs">{label}</span>
+                {/* On a phone the conversation title needs this room; the menu names the server. */}
+                <span className="sr-only text-xs sm:not-sr-only sm:max-w-[120px] sm:truncate">
+                  {label}
+                </span>
                 <ChevronDown className="ml-1 h-3 w-3" />
               </Button>
             </DropdownMenuTrigger>
@@ -458,6 +475,10 @@ export const ServerSelector: FC = () => {
                 <Label htmlFor="server-auth-token">User Token</Label>
                 <Input
                   id="server-auth-token"
+                  type="password"
+                  // "off" is ignored on password fields; "new-password" stops the
+                  // browser autofilling a saved login password into the token.
+                  autoComplete="new-password"
                   value={formState.authToken}
                   onChange={(e) => setFormState((prev) => ({ ...prev, authToken: e.target.value }))}
                   placeholder="Your authentication token"

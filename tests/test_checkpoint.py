@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 from typing import TYPE_CHECKING
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -23,13 +26,19 @@ from gptme.checkpoint import (
     restore_checkpoint,
 )
 from gptme.cli.checkpoint import main as checkpoint_main
+from gptme.commands.base import handle_cmd
 
 # --- Fixtures ---
 
 
 @pytest.fixture(autouse=True)
 def isolated_state_dir(tmp_path, monkeypatch):
-    """Force ledger to live under a per-test XDG_STATE_HOME."""
+    """Keep Git routing/config and checkpoint ledgers isolated from the host."""
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     state = tmp_path / "xdg-state"
     state.mkdir()
     monkeypatch.setenv("XDG_STATE_HOME", str(state))
@@ -41,8 +50,10 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 @pytest.fixture
-def clean_repo(tmp_path):
+def clean_repo(tmp_path, monkeypatch):
     """Single-root git repo with one committed file, no dirty state."""
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+00:00")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+00:00")
     repo = tmp_path / "clean-repo"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "test-branch")
@@ -205,6 +216,43 @@ def test_restore_at_same_head_is_noop(clean_repo):
     assert "Already at checkpoint" in msg
 
 
+@pytest.mark.parametrize("dirty_kind", ["unstaged", "staged", "untracked"])
+@pytest.mark.parametrize("include_dirty", [False, True])
+def test_restore_dirty_at_same_head(clean_repo, dirty_kind, include_dirty):
+    first, _ = create_checkpoint(clean_repo)
+    assert first is not None
+    if dirty_kind != "untracked":
+        (clean_repo / "README.md").write_text("changed\n")
+        if dirty_kind == "staged":
+            _git(clean_repo, "add", "README.md")
+    scratch = clean_repo / "scratch"
+    scratch.mkdir()
+    (scratch / "new.txt").write_text("scratch\n")
+    # Ignored data is outside git clean -fd's discard contract.
+    _git(clean_repo, "config", "core.excludesFile", str(clean_repo / ".git" / "ignore"))
+    (clean_repo / ".git" / "ignore").write_text("ignored.txt\n")
+    ignored = clean_repo / "ignored.txt"
+    ignored.write_text("keep\n")
+    before = _git(clean_repo, "status", "--porcelain")
+
+    if include_dirty:
+        msg = restore_checkpoint(clean_repo, "1", include_dirty=True)
+        assert "Restored to checkpoint" in msg
+        assert (clean_repo / "README.md").read_text() == "hello\n"
+        assert not scratch.exists()
+        assert _git(clean_repo, "status", "--porcelain") == ""
+    else:
+        with pytest.raises(CheckpointError, match="--include-dirty"):
+            restore_checkpoint(clean_repo, "1")
+        assert _git(clean_repo, "status", "--porcelain") == before
+        assert (scratch / "new.txt").read_text() == "scratch\n"
+        assert (clean_repo / "README.md").read_text() == (
+            "hello\n" if dirty_kind == "untracked" else "changed\n"
+        )
+    assert _git(clean_repo, "rev-parse", "HEAD") == first.head_sha
+    assert ignored.read_text() == "keep\n"
+
+
 def test_restore_dirty_refused_without_flag(clean_repo):
     create_checkpoint(clean_repo)
     (clean_repo / "added.txt").write_text("added\n")
@@ -262,6 +310,60 @@ def test_resolve_index_above_999(clean_repo):
         restore_checkpoint(clean_repo, "10")
 
 
+def test_resolve_non_ascii_digit_treated_as_label(clean_repo):
+    """Non-ASCII digits like ² must not be passed to int(); they fall through to label matching."""
+    create_checkpoint(clean_repo)
+    # ² passes isdigit() but isascii() is False — must raise CheckpointError (not ValueError)
+    with pytest.raises(CheckpointError, match="not found"):
+        restore_checkpoint(clean_repo, "²")
+
+
+def test_resolve_devanagari_digit_treated_as_label(clean_repo):
+    """Devanagari digit ३ must not be accepted as index 3."""
+    create_checkpoint(clean_repo)
+    with pytest.raises(CheckpointError, match="not found"):
+        restore_checkpoint(clean_repo, "३")
+
+
+@pytest.mark.parametrize("prefix_len", [0, 1, 2, 3])
+def test_restore_refuses_empty_or_short_sha_prefix(clean_repo, prefix_len):
+    """An empty or 1-3 char prefix of a real checkpoint SHA must not select it.
+
+    Every SHA starts with "", so an unset ``$ID`` used to reset HEAD silently.
+    """
+    first, _ = create_checkpoint(clean_repo)
+    assert first is not None
+    (clean_repo / "second.txt").write_text("two\n")
+    _git(clean_repo, "add", "second.txt")
+    _git(clean_repo, "commit", "-q", "-m", "second")
+    head = _git(clean_repo, "rev-parse", "HEAD")
+    scratch = clean_repo / "scratch.txt"
+    scratch.write_text("scratch\n")
+    prefix = first.head_sha[:prefix_len]
+    if prefix.isdecimal():
+        pytest.skip("prefix is all digits; it would be read as an index")
+
+    with pytest.raises(CheckpointError, match="too short"):
+        restore_checkpoint(clean_repo, prefix, include_dirty=True)
+    assert _git(clean_repo, "rev-parse", "HEAD") == head
+    assert (clean_repo / "second.txt").exists()
+    assert scratch.read_text() == "scratch\n"
+
+
+def test_restore_accepts_four_char_sha_prefix(clean_repo):
+    first, _ = create_checkpoint(clean_repo)
+    assert first is not None
+    (clean_repo / "second.txt").write_text("two\n")
+    _git(clean_repo, "add", "second.txt")
+    _git(clean_repo, "commit", "-q", "-m", "second")
+    prefix = first.head_sha[:4]
+    if prefix.isdecimal():
+        pytest.skip("4-char prefix is all digits; it would be read as an index")
+
+    restore_checkpoint(clean_repo, prefix)
+    assert _git(clean_repo, "rev-parse", "HEAD") == first.head_sha
+
+
 # --- diff_checkpoint ---
 
 
@@ -273,6 +375,39 @@ def test_diff_checkpoint_shows_changes(clean_repo):
 
     out = diff_checkpoint(clean_repo, "1")
     assert "new.txt" in out
+
+
+@pytest.fixture
+def cp1252_locale(monkeypatch):
+    """Decode text pipes as cp1252 unless the caller names an encoding.
+
+    This is what ``text=True`` alone does on many Windows installs.
+    """
+    real_run = subprocess.run
+
+    def run(*args, **kwargs):
+        if kwargs.get("text"):
+            kwargs.setdefault("encoding", "cp1252")
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr("gptme.checkpoint.subprocess.run", run)
+
+
+def test_diff_checkpoint_is_read_as_utf8(clean_repo, cp1252_locale):
+    create_checkpoint(clean_repo)
+    # The right quote's UTF-8 form contains 0x9d, which cp1252 cannot decode.
+    (clean_repo / "README.md").write_text("café “quoted” 🐛\n", encoding="utf-8")
+
+    assert "+café “quoted” 🐛" in diff_checkpoint(clean_repo, "1")
+
+
+def test_checkpoint_in_a_folder_with_a_non_ascii_name(clean_repo, cp1252_locale):
+    repo = clean_repo.rename(clean_repo.with_name("josé-project"))
+
+    assert classify(repo).repo_root == repo.resolve()
+    record, _ = create_checkpoint(repo)
+    assert record is not None
+    assert record.workspace == str(repo.resolve())
 
 
 # --- CLI ---
@@ -312,8 +447,308 @@ def test_cli_restore_roundtrip(clean_repo):
     assert _git(clean_repo, "rev-parse", "HEAD") == first_head
 
 
+def test_cli_restore_dirty_at_same_head(clean_repo):
+    first, _ = create_checkpoint(clean_repo)
+    assert first is not None
+    (clean_repo / "README.md").write_text("changed\n")
+    scratch = clean_repo / "scratch.txt"
+    scratch.write_text("scratch\n")
+    sha_prefix = first.head_sha[:12]
+    # Decimal identifiers select checkpoint indices, not SHA prefixes.
+    assert not sha_prefix.isdigit()
+    result = CliRunner().invoke(
+        checkpoint_main,
+        ["restore", sha_prefix, str(clean_repo), "--include-dirty"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Restored to checkpoint" in result.output
+    assert (clean_repo / "README.md").read_text() == "hello\n"
+    assert not scratch.exists()
+    assert _git(clean_repo, "rev-parse", "HEAD") == first.head_sha
+
+
+@pytest.mark.parametrize("include_dirty", [False, True])
+def test_slash_restore_dirty_at_same_head(clean_repo, capsys, include_dirty):
+    first, _ = create_checkpoint(clean_repo)
+    assert first is not None
+    (clean_repo / "README.md").write_text("changed\n")
+    scratch = clean_repo / "scratch.txt"
+    scratch.write_text("scratch\n")
+    manager = MagicMock()
+    manager.workspace = str(clean_repo)
+    command = "/checkpoint restore 1" + (" --include-dirty" if include_dirty else "")
+
+    list(handle_cmd(command, manager))
+
+    output = capsys.readouterr().out
+    if include_dirty:
+        assert "Restored to checkpoint" in output
+        assert (clean_repo / "README.md").read_text() == "hello\n"
+        assert not scratch.exists()
+    else:
+        assert "not safe to restore" in output
+        assert (clean_repo / "README.md").read_text() == "changed\n"
+        assert scratch.read_text() == "scratch\n"
+    assert _git(clean_repo, "rev-parse", "HEAD") == first.head_sha
+
+
 def test_cli_list_empty_repo(clean_repo):
     runner = CliRunner()
     result = runner.invoke(checkpoint_main, ["list", str(clean_repo)])
     assert result.exit_code == 0
     assert "No checkpoints" in result.output
+
+
+# --- Unknown inspection must never authorize a mutation ---
+
+
+def _without_flags(command: list[str]) -> list[str]:
+    """The git subcommand and its arguments, without the inspection flags."""
+    args = command[1:]
+    while args[0] == "-c":
+        args = args[2:]
+    return args
+
+
+@pytest.mark.parametrize("query", ["root", "head", "status", "worktree", "submodule"])
+@pytest.mark.parametrize(
+    "failure", ["nonzero", "missing", "permission", "timeout", "decode"]
+)
+@pytest.mark.parametrize("include_dirty", [False, True])
+def test_failed_inspection_refuses_operations(
+    clean_repo, monkeypatch, query, failure, include_dirty
+):
+    from gptme import checkpoint
+
+    create_checkpoint(clean_repo)
+    (clean_repo / "README.md").write_text("later committed bytes\n")
+    _git(clean_repo, "commit", "-qam", "later")
+    head = _git(clean_repo, "rev-parse", "HEAD")
+    (clean_repo / "README.md").write_text("valuable dirty bytes\n")
+    (clean_repo / "untracked.txt").write_text("valuable untracked bytes\n")
+    index = (clean_repo / ".git" / "index").read_bytes()
+    ledger = get_ledger_path(clean_repo)
+    ledger_bytes = ledger.read_bytes()
+    real_run = subprocess.run
+    mutations = []
+
+    def fail_query(command, *args, **kwargs):
+        git_args = _without_flags(command)
+        kind = git_args[0]
+        if kind == "rev-parse":
+            kind = "root" if "--show-toplevel" in git_args else "head"
+        if kind in {"reset", "clean"}:
+            mutations.append(command)
+        if kind == query:
+            if failure == "missing":
+                raise FileNotFoundError("synthetic missing git")
+            if failure == "permission":
+                raise PermissionError("synthetic denied git")
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(command, 30)
+            if failure == "decode":
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+            return subprocess.CompletedProcess(
+                command, 128, "", "synthetic query error"
+            )
+        return real_run(command, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checkpoint.subprocess, "run", fail_query)
+        decision = classify(clean_repo)
+        assert decision.kind == "inspection_failed"
+        assert not decision.safe_to_create() and not decision.safe_to_restore()
+        for operation in ("create", "restore"):
+            with pytest.raises(CheckpointError, match="inspection"):
+                if operation == "create":
+                    create_checkpoint(clean_repo, include_dirty=include_dirty)
+                else:
+                    restore_checkpoint(clean_repo, "1", include_dirty=include_dirty)
+
+    assert mutations == []
+    assert _git(clean_repo, "rev-parse", "HEAD") == head
+    assert (clean_repo / "README.md").read_text() == "valuable dirty bytes\n"
+    assert (clean_repo / "untracked.txt").read_text() == "valuable untracked bytes\n"
+    assert (clean_repo / ".git" / "index").read_bytes() == index
+    assert ledger.read_bytes() == ledger_bytes
+
+
+@pytest.mark.parametrize(
+    ("query", "output"),
+    [
+        ("root", ""),
+        ("root", "relative/path\n"),
+        ("head", ""),
+        ("head", "HEAD\n"),
+        ("head", "abcd\n"),
+        ("head", "g" * 40 + "\n"),
+        ("worktree", ""),
+        ("worktree", "unexpected output\n"),
+    ],
+)
+def test_invalid_inspection_output_refuses_operations(
+    clean_repo, monkeypatch, query, output
+):
+    from gptme import checkpoint
+
+    create_checkpoint(clean_repo)
+    original = get_ledger_path(clean_repo).read_bytes()
+    real_run = subprocess.run
+    mutations = []
+
+    def invalid_query(command, *args, **kwargs):
+        git_args = _without_flags(command)
+        kind = git_args[0]
+        if kind == "rev-parse":
+            kind = "root" if "--show-toplevel" in git_args else "head"
+        if kind in {"reset", "clean"}:
+            mutations.append(command)
+        if kind == query:
+            return subprocess.CompletedProcess(command, 0, output, "")
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint.subprocess, "run", invalid_query)
+    assert classify(clean_repo).kind == "inspection_failed"
+    with pytest.raises(CheckpointError, match="inspection"):
+        create_checkpoint(clean_repo, include_dirty=True)
+    with pytest.raises(CheckpointError, match="inspection"):
+        restore_checkpoint(clean_repo, "1", include_dirty=True)
+    assert mutations == []
+    assert get_ledger_path(clean_repo).read_bytes() == original
+
+
+@pytest.mark.parametrize("damage", ["index", "head", "missing_head", "missing_objects"])
+def test_unusable_metadata_is_not_a_clean_or_non_git_workspace(clean_repo, damage):
+    create_checkpoint(clean_repo)
+    if damage == "missing_objects":
+        (clean_repo / ".git" / "objects").rename(clean_repo / "saved-objects")
+    elif damage == "missing_head":
+        (clean_repo / ".git" / "HEAD").unlink()
+    else:
+        (clean_repo / ".git" / ("HEAD" if damage == "head" else "index")).write_bytes(
+            b"broken metadata\n"
+        )
+    ledger = get_ledger_path(clean_repo).read_bytes()
+    assert classify(clean_repo).kind == "inspection_failed"
+    with pytest.raises(CheckpointError, match="inspection"):
+        create_checkpoint(clean_repo, include_dirty=True)
+    with pytest.raises(CheckpointError, match="inspection"):
+        restore_checkpoint(clean_repo, "1", include_dirty=True)
+    assert get_ledger_path(clean_repo).read_bytes() == ledger
+    assert (clean_repo / "README.md").read_text() == "hello\n"
+
+
+def test_unborn_repository_refuses_checkpoint(tmp_path):
+    _git(tmp_path, "init", "-q")
+    assert classify(tmp_path).kind == "inspection_failed"
+    with pytest.raises(CheckpointError, match="inspection"):
+        create_checkpoint(tmp_path)
+    assert not get_ledger_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize("command", ["create", "restore", "list", "diff"])
+def test_cli_inspection_failure_has_diagnostic(clean_repo, monkeypatch, command):
+    from gptme.util import git_cmd
+
+    monkeypatch.setattr(git_cmd, "GIT_CMD", str(clean_repo / "missing-git"))
+    args = [command]
+    if command in {"restore", "diff"}:
+        args.append("1")
+    result = CliRunner().invoke(checkpoint_main, [*args, str(clean_repo)])
+    assert result.exit_code == 1
+    assert "inspection" in result.output
+    assert "missing-git" in result.output
+    assert "Traceback" not in result.output
+    assert not get_ledger_path(clean_repo).exists()
+
+
+def test_multiple_worktrees_still_refused(clean_repo, tmp_path):
+    other = tmp_path / "other-worktree"
+    _git(clean_repo, "worktree", "add", "--detach", str(other))
+    decision = classify(clean_repo)
+    assert decision.kind == "multi_root"
+    assert decision.worktree_count == 2
+    with pytest.raises(CheckpointError, match="multi_root"):
+        create_checkpoint(clean_repo, include_dirty=True)
+    with pytest.raises(CheckpointError, match="multi_root"):
+        restore_checkpoint(clean_repo, "1", include_dirty=True)
+
+
+def test_submodule_still_refused(clean_repo, tmp_path):
+    child = tmp_path / "child"
+    _git(tmp_path, "clone", "-q", str(clean_repo), str(child))
+    _git(
+        clean_repo,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        str(child),
+        "child",
+    )
+    decision = classify(clean_repo)
+    assert decision.kind == "multi_root"
+    assert decision.submodule_count == 1
+    with pytest.raises(CheckpointError, match="multi_root"):
+        create_checkpoint(clean_repo, include_dirty=True)
+    with pytest.raises(CheckpointError, match="multi_root"):
+        restore_checkpoint(clean_repo, "1", include_dirty=True)
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_supported_head_formats(tmp_path, object_format):
+    repo = tmp_path / "repo with spaces"
+    repo.mkdir()
+    _git(repo, "init", "-q", f"--object-format={object_format}")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(
+        repo,
+        "-c",
+        "core.hooksPath=" + os.devnull,
+        "commit",
+        "-qm",
+        "init",
+        "--allow-empty",
+    )
+    decision = classify(repo)
+    assert decision.kind == "clean_git"
+    assert decision.repo_root == repo
+    record, _ = create_checkpoint(repo)
+    assert record is not None
+    assert record.head_sha == _git(repo, "rev-parse", "HEAD")
+
+
+def test_head_must_name_a_commit(clean_repo):
+    blob = _git(clean_repo, "rev-parse", "HEAD:README.md")
+    (clean_repo / ".git" / "HEAD").write_text(blob + "\n")
+    assert classify(clean_repo).kind == "inspection_failed"
+    with pytest.raises(CheckpointError, match="inspection"):
+        create_checkpoint(clean_repo, include_dirty=True)
+    assert not get_ledger_path(clean_repo).exists()
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="Win32 normalizes trailing directory spaces"
+)
+def test_repository_root_preserves_trailing_space(clean_repo):
+    renamed = clean_repo.with_name("repo with trailing space ")
+    clean_repo.rename(renamed)
+    decision = classify(renamed)
+    assert decision.kind == "clean_git"
+    assert decision.repo_root == renamed
+    record, _ = create_checkpoint(renamed)
+    assert record is not None
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="needs a file name that is not valid UTF-8"
+)
+def test_folder_name_that_is_not_utf8_is_refused(clean_repo):
+    raw = os.fsencode(clean_repo.with_name("caf")) + b"\xe9"
+    os.rename(clean_repo, raw)
+    repo = os.fsdecode(raw)
+
+    assert classify(repo).kind == "inspection_failed"
+    with pytest.raises(CheckpointError, match="git inspection failed"):
+        create_checkpoint(repo)

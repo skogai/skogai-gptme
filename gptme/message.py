@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal, TypedDict
 from xml.sax.saxutils import escape as xml_escape
 from xml.sax.saxutils import quoteattr
@@ -19,12 +20,14 @@ from rich.markup import escape as escape_markup
 from rich.syntax import Syntax
 from rich.text import Text
 from tomlkit._utils import escape_string
-from typing_extensions import Self
+from tomlkit.items import Item
+from typing_extensions import NotRequired, Required, Self
 
 from .codeblock import Codeblock
-from .constants import ROLE_COLOR
+from .constants import role_color
 from .util import console
-from .util.prompt import rich_to_str
+from .util.rich_text import rich_to_str
+from .util.stdio import json_stdout
 from .util.tokens import len_tokens
 from .util.uri import URI, FilePath, parse_file_reference
 
@@ -68,6 +71,19 @@ def is_output_quiet() -> bool:
     return _output_format.get() == "quiet"
 
 
+def attachment_hash_key(path: Path) -> str:
+    """Key for ``Message.file_hashes``: the path exactly as ``to_dict`` persists it.
+
+    ``files`` are saved resolved, so a hash keyed by the path as typed (a
+    symlinked or ``..`` path) would not be found after a reload. A path that
+    cannot be resolved (a symlink loop raises on Python < 3.13) keys as given.
+    """
+    try:
+        return str(path.resolve())
+    except (OSError, RuntimeError):
+        return str(path)
+
+
 class UsageData(TypedDict, total=False):
     """Token usage data from LLM API responses.
 
@@ -104,6 +120,20 @@ class ArtifactDescriptor(TypedDict, total=False):
     tool: str  # producing tool name (provenance)
 
 
+class SourceDescriptor(TypedDict, total=False):
+    """Where a tool result's external context came from, for UIs.
+
+    Shown in previews, so it must never hold tool arguments or result content.
+    It records that context was retrieved, not that the answer relied on it.
+    """
+
+    provider: Required[str]  # recognizable origin, e.g. the MCP server name
+    label: Required[str]  # what kind of lookup ran, e.g. the tool's title
+    # True only when the tool declares itself read-only. Absent means the tool
+    # did not say, so a UI should not claim the call was purely a retrieval.
+    read_only: bool
+
+
 class PanelHint(TypedDict, total=False):
     """Tool-emitted panel metadata, validated by the server panel registry."""
 
@@ -117,12 +147,12 @@ class PanelHint(TypedDict, total=False):
     sandbox: list[str]
     allow: str | None
     resize: Literal["auto", "fixed"] | None
-    bootstrap: dict[str, Any] | None
+    bootstrap: dict[str, object] | None
     icon: str | None
 
 
 class MessageTimings(TypedDict, total=False):
-    """Per-step timing breakdown for an assistant message.
+    """Generation timings on assistant messages and execution timings on results.
 
     All fields are in milliseconds (wall-clock).  All are optional — only the
     phases that were instrumented for a given step will be present.
@@ -156,9 +186,56 @@ class MessageTimings(TypedDict, total=False):
     gen_ms: float
     """Time from first token to last token (generation time only, not TTFT)."""
     tool_ms: float
-    """Total wall-clock time spent in tool execution for this turn."""
+    """Wall-clock execution time for this result's call. Legacy assistant messages
+    and buffered step() replies may carry a per-step aggregate instead."""
     tool_ms_by_name: dict[str, float]
-    """Per-tool breakdown, e.g. ``{"shell": 1200, "browser": 450}``."""
+    """Legacy/buffered per-step breakdown, e.g. ``{"shell": 1200, "browser": 450}``.
+    Persisted tool results instead have tool_ms and call_id/tool_call identity."""
+
+
+class DegenerationData(TypedDict, total=False):
+    """Recorded when the degeneration guard trips on a streamed response."""
+
+    provider: str  # the subprovider that produced the degenerate output
+    score: float  # repetition score at the time the guard tripped
+    retried: bool  # whether the response was retried on another subprovider
+
+
+class ResponsesTextItem(TypedDict):
+    """Replayable assistant text, not an opaque provider output object."""
+
+    type: Literal["message"]
+    text: str
+    phase: NotRequired[str]
+
+
+class ResponsesCallItem(TypedDict):
+    """An ordering anchor only; arguments always come from current content."""
+
+    type: Literal["function_call"]
+    call_id: str
+
+
+class ResponsesOutput(TypedDict):
+    """Ordered Responses items anchored to the visible generated content."""
+
+    content_digest: str
+    reasoning_stripped_digest: NotRequired[str]
+    items: list[ResponsesTextItem | ResponsesCallItem]
+
+
+class CheckoutTrustMetadata(TypedDict):
+    """Trusted checkout boundary recorded when a conversation starts."""
+
+    root: str
+    owner: int
+
+
+class SubagentCompletionMetadata(TypedDict):
+    """Identity and outcome of a subagent completion notice, for UIs."""
+
+    agent_id: str
+    status: str
 
 
 class MessageMetadata(TypedDict, total=False):
@@ -166,6 +243,8 @@ class MessageMetadata(TypedDict, total=False):
     Metadata stored with each message.
 
     All fields are optional for compact storage - only non-None values are serialized.
+    Opaque payload values use ``object`` so consumers must narrow their types
+    before use, while unknown provider/plugin fields remain intact.
 
     Token/cost fields are populated for assistant messages when telemetry is enabled.
 
@@ -183,27 +262,188 @@ class MessageMetadata(TypedDict, total=False):
         }
     """
 
+    # Resolved agent workspace roots whose instruction files this prompt
+    # message loaded, recorded when the prompt was built (see
+    # prompt_workspace and the agents_md_inject foreign-workspace guard).
+    startup_agent_roots: list[str]
+    # Checkout boundaries for the conversation, keyed by selected directory.
+    checkout_trust: dict[str, CheckoutTrustMetadata]
+    # Resolved source path to captured content hash for startup instructions.
+    startup_agent_instructions: dict[str, str]
+    # Provider-visible context, not a conversational turn or retrieval query.
+    context_only: bool
+    # Set on a startup prompt message when the conversation was started without
+    # workspace context (``--no-workspace``, subagent ``context_window=0``).
+    no_workspace: bool
+    # Marks a persisted --persist pushback so later turns still see the instruction.
+    persist_pushback: bool
+    # Marks the instruction to a silent ``complete`` to tell the user the result.
+    answer_pushback: bool
     model: str
+    # Parser active when the assistant message was generated. Replay must not
+    # infer executable syntax from examples in another tool format.
+    tool_format: Literal["markdown", "xml", "tool"]
+    # The reply was cut where the model wrote a tool result itself, and the
+    # correction that a step appended for that or for an unbacked claim
+    # (gptme.util.unrun_results).
+    invented_result_removed: bool
+    unrun_correction: Literal["invented", "claim"]
     # The subprovider that actually served the request, in @provider suffix form
     # (e.g. "openrouter/deepseek/deepseek-v4-flash-0731@together"). Only set when
     # it differs from `model`, i.e. when OpenRouter auto-routed to a provider
     # different from what the model string alone implies.
     resolved_model: str
+    # The model id exactly as the provider reported it in its response (raw,
+    # unprefixed, e.g. "gpt-5.6-sol", "claude-sonnet-4-6-20250929",
+    # "deepseek/deepseek-v4-flash-0731"). Set whenever the response carried a
+    # non-empty model string, EVEN WHEN it equals the requested model: presence
+    # means the served model was verified, absence means the provider did not
+    # report one. Distinct from `model` (what gptme requested) and from
+    # `resolved_model` (OpenRouter subprovider @suffix form), which is unchanged.
+    served_model: str
+    # Provider's own finish reason, recorded only when it reports a failed
+    # generation (e.g. Gemini's ``MALFORMED_RESPONSE`` behind OpenRouter's
+    # generic ``stop``), so an empty response can say what went wrong.
+    native_finish_reason: str
     cost: float  # Cost in USD
+    # "provider" when ``cost`` is the amount the provider billed (OpenRouter
+    # usage accounting); absent when ``cost`` is a catalog-price estimate.
+    cost_source: Literal["provider"]
     usage: UsageData
+    # Anchor provider usage to the stored input prefix. Compaction, edits, or
+    # branch changes invalidate it rather than replaying a stale large count.
+    input_log_messages: int
+    input_log_digest: str
+    # Qualified model identity that produced the anchored provider usage, so a
+    # provider switch serving the same bare model name invalidates the anchor.
+    input_log_model: str
+    # Active view (empty for master) warned before reaching the compaction budget.
+    # Stored on the reminder so reloads do not repeat it on every tool step.
+    compaction_reminder_view: str
+    # Marks the user message that starts a normal, tool-capable checkpoint turn.
+    # The value is the active view (empty for master), so a persisted request is
+    # resumed only on the view where it was created.
+    compaction_checkpoint_view: str
+    # Durable rejection marker for a checkpoint request on this view. Requests
+    # before the latest marker are not retried after process reload.
+    compaction_checkpoint_failed_view: str
+    # Whether the task interrupted by the checkpoint request still owed a
+    # model response (tool results pending an answer). The CLI/server loop
+    # resumes that work after the checkpoint turn completes instead of
+    # stopping.
+    compaction_checkpoint_needs_continuation: bool
+    # Marks a system message as the generated dropped-result catalog, so
+    # re-compaction filters it by metadata instead of by content prefix
+    # (a user message that merely quotes the catalog must not be dropped).
+    result_stubs: bool
+    # Written by the CLI when GPTME_MAX_STEPS ends a turn; never inferred from text.
+    max_steps_stop: bool
+    # Output a slash command printed for the user: the chat loop returns to the
+    # prompt instead of answering it. Set by handle_cmd, never inferred from text.
+    command_output: bool
+    # Complete hook accepted a stop after verification (not the tool ack).
+    session_stop_outcome: str
+    # Hidden marker: a headless turn ended on an empty reply after a tool
+    # result (chat.step). With `complete` loaded, auto_reply_hook reads it as a
+    # reply without a tool call.
+    empty_reply: bool
+    # Provider cut the response off (Responses `response.incomplete`, Chat
+    # Completions `length`/`content_filter`):
+    # an empty reply then is a cut-off, not the model ending its turn.
+    incomplete: bool
+    # Idle child/watch notice. Transparent to crash-recovery so a progress or
+    # notification-only completion does not start an unrequested model turn.
+    idle_notification: bool
+    # Executor-generated return-to-input signal, distinct from tool output text.
+    interrupt_marker: bool
+    # Failed pre-commit or autocommit output consumes edits for both hooks,
+    # preventing re-triggering when the agent replies with text alone.
+    modification_check: bool
+    # Successful pre-commit consumes edits only for pre-commit; autocommit
+    # must still see them when it runs next in the same TURN_POST.
+    precommit_success: bool
+    # Set by the harness on its own auto-reply/completion nudges (user-role).
+    # Provenance, never inferred from text: consumers such as subagent result
+    # recovery treat the nudge as transparent, while a real user message that
+    # merely quotes the nudge text remains a task boundary.
+    harness_nudge: bool
+    # Set on the system message announcing a subagent's result, so clients can
+    # list subagents and their status without parsing the notice text.
+    subagent_completion: SubagentCompletionMetadata
+    # Durable identity of a user prompt ("<timestamp isoformat>#<content
+    # digest>#<ordinal among prompts sharing both>"). Assigned before the
+    # prompt is first answered and kept on the message, so editing its text
+    # does not change the identity a reply was tagged with.
+    acp_prompt_id: str
+    # ID of the prompt an ACP reply answers (see ``acp_prompt_id``), so a
+    # fresh or stale session knows which prompts are done from the log itself.
+    # Not a position: deleting an older message must not shift it.
+    acp_answered_user_id: str
+    # Set on a user prompt while ACP is running it, and removed when its reply is
+    # saved (also by a step interrupted meanwhile) or the prompt fails. It stays
+    # when the prompt fails after its step was interrupted, or the server stops
+    # before the reply is saved, so a command the agent may already have
+    # executed is not sent again.
+    acp_prompt_sent: bool
+    # Set in a lossless archive on an ACP prompt an edit or undo removed from
+    # the view, so a late reply to it is dropped. Cleared if it is restored.
+    acp_prompt_deleted: bool
+    # Set on an ACP reply saved by a step that was interrupted while the agent
+    # was answering: the turn happened, but its step no longer owned the session.
+    acp_interrupted: bool
     # Effective reasoning effort level applied to the request (e.g. "high"),
     # set only when ``GPTME_THINKING_EFFORT`` (or a model ``:level`` suffix)
     # actually shaped the request. Absent means the provider default applied.
     reasoning_effort: str
     timings: MessageTimings  # Per-step timing breakdown (ttft_ms, gen_ms, tool_ms, …)
-    voice_call: dict[str, Any]  # Voice call metadata (call_sid, source, etc.)
+    voice_call: dict[str, object]  # Voice call metadata (call_sid, source, etc.)
     artifacts: list[ArtifactDescriptor]  # tool/plugin-emitted artifact descriptors
     panel_hints: list[PanelHint]
+    sources: list[SourceDescriptor]  # external context this tool result holds
     tool: str  # tool that produced this result message
+    # "denied": the call did not run (policy block, user skip, aborted edit);
+    # "failed": the tool ran and raised or reported failure.
+    # Structured signals, never inferred from text.
+    tool_status: Literal["denied", "failed"]
+    # which tool call produced this message: its index among the tool calls of
+    # the preceding assistant message (set by execute_msg; not sent to models)
+    tool_call: int
     # Identifies one generated startup-prompt generation. A newer generation
     # supersedes older ones in provider context while all remain on disk.
     prompt_generation: str
+    # Model (full name) and tool format a startup prompt was generated for;
+    # stamped on its first message so a resume can tell a stale prompt apart.
+    prompt_model: str
+    prompt_tool_format: str
+    # Explicit --system/--no-workspace/--context-include choices behind a startup
+    # prompt (gptme.commands.resume_prompt.ResumePromptArgs as a dict).
+    prompt_args: dict[str, Any]
+    # Provenance marker for system messages generated around a compaction checkpoint.
+    compaction_artifact: str
     skill_invocation_id: str  # Explicit skill invocation that queued this prompt
+    # Durable queue routing and same-user peer provenance (not authentication).
+    branch: str
+    steer: bool
+    client_id: str  # The sender's id, to recognise a prompt that is sent again
+    peer_sender: str
+    peer_sender_pid: int
+    peer_message_id: str
+    peer_sender_logdir: str
+    # Set when the degeneration guard aborted mid-stream and retried on another provider.
+    degeneration: DegenerationData
+    # Opaque Gemini thought signatures keyed by tool call_id. Gemini's
+    # OpenAI-compatible API rejects a tool turn unless each signature is sent
+    # back on the function call it came with.
+    thought_signatures: dict[str, str]
+    # Stable key for resume-only prompt messages (e.g. a re-applied agent
+    # profile) so repeated resumes replace the same message instead of
+    # stacking duplicates or matching by content substring.
+    resume_key: str
+    # Signed Anthropic native-compaction block (compact-2026-09-04 beta),
+    # round-tripped verbatim as the first content block of later requests.
+    anthropic_compaction_block: dict[str, object]
+    # Responses-only replay data. Consumers validate current content before use.
+    responses_output: ResponsesOutput
 
 
 _TOKEN_KEYS = (
@@ -215,13 +455,41 @@ _TOKEN_KEYS = (
 )
 
 
-def _migrate_metadata(meta: dict) -> MessageMetadata:
+def _native_toml(value: object) -> object:
+    """Convert tomlkit items to native Python values.
+
+    tomlkit cannot subclass ``bool``, so a TOML ``true`` inside an array stays
+    a ``tomlkit.items.Bool``. Those are not JSON-serializable, and ``str()``
+    emits invalid TOML ``True``. Nested tables already unwrap scalars; arrays
+    do not. Recurse through plain dicts/lists so a shallow ``dict(table)`` is
+    covered too.
+    """
+    if isinstance(value, Item):
+        return value.unwrap()
+    if isinstance(value, dict):
+        return {str(k): _native_toml(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_native_toml(v) for v in value]
+    return value
+
+
+def _plain_metadata_dict(meta: object) -> dict:
+    native = _native_toml(meta)
+    if not isinstance(native, dict):
+        raise TypeError(f"metadata must be a mapping, got {type(native).__name__}")
+    return native
+
+
+def _migrate_metadata(meta: dict, *, from_json: bool = False) -> MessageMetadata:
     """Migrate flat token format to nested ``usage`` format.
 
     Old format had token fields at the top level alongside ``model`` and ``cost``.
     New format nests them under ``usage``.  This function detects the old format
     and converts it, allowing transparent deserialization of old logs.
     """
+    # json.loads output holds no tomlkit values, so skip the recursive conversion
+    if not (from_json and isinstance(meta, dict)):
+        meta = _plain_metadata_dict(meta)
     # Already migrated (or new format)
     if "usage" in meta or not any(k in meta for k in _TOKEN_KEYS):
         return MessageMetadata(**meta)
@@ -240,22 +508,44 @@ def _migrate_metadata(meta: dict) -> MessageMetadata:
 
 def _format_toml_value(value: object) -> str:
     """Format a value for TOML inline table, properly escaping strings."""
+    if isinstance(value, Item):
+        value = value.unwrap()
     if isinstance(value, str):
         return f'"{escape_string(value)}"'
+    if isinstance(value, bool):
+        # Not str(value): Python renders booleans as "True"/"False", TOML wants
+        # the lowercase literals. tomlkit.Bool is not a bool subclass, so unwrap
+        # above first.
+        return "true" if value else "false"
     if isinstance(value, float):
-        return f"{value:.6f}"
+        # repr() is the shortest exact form and valid TOML (incl. inf/nan);
+        # fixed-point truncated small costs such as 3e-07 to 0.0.
+        return repr(value)
     return str(value)
 
 
 def _format_toml_inline_table(d: dict) -> str:
-    """Format a dict as a TOML inline table, recursing into nested dicts/lists."""
-    items = [f'"{k}" = {_format_toml_member(v)}' for k, v in d.items()]
+    """Format a dict as a TOML inline table, recursing into nested dicts/lists.
+
+    Members whose value is ``None`` are omitted: TOML has no null literal, and
+    an absent key is what the ``total=False`` metadata types read back as
+    ``None``.
+    """
+    items = [
+        f'"{escape_string(str(k))}" = {_format_toml_member(v)}'
+        for k, v in d.items()
+        if v is not None
+    ]
     return f"{{ {', '.join(items)} }}"
 
 
 def _format_toml_array(lst: list) -> str:
-    """Format a list as a TOML array, recursing into nested dicts/lists."""
-    return f"[{', '.join(_format_toml_member(v) for v in lst)}]"
+    """Format a list as a TOML array, recursing into nested dicts/lists.
+
+    ``None`` members are dropped like the inline-table keys above; metadata
+    arrays are value lists (artifacts, panel hints), not positional ones.
+    """
+    return f"[{', '.join(_format_toml_member(v) for v in lst if v is not None)}]"
 
 
 def _format_toml_member(value: object) -> str:
@@ -273,8 +563,7 @@ def _format_metadata_toml(metadata: MessageMetadata) -> str:
     Handles scalars, nested dicts (e.g. ``usage``), and lists of inline tables
     (e.g. ``artifacts``) so all metadata round-trips through hand-editing.
     """
-    meta_items = [f'"{k}" = {_format_toml_member(v)}' for k, v in metadata.items()]
-    return f"metadata = {{ {', '.join(meta_items)} }}"
+    return f"metadata = {_format_toml_inline_table(dict(metadata))}"
 
 
 @dataclass(frozen=True, eq=False)
@@ -291,6 +580,8 @@ class Message:
         hide: Whether this message should be hidden from the chat output (but still be sent to the assistant).
         quiet: Whether this message should be printed on execution (will still print on resume, unlike hide).
                This is not persisted to the log file.
+        ui_only: Whether this message is a UI/status message that must not be sent to
+               the provider. Kept in the log for display, but excluded by prepare_messages().
         metadata: Optional metadata including token usage and cost information.
     """
 
@@ -298,12 +589,17 @@ class Message:
     content: str
     timestamp: datetime = field(default_factory=datetime.now)
     files: list[FilePath] = field(default_factory=list)
-    file_hashes: dict[str, str] = field(default_factory=dict)  # {filepath: hash}
+    # {attachment_hash_key(filepath): hash}
+    file_hashes: dict[str, str] = field(default_factory=dict)
     call_id: str | None = None
 
     pinned: bool = False
     hide: bool = False
     quiet: bool = False
+    # Status/progress messages are shown in the UI but never sent to the provider.
+    # Unlike ``hide`` (which is display-only), this removes the message from the
+    # provider-visible context entirely (see prepare_messages()).
+    ui_only: bool = False
     # Number of later assistant turns after which this message is pruned from context.
     # None means the message is never automatically pruned.
     # ephemeral_ttl=2 means: keep for 2 more assistant turns, then drop from prepare_messages().
@@ -314,6 +610,13 @@ class Message:
     # Content shown only by the immediate text-terminal render. It is deliberately
     # not persisted, so resumed logs render the complete message content.
     terminal_display_content: str | None = None
+    # Row keys this version does not know (e.g. written by a newer gptme).
+    # Kept so a full transcript rewrite (undo, edit, fork, ...) writes them back
+    # instead of deleting them from rows the operation did not touch. They are
+    # bound to the content they were read with: once the content is edited
+    # they may describe stale data, so to_dict stops writing them.
+    unknown_fields: dict[str, Any] = field(default_factory=dict, repr=False)
+    _unknown_fields_content: str | None = field(default=None, repr=False)
 
     def __post_init__(self):
         assert isinstance(self.timestamp, datetime)
@@ -359,10 +662,11 @@ class Message:
             content=f"{self.content}{separator}{other.content}",
             files=self.files + other.files,
             file_hashes=merged_hashes,
-            # Keep pinned/hide/quiet if either message has it set
+            # Keep pinned/hide/quiet/ui_only if either message has it set
             pinned=self.pinned or other.pinned,
             hide=self.hide or other.hide,
             quiet=self.quiet or other.quiet,
+            ui_only=self.ui_only or other.ui_only,
             ephemeral_ttl=merged_ttl,
         )
 
@@ -387,7 +691,8 @@ class Message:
         if self.files:
             # Resolve Paths to absolute paths, keep URIs as-is
             d["files"] = [
-                str(f) if isinstance(f, URI) else str(f.resolve()) for f in self.files
+                str(f) if isinstance(f, URI) else attachment_hash_key(f)
+                for f in self.files
             ]
         if self.file_hashes:
             d["file_hashes"] = self.file_hashes
@@ -395,18 +700,23 @@ class Message:
             d["pinned"] = True
         if self.hide:
             d["hide"] = True
+        if self.ui_only:
+            d["ui_only"] = True
         if self.ephemeral_ttl is not None:
             d["ephemeral_ttl"] = self.ephemeral_ttl
         if self.call_id:
             d["call_id"] = self.call_id
         # Only serialize metadata if it has content (compact storage)
         if self.metadata:
-            meta_dict = dict(self.metadata)
+            meta_dict = _plain_metadata_dict(self.metadata)
             # Ensure nested usage dict is also a plain dict (not tomlkit types)
             usage = meta_dict.get("usage")
             if isinstance(usage, dict):
                 meta_dict["usage"] = dict(usage)
             d["metadata"] = meta_dict
+        if self.unknown_fields and self._unknown_fields_content == self.content:
+            for key, value in self.unknown_fields.items():
+                d.setdefault(key, value)
         if keys:
             return {k: d[k] for k in keys if k in d}
         return d
@@ -432,12 +742,19 @@ class Message:
                        If set, will truncate at first newline or max_length, whichever comes first.
         """
         if max_length is not None:
-            first_newline = self.content.find("\n")
+            # Leading blank lines (incl. CRLF/whitespace-only ones) would make
+            # the first line empty; keep the first text line's indentation.
+            stripped = re.sub(r"^(?:[^\S\n]*\n)+", "", self.content)
+            if not stripped.strip():
+                # All-blank message: keep the original so the preview still
+                # shows the sender with a "..." placeholder.
+                stripped = self.content
+            first_newline = stripped.find("\n")
             max_length = (
                 min(max_length, first_newline) if first_newline != -1 else max_length
             )
-            content = self.content[:max_length]
-            if len(content) < len(self.content):
+            content = stripped[:max_length]
+            if len(content) < len(stripped):
                 content += "..."
             temp_msg = self.replace(content=content)
             return format_msgs([temp_msg], oneline=True, highlight=highlight)[0]
@@ -453,6 +770,8 @@ class Message:
             flags.append("pinned")
         if self.hide:
             flags.append("hide")
+        if self.ui_only:
+            flags.append("ui_only")
         flags_toml = "\n".join(f"{flag} = true" for flag in flags)
         if self.ephemeral_ttl is not None:
             sep = "\n" if flags_toml else ""
@@ -478,7 +797,9 @@ class Message:
         else:
             metadata_toml = ""
         # Serialize call_id only if present (avoid serializing "None" as string)
-        call_id_toml = f'call_id = "{self.call_id}"' if self.call_id else ""
+        call_id_toml = (
+            f'call_id = "{escape_string(self.call_id)}"' if self.call_id else ""
+        )
         extra = (
             flags_toml
             + "\n"
@@ -491,10 +812,10 @@ class Message:
             + call_id_toml
         ).strip()
 
-        # doublequotes need to be escaped
-        # content = self.content.replace('"', '\\"')
-        content = escape_string(self.content)
-        content = content.replace("\\n", "\n")
+        # Escape each real line separately: replacing escaped \\n globally also
+        # changes literal backslash-n (e.g. JSON arguments) into TOML line
+        # continuations, silently corrupting the content on reload.
+        content = "\n".join(escape_string(line) for line in self.content.split("\n"))
         # Don't strip - preserve whitespace for data integrity
 
         return f'''[message]
@@ -528,6 +849,7 @@ timestamp = "{self.timestamp.isoformat()}"
             _fix_toml_content(msg["content"]),
             pinned=msg.get("pinned", False),
             hide=msg.get("hide", False),
+            ui_only=msg.get("ui_only", False),
             ephemeral_ttl=msg.get("ephemeral_ttl"),
             files=[parse_file_reference(f) for f in msg.get("files", [])],
             file_hashes=msg.get("file_hashes", {}),
@@ -564,6 +886,10 @@ timestamp = "{self.timestamp.isoformat()}"
         return tok * price
 
 
+_THINK_SIG_OPEN = re.compile(r"<!--\s*think-sig:")
+_WHITESPACE_RUN = re.compile(r"\s*")
+
+
 def _strip_think_sig(content: str) -> str:
     """Strip think-sig comments from message content.
 
@@ -571,7 +897,28 @@ def _strip_think_sig(content: str) -> str:
     content as multiline comments. They are implementation noise the user
     shouldn't see, while the surrounding thinking text can still be useful.
     """
-    return re.sub(r"<!--\s*think-sig:.*?-->\s*", "", content, flags=re.DOTALL)
+    # Scan with str.find instead of one lazy regex: an opener with no closer
+    # makes ``.*?-->`` rescan to the end of the text for every opener (quadratic).
+    parts: list[str] = []
+    pos = 0
+    while opener := _THINK_SIG_OPEN.search(content, pos):
+        close = content.find("-->", opener.end())
+        if close < 0:
+            break
+        parts.append(content[pos : opener.start()])
+        pos = _WHITESPACE_RUN.match(content, close + 3).end()  # type: ignore[union-attr]
+    parts.append(content[pos:])
+    return "".join(parts)
+
+
+def _escape_markup_exact(text: str) -> str:
+    # Rich's escape handles tags like \[red], but its renderer also consumes
+    # one backslash before non-tags like \[0-9] or an unmatched bracket.
+    if r"\[" in text:
+        text = re.sub(r"\\\[(?![a-z#/@][^[]*?])", r"\\\\[", text)
+    # Rich also doubles a trailing backslash, in case a tag follows. None does
+    # here, so the extra one would be shown; the newline keeps it from being added.
+    return escape_markup(text + "\n")[:-1]
 
 
 def format_msgs(
@@ -580,16 +927,20 @@ def format_msgs(
     highlight: bool = False,
     indent: int = 0,
     terminal_projection: bool = True,
+    echo_limits: bool = False,
 ) -> list[str]:
     """Formats messages for printing to the console.
 
     terminal_projection: use `terminal_display_content` in place of `content`
         when set (the default, matching terminal rendering). Callers that need
         complete content (e.g. summarization or a full log view) must pass False.
+    echo_limits: bound display text after signature stripping and native-call
+        projection, before Rich rendering.
     """
     # Import here to avoid circular import
     from .config import get_config
-    from .util.tool_display import ToolCallDisplay, ToolCodeDisplay
+    from .util.terminal import strip_terminal_controls
+    from .util.tool_display import ToolCallDisplay, ToolCodeDisplay, dump_arguments
 
     outputs = []
     for msg in msgs:
@@ -599,7 +950,7 @@ def format_msgs(
         else:
             userprefix = msg.role.capitalize()
         if highlight:
-            color = ROLE_COLOR[msg.role]
+            color = role_color(msg.role)
             userprefix = f"[bold {color}]{userprefix}[/bold {color}]"
 
         # get terminal width
@@ -609,23 +960,91 @@ def format_msgs(
             if terminal_projection and msg.terminal_display_content is not None
             else msg.content
         )
-        stripped_content = _strip_think_sig(content)
+        raw_content = _strip_think_sig(content)
+        # Before highlighting, whose own colour codes must reach the terminal.
+        stripped_content = strip_terminal_controls(raw_content)
         output = ""
         if oneline:
-            content = stripped_content.replace("\n", "\\n")
+            content = (
+                _clip_for_echo(stripped_content) if echo_limits else stripped_content
+            ).replace("\n", "\\n")
             if highlight:
-                content = escape_markup(content)
+                content = _escape_markup_exact(content)
             output += textwrap.shorten(content, width=max_len, placeholder="...")
-            if len(output) < 20:
+            if len(output) < 20 and len(content) > max_len:
+                # shorten() collapsed to (almost) nothing, e.g. one very long word
                 output = content[:max_len] + "..."
         else:
-            multiline = len(stripped_content.split("\n")) > 1
+            multiline = "\n" in stripped_content
             output += "\n" + indent * " " if multiline else ""
             parts: list[str | Text | ToolCodeDisplay] = [stripped_content]
             if terminal_projection and msg.role == "assistant":
+                # Parse the raw text: stripping it first could change argument names.
                 display = ToolCallDisplay()
-                parts = [*display.feed(stripped_content), Text(display.finish())]
-            for part in parts:
+                parts = [
+                    strip_terminal_controls(p)
+                    if isinstance(p, str)
+                    else Text(strip_terminal_controls(p.plain))
+                    if isinstance(p, Text)
+                    else p
+                    for p in [*display.feed(raw_content), Text(display.finish())]
+                ]
+            budget = _ECHO_MAX_CHARS
+            for part_index, part in enumerate(parts):
+                if echo_limits:
+                    if budget <= 0:
+                        # The previous part already consumed the display budget;
+                        # even a notice must not extend it (nor an empty tail).
+                        break
+                    # Keep room for a truncation notice while later parts remain,
+                    # so a part dropped for lack of budget is never silent.
+                    part_budget = budget - (
+                        len(_ECHO_TRUNCATED)
+                        if any(_has_echo_content(p) for p in parts[part_index + 1 :])
+                        else 0
+                    )
+                    if isinstance(part, ToolCodeDisplay):
+                        # Parse complete native JSON before clipping its display body.
+                        # Fall back to bounded plain text only when a single rendered
+                        # line exceeds _ECHO_MAX_LINE or the total exceeds part_budget.
+                        if part.fallback is not None:
+                            arguments = dump_arguments(part.fallback, indent=2)
+                        elif part.arguments:
+                            arguments = "arguments: " + dump_arguments(part.arguments)
+                        else:
+                            arguments = ""
+                        if (
+                            len(arguments) + len(part.header) > part_budget
+                            or len(part.header) > _ECHO_MAX_LINE
+                            or any(
+                                len(line) > _ECHO_MAX_LINE
+                                for line in arguments.split("\n")
+                            )
+                        ):
+                            part = Text(
+                                "\n".join(
+                                    s for s in (part.header, arguments, part.code) if s
+                                )
+                            )
+                        else:
+                            part = dataclasses.replace(
+                                part,
+                                code=_clip_or_notice(
+                                    part.code,
+                                    max_chars=part_budget
+                                    - len(arguments)
+                                    - len(part.header),
+                                    room=budget - len(arguments) - len(part.header),
+                                ),
+                            )
+                            budget -= len(part.code) + len(arguments) + len(part.header)
+                    if isinstance(part, (str, Text)):
+                        plain = part.plain if isinstance(part, Text) else part
+                        clipped = _clip_or_notice(
+                            plain, max_chars=part_budget, room=budget
+                        )
+                        budget -= len(clipped)
+                        part = Text(clipped) if isinstance(part, Text) else clipped
                 if isinstance(part, ToolCodeDisplay):
                     rendered = rich_to_str(
                         part.render(highlight), force_terminal=highlight
@@ -637,7 +1056,7 @@ def format_msgs(
                     continue
                 if isinstance(part, Text):
                     output += textwrap.indent(
-                        escape_markup(part.plain) if highlight else part.plain,
+                        _escape_markup_exact(part.plain) if highlight else part.plain,
                         prefix=indent * " ",
                     )
                     continue
@@ -645,18 +1064,23 @@ def format_msgs(
                     if i % 2 == 0:
                         # Escape Rich markup in non-code-block content
                         if highlight:
-                            block = escape_markup(block)
+                            block = _escape_markup_exact(block)
                         output += textwrap.indent(block, prefix=indent * " ")
                         continue
                     if highlight:
                         lang = block.split("\n", 1)[0]
                         content = block.split("\n", 1)[-1]
                         fmt = "underline blue"
-                        block = f"[{fmt}]{lang}\n[/{fmt}]" + rich_to_str(
-                            Syntax(
-                                content.rstrip().replace("[", r"\["),
-                                lang,
-                            )
+                        # Escape label and newline together: escaping the label
+                        # alone doubles a trailing backslash, which then renders.
+                        lang_line = _escape_markup_exact(lang + "\n")
+                        # Escape the rendered code, not the source: markup escapes
+                        # must not affect syntax highlighting or line wrapping.
+                        rendered = rich_to_str(
+                            Syntax(content.rstrip(), lang), force_terminal=False
+                        )
+                        block = f"[{fmt}]{lang_line}[/{fmt}]" + _escape_markup_exact(
+                            rendered
                         )
                     output += f"```{block.rstrip()}\n```"
 
@@ -680,6 +1104,82 @@ def format_msgs(
     return outputs
 
 
+# Bound input before terminal formatting: Rich's repr highlighter is quadratic
+# on long whitespace-free lines. These limits affect the echo, not stored data.
+_ECHO_MAX_LINE = 4096
+_ECHO_MAX_CHARS = 200_000
+_ECHO_TRUNCATED = "\n... [output truncated for display]"
+
+
+def _has_echo_content(part: object) -> bool:
+    # Tool-call displays always render a header; only str/Text can be empty.
+    if isinstance(part, Text):
+        return bool(part.plain)
+    if isinstance(part, str):
+        return bool(part)
+    return True
+
+
+def _clip_for_echo(text: str, *, max_chars: int = _ECHO_MAX_CHARS) -> str:
+    if len(text) <= min(_ECHO_MAX_LINE, max_chars):
+        return text
+    # Slice before splitting so even enormous messages need only bounded work.
+    prefix = text[:max_chars]
+    lines = []
+    prefix_lines = prefix.split("\n")
+    for index, line in enumerate(prefix_lines):
+        if len(line) > _ECHO_MAX_LINE:
+            # The last prefix line may continue past the total display limit.
+            qualifier = (
+                "at least "
+                if len(text) > len(prefix) and index == len(prefix_lines) - 1
+                else ""
+            )
+            line = (
+                f"{line[:_ECHO_MAX_LINE]}... "
+                f"[{qualifier}{len(line) - _ECHO_MAX_LINE} more chars]"
+            )
+        lines.append(line)
+    clipped = "\n".join(lines)
+    if len(text) > len(prefix) or len(clipped) > max_chars:
+        if max_chars < len(_ECHO_TRUNCATED):
+            # Skip this part rather than displaying a fragment of the notice.
+            return ""
+        clipped = clipped[: max_chars - len(_ECHO_TRUNCATED)] + _ECHO_TRUNCATED
+    return clipped
+
+
+def _clip_or_notice(text: str, *, max_chars: int, room: int) -> str:
+    """Clip `text`, but never let a non-empty part vanish without a notice.
+
+    `_clip_for_echo` returns "" when `max_chars` is too small for a notice.
+    When the real remaining `room` can hold one, show that instead of an empty
+    part (e.g. a tool call with a blank command).
+    """
+    clipped = _clip_for_echo(text, max_chars=max_chars)
+    notice = _ECHO_TRUNCATED.lstrip("\n")
+    if text and not clipped and len(notice) <= room:
+        return notice
+    return clipped
+
+
+def _print_raw(text: str) -> None:
+    """Print without Rich, after Rich failed. Never raises.
+
+    Callers print while persisting messages, so an unprintable message must not
+    fail the operation that produced it.
+    """
+    try:
+        # Rich keeps text it failed to write and retries it on every later
+        # print, which would then fail too. Capturing discards it.
+        with console.capture():
+            pass
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(text.encode(encoding, "backslashreplace").decode(encoding))
+    except Exception:
+        logger.exception("Could not print message")
+
+
 def print_msg(
     msg: Message | list[Message],
     oneline: bool = False,
@@ -700,6 +1200,7 @@ def print_msg(
 
     # JSON output mode: emit line-delimited dicts to stdout
     if is_output_json():
+        out = json_stdout()
         shown = 0
         for m in msgs:
             if m.hide and not show_hidden:
@@ -718,18 +1219,18 @@ def print_msg(
             if m.call_id:
                 event["call_id"] = m.call_id
             if m.metadata:
-                meta_dict = dict(m.metadata)
+                meta_dict = _plain_metadata_dict(m.metadata)
                 # Ensure nested usage dict is also a plain dict (not tomlkit types),
                 # same as to_dict() — avoids default=str garbling structured data.
                 usage = meta_dict.get("usage")
                 if isinstance(usage, dict):
                     meta_dict["usage"] = dict(usage)
                 event["metadata"] = meta_dict
-            sys.stdout.write(json.dumps(event, default=str) + "\n")
-        sys.stdout.flush()
+            out.write(json.dumps(event, default=str) + "\n")
+        out.flush()
         return shown
 
-    msgstrs = format_msgs(msgs, highlight=highlight, oneline=oneline)
+    msgstrs = format_msgs(msgs, highlight=highlight, oneline=oneline, echo_limits=True)
     skipped_hidden = 0
     shown = 0
     for m, s in zip(msgs, msgstrs):
@@ -746,7 +1247,7 @@ def print_msg(
         except Exception:
             # rich can throw errors, if so then print the raw message
             logger.exception("Error printing message")
-            print(s)
+            _print_raw(s)
         shown += 1
     # Only show the skip notice when printing a multi-message log (e.g. /log),
     # not when a single appended message happens to be hidden (spammy mid-reply).
@@ -761,7 +1262,10 @@ def msgs_to_toml(msgs: Iterable[Message]) -> str:
     """Converts a list of messages to a TOML string, for easy editing by hand in editor to then be parsed back."""
     t = ""
     for msg in msgs:
-        t += msg.to_toml().replace("[message]", "[[messages]]") + "\n\n"
+        # Only the table header at the top is the header: a message may talk
+        # about "[message]" in its own text, and replacing those occurrences
+        # rewrites the content on the way back in.
+        t += msg.to_toml().replace("[message]", "[[messages]]", 1) + "\n\n"
 
     return t
 
@@ -785,7 +1289,10 @@ def toml_to_msgs(toml: str) -> list[Message]:
     The string can be a whole file with multiple [[messages]].
     """
     t = tomlkit.parse(toml)
-    assert "messages" in t and isinstance(t["messages"], list)
+    if "messages" not in t:
+        raise ValueError("TOML document has no [[messages]] table")
+    if not isinstance(t["messages"], list):
+        raise ValueError("TOML messages must be an array of [[messages]] tables")
     msgs: list[dict] = t["messages"]
 
     return [
@@ -794,6 +1301,8 @@ def toml_to_msgs(toml: str) -> list[Message]:
             _fix_toml_content(msg["content"]),
             pinned=msg.get("pinned", False),
             hide=msg.get("hide", False),
+            ui_only=msg.get("ui_only", False),
+            ephemeral_ttl=msg.get("ephemeral_ttl"),
             timestamp=isoparse(msg["timestamp"]),
             files=[parse_file_reference(f) for f in msg.get("files", [])],
             file_hashes=dict(msg.get("file_hashes", {})),
@@ -809,3 +1318,25 @@ def toml_to_msgs(toml: str) -> list[Message]:
 def msgs2dicts(msgs: list[Message]) -> list[dict]:
     """Convert a list of Message objects to a list of dicts ready to pass to an LLM."""
     return [msg.to_dict(keys=["role", "content", "files", "call_id"]) for msg in msgs]
+
+
+def _transparent_system_notice(msg: Message) -> bool:
+    """True for system notices that must not look like crash recovery."""
+    if msg.role != "system" or msg.call_id:
+        return False
+    meta = msg.metadata or {}
+    return (
+        "compaction_reminder_view" in meta
+        or meta.get("idle_notification") is True
+        or (msg.ui_only and msg.content.startswith("<!-- gptme:session-end "))
+    )
+
+
+def turn_messages(msgs: Iterable[Message]) -> list[Message]:
+    """The messages that say whose turn it is, without notices and context."""
+    return [
+        msg
+        for msg in msgs
+        if not (msg.metadata or {}).get("context_only")
+        and not _transparent_system_notice(msg)
+    ]

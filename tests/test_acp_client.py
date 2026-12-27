@@ -148,6 +148,48 @@ class TestMinimalClient:
         resp = _run(client.read_text_file(str(target), session_id="s"))
         assert resp.content == "hello world"
 
+    def test_write_and_read_text_file_non_ascii(self, tmp_path, monkeypatch):
+        # Simulate a non-UTF-8 locale (cp1252 on Windows): writing or reading
+        # without an explicit encoding is the bug, so make it fail loudly.
+        real_write_text = Path.write_text
+        real_read_text = Path.read_text
+
+        def locale_write_text(self, data, *args, **kwargs):
+            if "encoding" not in kwargs:
+                raise UnicodeEncodeError("cp1252", "→", 0, 1, "simulated locale")
+            return real_write_text(self, data, *args, **kwargs)
+
+        def locale_read_text(self, *args, **kwargs):
+            if "encoding" not in kwargs:
+                raise UnicodeDecodeError(
+                    "cp1252", b"\xc3\xa9", 0, 1, "simulated locale"
+                )
+            return real_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", locale_write_text)
+        monkeypatch.setattr(Path, "read_text", locale_read_text)
+
+        client = self.MinimalClient()
+        target = tmp_path / "notes.md"
+        text = "café → 日本語 ✅"
+
+        _run(client.write_text_file(text, str(target), session_id="s"))
+        assert target.read_bytes() == text.encode("utf-8")
+
+        resp = _run(client.read_text_file(str(target), session_id="s"))
+        assert resp.content == text
+
+    def test_read_text_file_falls_back_to_locale(self, tmp_path, monkeypatch):
+        import locale
+
+        monkeypatch.setattr(locale, "getpreferredencoding", lambda *a, **k: "cp1252")
+        client = self.MinimalClient()
+        target = tmp_path / "notes.txt"
+        target.write_bytes(b"caf\xe9 au lait\n")  # 0xe9 is 'é' in cp1252, invalid UTF-8
+
+        resp = _run(client.read_text_file(str(target), session_id="s"))
+        assert resp.content == "café au lait\n"
+
     def test_read_text_file_missing(self, tmp_path):
         client = self.MinimalClient()
         resp = _run(
@@ -200,6 +242,22 @@ class TestGptmeAcpClientInterface:
         client = self.GptmeAcpClient(workspace=tmp_path)
         with pytest.raises(RuntimeError, match="not connected"):
             _run(client.prompt("fake-session", "hello"))
+
+    def test_prompt_forwards_max_tokens_via_meta(self, tmp_path):
+        client = self.GptmeAcpClient(workspace=tmp_path)
+        client._conn = MagicMock()
+        client._conn.prompt = AsyncMock(return_value=MagicMock(stop_reason="end_turn"))
+
+        _run(client.prompt("session-123", "hello", max_tokens=64))
+
+        await_args = client._conn.prompt.await_args
+        assert await_args is not None
+        kwargs = await_args.kwargs
+        assert kwargs["session_id"] == "session-123"
+        # Extra kwargs become protocol _meta; the agent unpacks that into
+        # kwargs["gptme"]. Passing _meta= here would nest as _meta._meta.
+        assert kwargs["gptme"] == {"max_tokens": 64}
+        assert "_meta" not in kwargs
 
     def test_new_session_without_connect_raises(self, tmp_path):
         client = self.GptmeAcpClient(workspace=tmp_path)

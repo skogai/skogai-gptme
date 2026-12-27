@@ -3,7 +3,6 @@
 import importlib
 import io
 import json
-import sys
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,7 +55,7 @@ def _invoke_cli_with_captured_goodbye(monkeypatch, tmp_path: Path, args: list[st
         project=None,
     )
     monkeypatch.setattr("gptme.config.setup_config_from_cli", lambda **_: fake_config)
-    monkeypatch.setattr("gptme.tools.init_tools", lambda _: [])
+    monkeypatch.setattr("gptme.tools.init_tools", lambda _, **kwargs: [])
     monkeypatch.setattr("gptme.prompts.get_prompt", lambda **_: [])
     monkeypatch.setattr("gptme.telemetry.init_telemetry", lambda **_: None)
     monkeypatch.setattr("gptme.util.interrupt.set_interruptible", lambda: None)
@@ -148,6 +147,8 @@ class TestOutputFormatValidation:
             tool_format=None,
             output_schema=None,
             output_format="text",
+            resume_msgs=None,
+            stop_on_answer=False,
         ):
             received.append((interactive, output_format))
 
@@ -158,7 +159,7 @@ class TestOutputFormatValidation:
         monkeypatch.setattr(
             "gptme.config.setup_config_from_cli", lambda **_: fake_config
         )
-        monkeypatch.setattr("gptme.tools.init_tools", lambda _: [])
+        monkeypatch.setattr("gptme.tools.init_tools", lambda _, **kwargs: [])
         monkeypatch.setattr("gptme.prompts.get_prompt", lambda **_: [])
         monkeypatch.setattr("gptme.telemetry.init_telemetry", lambda **_: None)
         monkeypatch.setattr("gptme.util.interrupt.set_interruptible", lambda: None)
@@ -386,7 +387,7 @@ class TestJSONRuntimeSuppression:
         set_output_format("json")
         mock_config = SimpleNamespace(
             chat=None,
-            user=SimpleNamespace(models=SimpleNamespace(default=None)),
+            user=SimpleNamespace(models=SimpleNamespace(default=None), env={}),
             get_env=lambda key, default=None: None,
         )
         monkeypatch.setattr(gptme_init, "get_config", lambda: mock_config)
@@ -635,19 +636,12 @@ class TestJSONOutputIntegration:
     These tests mock chat() to avoid API calls while still exercising the full
     CLI → chat() → print_msg() → stdout path.
 
-    Design note: CliRunner (Click's test helper) merges stdout and stderr into
-    result.output, which would mix Rich log lines with our JSON output. To test
-    stdout in isolation we temporarily redirect sys.stdout inside the fake chat()
-    to a separate StringIO buffer; that buffer captures exactly what print_msg()
-    writes, independent of logging.
-
     The critical invariant: EVERY non-empty byte on stdout must be a valid JSON
     object, so callers can do ``for line in proc.stdout: json.loads(line)``.
     """
 
     def _run_and_capture(self, messages: list[Message]) -> str:
-        """Invoke the CLI in JSON mode with a fake chat(); return only what print_msg wrote."""
-        json_out = io.StringIO()
+        """Invoke the CLI in JSON mode with a fake chat(); return its stdout."""
 
         def fake_chat(
             prompt_msgs,
@@ -663,27 +657,29 @@ class TestJSONOutputIntegration:
             tool_format=None,
             output_schema=None,
             output_format="text",
+            resume_msgs=None,
+            stop_on_answer=False,
         ):
             prev_fmt = get_output_format()
-            # Redirect sys.stdout so print_msg writes to our isolated buffer,
-            # separate from CliRunner's merged stdout+stderr stream.
-            old_stdout, sys.stdout = sys.stdout, json_out
             try:
                 set_output_format(output_format)
                 for msg in messages:
                     print_msg(msg)
             finally:
-                sys.stdout = old_stdout
                 set_output_format(prev_fmt)
 
-        runner = CliRunner()
+        runner_cls: Any = CliRunner
+        try:
+            runner = runner_cls(mix_stderr=False)
+        except TypeError:
+            runner = runner_cls()
         with patch.object(importlib.import_module("gptme.chat"), "chat", new=fake_chat):
-            runner.invoke(
+            result = runner.invoke(
                 cli.main,
                 ["--output-format", "json", "--non-interactive", "hello"],
                 catch_exceptions=False,
             )
-        return json_out.getvalue()
+        return result.stdout
 
     def _assert_pure_jsonl(self, stdout: str, *, min_lines: int = 1) -> list[dict]:
         """Assert every non-empty stdout line is a valid JSON object; return parsed list."""
@@ -758,7 +754,8 @@ class TestJSONOutputIntegration:
         self._assert_pure_jsonl(stdout, min_lines=1)
         assert "\x1b[" not in stdout, "ANSI escape codes leaked into JSONL stdout"
 
-    def test_cli_passes_json_format_to_chat(self):
+    @pytest.mark.parametrize("stop", [False, True])
+    def test_cli_passes_json_format_to_chat(self, stop: bool) -> None:
         """The CLI must forward output_format='json' to chat() when --output-format json is given."""
         received_format: list[str] = []
 
@@ -776,14 +773,23 @@ class TestJSONOutputIntegration:
             tool_format=None,
             output_schema=None,
             output_format="text",
+            resume_msgs=None,
+            stop_on_answer=False,
         ):
+            assert stop_on_answer is stop
             received_format.append(output_format)
 
         runner = CliRunner()
         with patch.object(importlib.import_module("gptme.chat"), "chat", new=fake_chat):
             runner.invoke(
                 cli.main,
-                ["--output-format", "json", "--non-interactive", "hello"],
+                [
+                    "--output-format",
+                    "json",
+                    "--non-interactive",
+                    *(["--stop-on-answer"] if stop else []),
+                    "hello",
+                ],
                 catch_exceptions=False,
             )
         assert received_format == ["json"], (

@@ -1,4 +1,5 @@
 import atexit
+import json
 import logging
 import os
 import re
@@ -10,6 +11,7 @@ import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic as _monotonic
 from typing import TypeVar
 
 from playwright.sync_api import (
@@ -22,6 +24,7 @@ from playwright.sync_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 
+from ..util.workspace import current_workspace
 from ._browser_format import format_snapshot as _format_snapshot
 from ._browser_thread import (
     BrowserThread,
@@ -30,12 +33,28 @@ from ._browser_thread import (
     set_storage_state_override,
 )
 from ._computer_gate import sensitive_action_gate
+from ._url_safety import _validate_entry_url, _validate_page_url
 
 _browser: BrowserThread | None = None
-_last_logs: dict = {"logs": [], "errors": [], "url": None}
+# Console logs from each conversation's most recent page load, keyed by
+# conversation. A single process-wide slot let one conversation's load replace
+# another's between the ownership check and the response read in read_logs(),
+# so a caller could receive another conversation's private logs.
+_last_logs: dict[str | None, dict] = {}
+# Bound the per-conversation map: a long-lived server would otherwise keep one
+# entry per conversation it ever served.
+_MAX_LOG_ENTRIES = 8
 # Persistent page state for interactive browsing (open_page/click/fill/scroll)
 _current_page: Page | None = None
 _current_context: BrowserContext | None = None
+# Conversation that owns the live interactive or CDP session. None is the CLI/test
+# slot. Reuse is allowed only when this matches the caller.
+_session_owner: str | None = None
+# The provider owns its default context and can return the same object/state
+# after a CDP reconnect. Retain this lease across BrowserThread restarts.
+# A tuple distinguishes a CLI owner (None) from an unclaimed context.
+_provider_context_lease: tuple[str | None] | None = None
+_provider_context_retired = False
 logger = logging.getLogger(__name__)
 _inline_data_image = re.compile(r"!\[[^\]]*\]\(data:image[^)]*\)")
 
@@ -69,39 +88,131 @@ class _ManagedPage:
                 pass
 
 
+# Playwright's navigation/load-state default is 30s, longer than the browser
+# thread's whole-operation TIMEOUT (20s). Keep one navigation, plus the short
+# best-effort network-idle wait below, inside that budget (gptme/gptme#5126).
+NAVIGATION_TIMEOUT_MS = 12_000
+NETWORK_IDLE_TIMEOUT_MS = 3_000
+# Interactive navigation is followed only by the ARIA snapshot, so it may use
+# more of the budget. It is set at the shared goto() so replacement tabs get it.
+INTERACTIVE_NAVIGATION_TIMEOUT_MS = 16_000
+# A navigation that timed out has used most of the budget; bound the fallback
+# snapshot to what is left.
+TIMED_OUT_SNAPSHOT_TIMEOUT_MS = 3_000
+
+
+def _uses_provider_default_context() -> bool:
+    return (
+        _browser is not None
+        and getattr(_browser, "cdp_use_default_context", False) is True
+    )
+
+
+def _owns_provider_context_lease() -> bool:
+    return (
+        _uses_provider_default_context()
+        and not _provider_context_retired
+        and _provider_context_lease == (_conversation_key(),)
+    )
+
+
+def _require_provider_context_owner() -> None:
+    if (
+        _uses_provider_default_context()
+        and _provider_context_lease is not None
+        and not _owns_provider_context_lease()
+    ):
+        raise RuntimeError(
+            "The hosted CDP default context cannot be reset or shared between "
+            "conversations. Start a fresh dedicated provider session and gptme "
+            "process, or use a browser with isolated contexts."
+        )
+
+
+def _track_borrowed_page(page: Page) -> None:
+    """Register a gptme tab in a borrowed context, and any popups it opens.
+
+    Popups (``target="_blank"`` links, ``window.open``) are followed through
+    ``page.on("popup")`` rather than ``context.on("page")``, so tabs the
+    provider's user opens in the same context are never closed by gptme.
+    """
+    if _browser is None:
+        return
+    _browser._borrowed_pages = [
+        p for p in _browser._borrowed_pages if not p.is_closed()
+    ]
+    _browser._borrowed_pages.append(page)
+    page.on("popup", _track_borrowed_page)
+
+
+def _new_page_in_context(context: BrowserContext) -> Page:
+    """Open a tab and track it when gptme borrows the session context."""
+    page = context.new_page()
+    if (
+        _browser is not None
+        and context is _browser._session_context
+        and not _browser._session_context_owned
+    ):
+        _track_borrowed_page(page)
+    return page
+
+
 def _create_page(browser: Browser, **context_kwargs) -> _ManagedPage:
     """Create a page, reusing the session context for CDP connections.
 
-    CDP mode  → opens a new **tab** in an isolated session context so that
-    parallel gptme instances sharing the same Chrome don't collide. The shared
-    context already carries the default locale/geolocation; per-call request
-    headers are applied to the individual tab.
+    CDP mode  → opens a new **tab** in a session context so that parallel gptme
+    instances sharing the same local Chrome don't collide. A remote provider
+    already owns a default context and may not support creating another one, so
+    its context is reused instead. The shared context already carries the
+    default locale/geolocation; per-call request headers are applied to the
+    individual tab.
     Launched  → creates an isolated context with the given options.
     """
+    global _session_owner, _provider_context_lease
     if _is_cdp_connection() and _browser is not None:
+        _require_provider_context_owner()
+        # One-shot reads share CDP authentication too. Check and stamp ownership
+        # here so read_url() -> open_page() preserves only the caller's session.
+        if not _session_belongs_to_caller():
+            _close_current_page()
         ctx = _browser._session_context
-        if ctx is not None:
-            page = ctx.new_page()
-            headers = context_kwargs.get("extra_http_headers")
-            if headers:
-                page.set_extra_http_headers(headers)
-            return _ManagedPage(page=page, _owned_context=None)
-        # CDP without a session context shouldn't happen (it's recreated on
-        # every reconnect) — warn rather than silently opening a new window.
-        logger.warning(
-            "CDP connection has no session context; falling back to a new "
-            "browser context (may open a new window)"
-        )
+        if ctx is None:
+            # Explicit resets discard authentication; rebuild lazily for all
+            # entry points, including read_url() without an interactive page.
+            reused_remote_context = False
+            if _uses_provider_default_context():
+                contexts = browser.contexts
+                if contexts:
+                    if "storage_state" in get_context_options():
+                        raise RuntimeError(
+                            "Saved browser state is not supported in a hosted "
+                            "CDP default context."
+                        )
+                    _provider_context_lease = (_conversation_key(),)
+                    ctx = contexts[0]
+                    reused_remote_context = True
+            if ctx is None:
+                ctx = browser.new_context(**get_context_options())
+            _browser._session_context = ctx
+            _browser._session_context_owned = not reused_remote_context
+        _session_owner = _conversation_key()
+        page = _new_page_in_context(ctx)
+        page.set_default_navigation_timeout(NAVIGATION_TIMEOUT_MS)
+        headers = context_kwargs.get("extra_http_headers")
+        if headers:
+            page.set_extra_http_headers(headers)
+        return _ManagedPage(page=page, _owned_context=None)
 
     context = browser.new_context(**context_kwargs)
     page = context.new_page()
+    page.set_default_navigation_timeout(NAVIGATION_TIMEOUT_MS)
     return _ManagedPage(page=page, _owned_context=context)
 
 
 def _restart_browser() -> None:
     """Restart the browser by resetting the global instance"""
 
-    global _browser, _current_page, _current_context
+    global _browser, _current_page, _current_context, _session_owner
     start_time = time.time()
 
     # Clear persistent page globals — after a restart, old Page/BrowserContext objects
@@ -109,6 +220,9 @@ def _restart_browser() -> None:
     # than silently failing with a low-level Playwright "Target closed" error.
     _current_page = None
     _current_context = None
+    _session_owner = None
+    # Captured console logs belong to pages the restart closes.
+    _last_logs.clear()
 
     if _browser is not None:
         try:
@@ -200,19 +314,46 @@ def _load_page(browser: Browser, url: str) -> tuple[str, bool]:
     nav_response = None
     try:
         nav_response = page.goto(url)
-        # Wait for page to be fully loaded (includes network idle)
-        page.wait_for_load_state("networkidle")
     except Exception as e:
         page_errors.append(f"Navigation error: {e}")
         # Don't re-raise, just capture the error
+    else:
+        try:
+            _wait_for_network_idle(page)
+        except Exception as e:
+            page_errors.append(f"Navigation error: {e}")
 
     content_type = nav_response.headers.get("content-type", "") if nav_response else ""
     is_markdown = content_type.partition(";")[0].strip().lower() == "text/markdown"
 
-    # Store logs globally
-    _last_logs = {"logs": logs, "errors": page_errors, "url": url}
-
     try:
+        # A server redirect, meta-refresh, or JS navigation can land on a host
+        # outside the allowlist; re-check the live document URL (page.url, not
+        # nav_response.url which only reflects the initial response) so redirected
+        # content is never returned. Checked unconditionally: page.goto can
+        # raise after a redirect (e.g. the final response fails), leaving
+        # page.url on the redirected host with nav_response still None.
+        # Raises ValueError if blocked. Runs inside this try so the finally
+        # below still closes the managed page.
+        owner = _conversation_key()
+        try:
+            _validate_page_url(page.url)
+        except ValueError:
+            # Keep nothing from a blocked landing page: its console output and
+            # page errors can both carry internal host names or token-bearing
+            # text. Drop the caller's previous entry too, so a read_logs() after
+            # the failed load cannot return an older page's logs either.
+            _last_logs.pop(owner, None)
+            raise
+
+        # Re-assign through a pop so the key moves to the end of the insertion
+        # order: eviction below is FIFO, and a hot conversation must not be
+        # retired just because it has held a key for a long time.
+        _last_logs.pop(owner, None)
+        _last_logs[owner] = {"logs": logs, "errors": page_errors, "url": url}
+        while len(_last_logs) > _MAX_LOG_ENTRIES:
+            _last_logs.pop(next(iter(_last_logs)))
+
         # Server returned markdown directly — preserve source whitespace and skip HTML extraction
         if is_markdown:
             return page.text_content("body") or "", True
@@ -337,6 +478,7 @@ def _extract_main_content(page: Page) -> str:
 
 def read_url(url: str) -> str:
     """Read the text of a webpage and return the text in Markdown format."""
+    _validate_entry_url(url)
     body_content, is_markdown = _execute_with_retry(_load_page, url)
     if is_markdown:
         return _inline_data_image.sub("", body_content)
@@ -344,26 +486,29 @@ def read_url(url: str) -> str:
 
 
 def read_logs() -> str:
-    """Read browser console logs from the last read URL."""
-    global _last_logs
+    """Read browser console logs from this conversation's last read URL."""
+    # Read the caller's entry once: another conversation's page load replaces
+    # only its own slot, and a single local snapshot keeps the ownership check
+    # and the response consistent.
+    entry = _last_logs.get(_conversation_key())
 
-    if not _last_logs["url"]:
+    if entry is None or not entry["url"]:
         return "No URL has been read yet."
 
-    result = [f"=== Logs for {_last_logs['url']} ==="]
+    result = [f"=== Logs for {entry['url']} ==="]
 
-    if _last_logs["logs"]:
+    if entry["logs"]:
         result.append("\n=== Console Logs ===")
         result.extend(
             f"[{log['type'].upper()}] {log['text']} ({log['location']})"
-            for log in _last_logs["logs"]
+            for log in entry["logs"]
         )
 
-    if _last_logs["errors"]:
+    if entry["errors"]:
         result.append("\n=== Page Errors ===")
-        result.extend(_last_logs["errors"])
+        result.extend(entry["errors"])
 
-    if not _last_logs["logs"] and not _last_logs["errors"]:
+    if not entry["logs"] and not entry["errors"]:
         result.append("\nNo logs or errors captured.")
 
     return "\n".join(result)
@@ -372,11 +517,14 @@ def read_logs() -> str:
 def _search_google(browser: Browser, query: str) -> str:
     query = urllib.parse.quote(query)
     url = f"https://www.google.com/search?q={query}&hl=en"
+    # Search hits a fixed host, but it is still web access: honour the allowlist.
+    _validate_entry_url(url)
 
     managed = _create_page(browser, **get_context_options())
     page = managed.page
     try:
         page.goto(url)
+        _validate_page_url(page.url)
 
         els = _list_clickable_elements(page)
         for el in els:
@@ -400,12 +548,16 @@ def search_google(query: str) -> str:
 
 
 def _search_duckduckgo(browser: Browser, query: str) -> str:
+    query = urllib.parse.quote_plus(query)
     url = f"https://html.duckduckgo.com/html?q={query}"
+    # Search hits a fixed host, but it is still web access: honour the allowlist.
+    _validate_entry_url(url)
 
     managed = _create_page(browser, **get_context_options())
     page = managed.page
     try:
         page.goto(url)
+        _validate_page_url(page.url)
         return _list_results_duckduckgo(page)
     finally:
         managed.close()
@@ -531,6 +683,29 @@ def _list_results_duckduckgo(page) -> str:
     return titleurl_to_list(hits)
 
 
+def _wait_for_network_idle(
+    page: Page, budget_ms: float = NETWORK_IDLE_TIMEOUT_MS
+) -> None:
+    """Give scripts a moment to fill a loaded page.
+
+    Best effort: pages that keep polling or streaming never reach network idle,
+    and the loaded document is still worth reading.
+    """
+    timeout = min(NETWORK_IDLE_TIMEOUT_MS, budget_ms)
+    if timeout <= 0:  # Playwright reads 0 as "no timeout"
+        return
+    try:
+        _validate_page_url(page.url)
+    except ValueError:
+        # A redirect landed outside the allowlist: don't let that page's scripts
+        # run on. The caller's own check rejects it.
+        return
+    try:
+        page.wait_for_load_state("networkidle", timeout=timeout)
+    except PlaywrightTimeoutError:
+        pass
+
+
 def _get_aria_snapshot(browser: Browser, url: str) -> str:
     """Load a page and return its ARIA accessibility snapshot."""
     managed = _create_page(
@@ -539,9 +714,10 @@ def _get_aria_snapshot(browser: Browser, url: str) -> str:
     )
     page = managed.page
     try:
-        page.goto(
-            url
-        )  # waits for "load" state by default; networkidle can hang on SPAs/analytics
+        page.goto(url)  # waits for the "load" state
+        _wait_for_network_idle(page)
+        # A redirect can land outside the allowlist; reject the final URL.
+        _validate_page_url(page.url)
         snapshot = page.locator("body").aria_snapshot()
         if not snapshot:
             return "Error: Could not get accessibility snapshot for this page."
@@ -553,6 +729,7 @@ def _get_aria_snapshot(browser: Browser, url: str) -> str:
 def aria_snapshot(url: str) -> str:
     """Get the ARIA accessibility snapshot of a webpage."""
     logger.info(f"Getting ARIA snapshot of '{url}'")
+    _validate_entry_url(url)
     return _execute_with_retry(_get_aria_snapshot, url)
 
 
@@ -560,8 +737,12 @@ def aria_snapshot(url: str) -> str:
 
 
 def _close_current_page() -> None:
-    """Close the current persistent page and context if open."""
-    global _current_page, _current_context
+    """Close the current persistent page and owned context if open.
+
+    Explicit close retires a borrowed context separately. This helper drops
+    handles and closes only contexts owned by gptme.
+    """
+    global _current_page, _current_context, _session_owner
     if _current_page is not None:
         try:
             _current_page.close()
@@ -574,13 +755,152 @@ def _close_current_page() -> None:
         except Exception:
             pass
         _current_context = None
+    if _is_cdp_connection() and _browser is not None:
+        # Reset authentication together with ownership, including explicit close.
+        ctx = _browser._session_context
+        owned = getattr(_browser, "_session_context_owned", True)
+        _browser._session_context = None
+        _browser._session_context_owned = True
+        if ctx is not None:
+            if owned:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+    _session_owner = None
 
 
-def _page_snapshot() -> str:
+def _cleanup_failed_page() -> None:
+    """Drop a failed tab without retiring its caller's hosted session."""
+    if (
+        _owns_provider_context_lease()
+        and _browser is not None
+        and not _browser._session_context_owned
+    ):
+        _drop_current_page_handle()
+    else:
+        _close_current_page()
+
+
+def _conversation_key() -> str | None:
+    """Return the calling conversation id, or None for CLI/tests."""
+    from gptme.hooks import current_conversation_id
+
+    return current_conversation_id.get()
+
+
+def _session_belongs_to_caller() -> bool:
+    """True if the live interactive session may be reused by this caller."""
+    return _session_owner == _conversation_key()
+
+
+def _require_session_owner() -> None:
+    """Reject access to another conversation's live page or authentication."""
+    if not _session_belongs_to_caller():
+        raise RuntimeError(
+            "Browser session belongs to another conversation. Call open_page(url) "
+            "to start a new session."
+        )
+
+
+def _interactive_page_is_live() -> bool:
+    """Return True if the interactive page handle can be navigated."""
+    if _current_page is None:
+        return False
+    try:
+        return not _current_page.is_closed()
+    except Exception:
+        return False
+
+
+def _live_interactive_context() -> BrowserContext | None:
+    """Return the current interactive context that should survive navigation.
+
+    Launched browsers own ``_current_context``. CDP reuses the session context
+    without taking ownership (``_current_context`` stays None).
+    """
+    if _current_context is not None:
+        return _current_context
+    if _is_cdp_connection() and _browser is not None:
+        return _browser._session_context
+    return None
+
+
+def _drop_current_page_handle() -> None:
+    """Close the current page without discarding the session context."""
+    global _current_page
+    if _current_page is not None:
+        try:
+            _current_page.close()
+        except Exception:
+            pass
+        _current_page = None
+
+
+def _goto_and_snapshot(url: str) -> str:
+    """Navigate the current interactive page and return its ARIA snapshot."""
+    page = _current_page
+    if page is None:
+        raise RuntimeError("No page is currently open")
+    committed = False
+    deadline = _monotonic() + INTERACTIVE_NAVIGATION_TIMEOUT_MS / 1000
+    try:
+        # Unlike framenavigated, goto's commit wait cannot be satisfied by a
+        # same-document URL update in the old page while the request is pending.
+        page.goto(url, wait_until="commit", timeout=INTERACTIVE_NAVIGATION_TIMEOUT_MS)
+        committed = True
+        # Share one budget between the commit and load waits. A zero timeout
+        # disables Playwright's deadline, so keep the remaining wait positive.
+        remaining_ms = max(1, (deadline - _monotonic()) * 1000)
+        page.wait_for_load_state("load", timeout=remaining_ms)
+        _wait_for_network_idle(page, budget_ms=(deadline - _monotonic()) * 1000)
+        # A redirect may land outside the allowlist; reject the final URL.
+        _validate_page_url(page.url)
+    except PlaywrightTimeoutError as e:
+        # A slow resource can hold the load event past the budget after the
+        # document has committed. Closing the session here would log the user
+        # out, so keep it: read the committed page (_page_snapshot enforces the
+        # allowlist on the live URL), or report the timeout if nothing loaded.
+        if not committed:
+            # Playwright stopped waiting, but the browser may still commit this
+            # navigation later. Leaving that tab live would let the next
+            # click_element()/fill_element() act on an ambiguous page, so drop
+            # the tab while keeping the session context (and its login).
+            _drop_current_page_handle()
+            raise RuntimeError(f"Timed out navigating to {url}: {e}") from e
+        logger.info(f"Load event for '{url}' timed out; reading committed page")
+        try:
+            return _page_snapshot(timeout_ms=TIMED_OUT_SNAPSHOT_TIMEOUT_MS)
+        except ValueError:
+            # Allowlist enforcement already closed the page; keep its signal.
+            raise
+        except Exception as snapshot_error:
+            # Say the navigation committed and the session survived, so the
+            # agent calls snapshot_page() instead of retrying the navigation.
+            raise RuntimeError(
+                f"Navigated to {url} but the load event timed out and the "
+                f"snapshot failed: {snapshot_error}"
+            ) from snapshot_error
+    except Exception as e:
+        _cleanup_failed_page()
+        if isinstance(e, ValueError):
+            raise
+        raise RuntimeError(f"Failed to navigate to {url}: {e}") from e
+    return _page_snapshot()
+
+
+def _page_snapshot(timeout_ms: float | None = None) -> str:
     """Get ARIA snapshot of the current persistent page."""
     if _current_page is None:
         raise RuntimeError("No page is currently open")
-    snapshot = _current_page.locator("body").aria_snapshot()
+    # Never surface content from a page that has left the allowlist.
+    _enforce_current_page_allowlist()
+    body = _current_page.locator("body")
+    snapshot = (
+        body.aria_snapshot()
+        if timeout_ms is None
+        else body.aria_snapshot(timeout=timeout_ms)
+    )
     if not snapshot:
         raise RuntimeError("Could not get accessibility snapshot.")
     return _format_snapshot(snapshot, _current_page.url, _current_page.title())
@@ -588,8 +908,11 @@ def _page_snapshot() -> str:
 
 def _read_page_text(browser: Browser) -> str:
     """Read the text content of the current persistent page as Markdown."""
+    _require_session_owner()
     if _current_page is None:
         raise RuntimeError("No page is open. Call open_page(url) first.")
+    # The page may have navigated away from the allowlist since it was opened.
+    _enforce_current_page_allowlist()
     body_html = _current_page.inner_html("body")
     return html_to_markdown(body_html)
 
@@ -608,59 +931,126 @@ def read_page_text() -> str:
 
 
 def _open_page(browser: Browser, url: str) -> str:
-    """Open a page for interactive browsing and return its ARIA snapshot."""
-    global _current_page, _current_context
+    """Open a page for interactive browsing and return its ARIA snapshot.
 
+    Ordinary navigation reuses the live interactive context so cookies and
+    localStorage from login survive a second ``open_page()``. Explicit
+    ``close_page()`` / ``load_browser_state()`` still reset or replace it by
+    clearing the page/context globals first.
+    """
+    global _current_page, _current_context, _session_owner
+
+    _require_provider_context_owner()
+    if not _session_belongs_to_caller():
+        _close_current_page()
+
+    if _interactive_page_is_live():
+        return _goto_and_snapshot(url)
+
+    ctx = _live_interactive_context()
+    if ctx is not None and _session_belongs_to_caller():
+        # Page is gone; keep the session and open a new tab in it.
+        _drop_current_page_handle()
+        try:
+            _current_page = _new_page_in_context(ctx)
+        except Exception as e:
+            _cleanup_failed_page()
+            raise RuntimeError(f"Failed to navigate to {url}: {e}") from e
+        _session_owner = _conversation_key()
+        return _goto_and_snapshot(url)
+
+    # First open, or after explicit close/reset/state replacement.
     _close_current_page()
-
-    managed = _create_page(
-        browser,
-        **get_context_options(),
-        extra_http_headers={
-            "Accept": "text/markdown, text/plain, text/html;q=0.9, */*;q=0.8"
-        },
-    )
+    # No global Accept override: page-driven requests (e.g. EventSource) keep
+    # their native headers. Markdown preference is only for one-shot read_url().
+    managed = _create_page(browser, **get_context_options())
     # Store page/context for interactive use; don't auto-close via ManagedPage
     _current_page = managed.page
     _current_context = managed._owned_context
-
-    try:
-        _current_page.goto(url)
-    except Exception as e:
-        _close_current_page()
-        raise RuntimeError(f"Failed to navigate to {url}: {e}") from e
-
-    return _page_snapshot()
+    _session_owner = _conversation_key()
+    return _goto_and_snapshot(url)
 
 
 def _do_close_page(browser: Browser) -> str:
     """Close the current page on the browser thread."""
+    global _provider_context_retired
+    if _owns_provider_context_lease():
+        # An explicit close retires the lease even if reconnect already
+        # dropped our handle to the provider's default context.
+        _provider_context_retired = True
+    else:
+        _require_session_owner()
     _close_current_page()
     return "Page closed."
 
 
+def _enforce_current_page_allowlist() -> None:
+    """Close the interactive page and raise if it left the allowlist.
+
+    A click, form submit, meta-refresh, or JS navigation can move an already
+    open page to a host outside the allowlist. Called before any content from
+    the page is returned to the agent.
+    """
+    if _current_page is None:
+        return
+    try:
+        _validate_page_url(_current_page.url)
+    except ValueError:
+        _cleanup_failed_page()
+        raise
+
+
 def close_page() -> str:
     """Close the current interactive browsing page."""
-    if _current_page is None:
+    # A timed-out navigation drops the tab but keeps the session context, so
+    # the context (not only the page) decides whether there is anything to close.
+    # Only its owner may treat it as open; another conversation keeps getting the
+    # friendly message instead of an ownership error from _do_close_page().
+    owned_context = _current_context if _session_belongs_to_caller() else None
+    if (
+        _current_page is None
+        and owned_context is None
+        and not _owns_provider_context_lease()
+        and not (
+            _is_cdp_connection()
+            and _browser is not None
+            and _browser._session_context is not None
+        )
+    ):
         return "No page is currently open."
     return _execute_with_retry(_do_close_page)
 
 
 def _do_save_browser_state(browser: Browser, path: str) -> str:
     """Save current browser session state (cookies + localStorage) to a JSON file."""
+    _require_session_owner()
     ctx: BrowserContext | None = _current_context
     if ctx is None and _browser is not None and _browser._session_context is not None:
-        # CDP mode — the active context is the shared session context.
+        # Do not export a provider-owned context's full external state.
+        if not getattr(_browser, "_session_context_owned", True):
+            raise RuntimeError(
+                "Saving state from a hosted CDP default context is not supported."
+            )
         ctx = _browser._session_context
     if ctx is None:
         raise RuntimeError(
             "No browser context is active. Call open_page(url) first to open a page "
             "and authenticate, then save the session state."
         )
-    resolved = Path(path).expanduser()
+    # Anchor at the session workspace without resolving the destination symlink:
+    # publication must replace that directory entry, not its referent.
+    resolved = current_workspace() / Path(path).expanduser()
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    ctx.storage_state(path=str(resolved))
-    os.chmod(resolved, 0o600)
+    fd, temporary = tempfile.mkstemp(prefix=".gptme-state-", dir=resolved.parent)
+    try:
+        os.close(fd)
+        # Establish privacy before Playwright writes any authentication bytes.
+        os.chmod(temporary, 0o600)
+        ctx.storage_state(path=temporary)
+        # Replace the directory entry, not a destination symlink's referent.
+        os.replace(temporary, resolved)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
     return f"Browser session state saved to {resolved}"
 
 
@@ -687,7 +1077,9 @@ def save_browser_state(path: str) -> str:
 
     Args:
         path: File path to write the session JSON. Parent directories are
-              created automatically. ``~`` is expanded.
+              created automatically. ``~`` is expanded. State is staged privately
+              and replaces the destination only after serialization succeeds.
+              A destination symlink is replaced, not followed.
 
     Returns:
         Confirmation string with the absolute path where the state was saved.
@@ -698,32 +1090,55 @@ def save_browser_state(path: str) -> str:
 
 def _do_load_browser_state(browser: Browser | None, path: str) -> str:
     """Load a previously saved browser session state for use in the next open_page()."""
-    resolved = Path(path).expanduser()
+    global _session_owner
+
+    if _uses_provider_default_context():
+        # Adding a context is not safe to assume on a hosted endpoint, and
+        # importing state into the default context would mutate shared storage.
+        raise RuntimeError("Restoring browser state on hosted CDP is not supported.")
+
+    resolved = current_workspace() / Path(path).expanduser()
     if not resolved.exists():
         raise FileNotFoundError(
             f"Browser state file not found: {resolved}\n"
             "Save a session first with save_browser_state(path), then reload."
         )
 
-    # Close the current page + context so the next open_page() creates a fresh
-    # context that will pick up the loaded storage state.
-    _close_current_page()
+    # Read and prepare the candidate before changing any working session state.
+    state = json.loads(resolved.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or any(
+        not isinstance(state.get(key, []), list) for key in ("cookies", "origins")
+    ):
+        raise ValueError("Browser state must contain cookie and origin lists")
+    options = get_context_options()
+    options["storage_state"] = state
+    replacement = browser.new_context(**options) if browser is not None else None
+    cdp = _is_cdp_connection() and _browser is not None
+    if not cdp and replacement is not None:
+        # Launched mode creates its actual context on the next open_page().
+        # Closing this validation context can itself fail; keep the old page then.
+        replacement.close()
+    if cdp and replacement is None:
+        raise ValueError("browser required in CDP mode")
 
-    # Register the override so get_context_options() uses it on the next context.
+    _close_current_page()
     set_storage_state_override(resolved)
 
-    if _is_cdp_connection() and _browser is not None:
+    if cdp and _browser is not None:
         if _browser._session_context is not None:
-            try:
-                _browser._session_context.close()
-            except Exception:
-                pass
+            if getattr(_browser, "_session_context_owned", True):
+                try:
+                    _browser._session_context.close()
+                except Exception:
+                    pass
             _browser._session_context = None
+            _browser._session_context_owned = True
 
         # CDP mode reuses a session context for future tabs; refresh it now so
         # the next open_page() does not keep using the pre-load cookies.
-        assert browser is not None, "browser required in CDP mode"
-        _browser._session_context = browser.new_context(**get_context_options())
+        _browser._session_context = replacement
+        _browser._session_context_owned = True
+        _session_owner = _conversation_key()
         return (
             f"Browser state loaded from {resolved}; CDP session context refreshed. "
             "Call open_page(url) to start a session with the restored cookies and localStorage."
@@ -781,13 +1196,19 @@ def open_page(url: str) -> str:
     Use this instead of read_url() when you need to interact with the page
     (click buttons, fill forms, scroll). The page stays open for subsequent
     click_element(), fill_element(), and scroll_page() calls.
+
+    Subsequent calls navigate the current interactive session, so cookies and
+    localStorage from login survive. ``close_page()`` and
+    ``load_browser_state()`` start a fresh context.
     """
     logger.info(f"Opening page for interaction: '{url}'")
+    _validate_entry_url(url)
     return _execute_with_retry(_open_page, url)
 
 
 def _click(browser: Browser, selector: str) -> str:
     """Click an element on the current page."""
+    _require_session_owner()
     if _current_page is None:
         raise RuntimeError("No page is open. Call open_page(url) first.")
     _current_page.locator(selector).click(timeout=10000)
@@ -796,6 +1217,8 @@ def _click(browser: Browser, selector: str) -> str:
         _current_page.wait_for_load_state("domcontentloaded", timeout=5000)
     except PlaywrightTimeoutError:
         pass  # Timeout is fine — page may not navigate
+    # The click may have navigated to a host outside the allowlist.
+    _enforce_current_page_allowlist()
     return _page_snapshot()
 
 
@@ -821,6 +1244,7 @@ def click_element(selector: str) -> str:
 
 def _fill(browser: Browser, selector: str, value: str) -> str:
     """Fill a form field on the current page."""
+    _require_session_owner()
     if _current_page is None:
         raise RuntimeError("No page is open. Call open_page(url) first.")
     _current_page.locator(selector).fill(value, timeout=10000)
@@ -845,6 +1269,7 @@ def fill_element(selector: str, value: str) -> str:
 
 def _scroll(browser: Browser, direction: str, amount: int) -> str:
     """Scroll the current page."""
+    _require_session_owner()
     if _current_page is None:
         raise RuntimeError("No page is open. Call open_page(url) first.")
     if direction not in ("up", "down"):
@@ -877,6 +1302,7 @@ def scroll_page(direction: str = "down", amount: int = 500) -> str:
 
 def _press_key(browser: Browser, key: str) -> str:
     """Press a keyboard key or shortcut in the current page."""
+    _require_session_owner()
     if _current_page is None:
         raise RuntimeError("No page is open. Call open_page(url) first.")
     _current_page.keyboard.press(key)
@@ -884,6 +1310,8 @@ def _press_key(browser: Browser, key: str) -> str:
         _current_page.wait_for_load_state("domcontentloaded", timeout=5000)
     except PlaywrightTimeoutError:
         pass  # Timeout is fine — key press may not navigate
+    # Enter/form submit may have navigated to a host outside the allowlist.
+    _enforce_current_page_allowlist()
     return _page_snapshot()
 
 
@@ -916,6 +1344,7 @@ def press_key(key: str) -> str:
 
 def _select_option(browser: Browser, selector: str, value: str) -> str:
     """Select an option from a <select> element on the current page."""
+    _require_session_owner()
     if _current_page is None:
         raise RuntimeError("No page is open. Call open_page(url) first.")
     locator = _current_page.locator(selector)
@@ -956,6 +1385,7 @@ def select_option(selector: str, value: str) -> str:
 
 def _wait_for_element(browser: Browser, selector: str, timeout_ms: int) -> str:
     """Wait for an element to be visible on the current page."""
+    _require_session_owner()
     if _current_page is None:
         raise RuntimeError("No page is open. Call open_page(url) first.")
     try:
@@ -1000,6 +1430,7 @@ def wait_for_element(selector: str, timeout_ms: int = 5000) -> str:
 
 def _hover(browser: Browser, selector: str) -> str:
     """Hover over an element on the current page."""
+    _require_session_owner()
     if _current_page is None:
         raise RuntimeError("No page is open. Call open_page(url) first.")
     _current_page.locator(selector).hover(timeout=10000)
@@ -1034,6 +1465,7 @@ def hover_element(selector: str) -> str:
 
 def _snapshot_current_page(_browser: Browser) -> str:
     """Return the current page snapshot from the browser thread."""
+    _require_session_owner()
     if _current_page is None:
         raise RuntimeError("No page is open. Call open_page(url) first.")
     return _page_snapshot()
@@ -1071,6 +1503,7 @@ def snapshot_page() -> str:
 
 def _get_current_url(_browser: Browser) -> str:
     """Return the current page URL from the browser thread."""
+    _require_session_owner()
     if _current_page is None:
         raise RuntimeError("No page is open. Call open_page(url) first.")
     return _current_page.url
@@ -1109,13 +1542,15 @@ def _take_screenshot(
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
             path = f.name
     else:
-        # create the directory if it doesn't exist
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        path = Path(path).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
 
     managed = _create_page(browser)
     page = managed.page
     try:
         page.goto(url)
+        # A redirect can land outside the allowlist; reject the final URL.
+        _validate_page_url(page.url)
         page.screenshot(path=path)
         return Path(path)
     finally:
@@ -1125,6 +1560,7 @@ def _take_screenshot(
 def screenshot_url(url: str, path: Path | str | None = None) -> Path:
     """Take a screenshot of a webpage and save it to a file."""
     logger.info(f"Taking screenshot of '{url}' and saving to '{path}'")
+    _validate_entry_url(url)
     path = _execute_with_retry(_take_screenshot, url, path)
     print(f"Screenshot saved to {path}")
     return path
@@ -1136,7 +1572,15 @@ def html_to_markdown(html):
         raise Exception("Pandoc is not installed. Needed for browsing.")
 
     p = subprocess.Popen(
-        ["pandoc", "-f", "html", "-t", "markdown"],
+        [
+            "pandoc",
+            "-f",
+            "html-native_divs-native_spans",
+            "-t",
+            "markdown-inline_code_attributes-fenced_code_attributes",
+            "--lua-filter",
+            str(Path(__file__).with_name("_browser_markdown.lua")),
+        ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1154,22 +1598,6 @@ def html_to_markdown(html):
             f"{stderr.decode('utf-8', errors='replace')}"
         )
 
-    # Post-process the output to remove :::
-    markdown = stdout.decode("utf-8", errors="replace")
-    markdown = "\n".join(
-        line for line in markdown.split("\n") if not line.strip().startswith(":::")
-    )
-
-    # Post-process the output to remove div tags
-    markdown = markdown.replace("<div>", "").replace("</div>", "")
-
-    # replace [\n]{3,} with \n\n
-    markdown = re.sub(r"[\n]{3,}", "\n\n", markdown)
-
-    # replace {...} with ''
-    markdown = re.sub(r"\{(#|style|target|\.)[^}]*\}", "", markdown)
-
-    # strip inline images, like: data:image/png;base64,...
-    markdown = _inline_data_image.sub("", markdown)
-
-    return markdown
+    # Reader options and the AST filter remove presentation noise before writing;
+    # global text rewrites would also corrupt fenced, indented and inline code.
+    return stdout.decode("utf-8", errors="replace")

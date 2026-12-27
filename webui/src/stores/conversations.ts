@@ -1,11 +1,36 @@
 import { batch, mergeIntoObservable, observable } from '@legendapp/state';
 import type { ChatConfig, ConversationResponse } from '@/types/api';
-import type { Message, StreamingMessage, ToolUse } from '@/types/conversation';
-import { demoConversations, getDemoMessages } from '@/democonversations';
+import type { GenerationRetry, Message, StreamingMessage, ToolUse } from '@/types/conversation';
+import { DEMO_AGENT, demoConversations, getDemoMessages } from '@/democonversations';
 
 export interface PendingTool {
   id: string;
   tooluse: ToolUse;
+}
+
+/** A pending tool plus whether the server runs it without asking. */
+export interface AnnouncedTool extends PendingTool {
+  auto: boolean;
+}
+
+/** A structured-input request from the agent (``elicit_pending`` SSE event). */
+export interface PendingElicitation {
+  id: string;
+  type: string;
+  prompt: string;
+  options?: string[];
+  fields?: ElicitFormField[];
+  default?: string | boolean | number;
+  description?: string;
+}
+
+export interface ElicitFormField {
+  name: string;
+  prompt: string;
+  type: string;
+  options?: string[] | null;
+  required?: boolean;
+  default?: string | boolean | number | null;
 }
 
 export interface ExecutingTool {
@@ -33,10 +58,38 @@ export type ConversationConnectionStatus =
 export interface ConversationState {
   // The conversation data
   data: ConversationResponse;
+  // Server that loaded this entry. The store is keyed by bare conversation ID,
+  // but IDs are only unique per server, so sidebar rows must check this before
+  // reading live state or a cached title for a same-ID conversation on another
+  // server. `undefined` means the primary/active server.
+  serverId?: string;
   // Whether this conversation is currently generating
   isGenerating: boolean;
+  /** Set while the server waits to repeat a failed model request. */
+  generationRetry?: GenerationRetry | null;
+  // Accepted steering messages still waiting for the next tool boundary
+  pendingSteers?: string[];
   // Whether this conversation has an active event stream
   isConnected: boolean;
+  // Generation of the pooled client that owns the current event subscription.
+  // Lets an open conversation re-subscribe after a credential-driven client
+  // replacement, while a second split-view instance sees the shared value and
+  // does not restart the live stream.
+  streamClientGeneration?: number | null;
+  // Prompt owning the accepted step, shared with every split-view subscriber.
+  generationPrompt?: string;
+  // Disconnected owner, inactive until the server confirms a running/paused turn.
+  // Kept separately so a new send cannot inherit a stale owner.
+  disconnectedGenerationPrompt?: string;
+  // Candidate awaiting HTTP acceptance; a delayed prior completion transfers
+  // ownership here without resurrecting a request that itself completed.
+  pendingGenerationPrompt?: string;
+  // Terminal SSE/local-stop events invalidate late step HTTP acknowledgments.
+  generationRevision?: number;
+  // A new generation invalidates approval reconciliation from the previous one.
+  toolGenerationRevision?: number;
+  // Shared tool/generation transitions invalidate delayed confirmation snapshots.
+  toolStateRevision?: number;
   connectionStatus: ConversationConnectionStatus;
   reconnectAttempt: number | null;
   reconnectMaxAttempts: number | null;
@@ -47,10 +100,25 @@ export interface ConversationState {
   loadError: string | null;
   // Any pending tool
   pendingTool: PendingTool | null;
+  // Every announced tool the server may still hold, in announcement order.
+  // `pendingTool` shows one of these; a message can announce several.
+  announcedTools?: AnnouncedTool[];
+  // Any pending elicitation (choice/form/text/... question from the agent)
+  pendingElicitation: PendingElicitation | null;
+  // Invalidates in-flight answers when the stream replaces or clears a question.
+  elicitationRevision?: number;
+  // An answer POST is in flight. Store-level, so every pane showing this
+  // conversation shares one guard instead of one per InlineElicitation.
+  elicitationSubmitting?: boolean;
   // Any executing tool
   executingTool: ExecutingTool | null;
-  // Duration of the most recently completed tool (cleared when next tool starts)
+  // Whether the turn can still run a tool; isGenerating drops between its steps.
+  // Follows the event stream (trackToolTurn), so it also holds in a tab that did
+  // not send the prompt.
+  toolTurnOpen?: boolean;
+  // Result of the most recently completed tool (cleared when next tool starts)
   lastCompletedTool: {
+    toolId?: string;
     toolName: string;
     durationMs: number;
     completedAt: number;
@@ -71,11 +139,18 @@ export interface ConversationState {
   // Stream setting captured when creating a placeholder conversation.
   // The initial step starts before chatConfig is always loaded into the store.
   initialStepStream?: boolean;
+  // Model the user sent with when creating a placeholder conversation. Shown by
+  // the model selector until the real chatConfig arrives, so the pill does not
+  // flash a skeleton right after send. chatConfig takes precedence once loaded.
+  pendingModel?: string;
   // Currently displayed branch name
   currentBranch: string;
   // Incremented whenever the displayed log is replaced wholesale without a
   // necessarily observable count/offset change (edit, branch switch, reload).
   logRevision: number;
+  // A late attachment POST saved, but server order has not yet been confirmed.
+  // Independent of Retry persistence: reposting a saved message is not recovery.
+  historyOrderUncertain?: boolean;
   // Max tokens setting for model responses, persisted across operations.
   // Set by ChatInput when sending a message; read by all step() call sites.
   maxTokens?: number;
@@ -120,6 +195,7 @@ export function updateConversation(id: string, update: Partial<ConversationState
       reconnectRetryStartedAt: null,
       loadError: null,
       pendingTool: null,
+      pendingElicitation: null,
       executingTool: null,
       lastCompletedTool: null,
       showInitialSystem: false,
@@ -132,6 +208,20 @@ export function updateConversation(id: string, update: Partial<ConversationState
       hasMoreBefore: false,
       isWindowHydrated: false,
     });
+  }
+  // A retry notice belongs to one running generation; a start or an end drops it.
+  // A reconnect snapshot that only confirms the running generation keeps it.
+  if (
+    'isGenerating' in update &&
+    update.isGenerating !== conversations$.get(id)?.isGenerating.peek()
+  ) {
+    update = { ...update, generationRetry: null };
+  }
+  if ('isGenerating' in update || 'pendingTool' in update || 'executingTool' in update) {
+    update = {
+      ...update,
+      toolStateRevision: (conversations$.get(id)?.toolStateRevision.peek() ?? 0) + 1,
+    };
   }
   // mergeIntoObservable treats an undefined value as "delete this key". `data`
   // is required, so a stray `{ data: undefined }` (e.g. an API call resolving
@@ -148,8 +238,69 @@ export function updateConversation(id: string, update: Partial<ConversationState
 export function addMessage(id: string, message: Message | StreamingMessage) {
   const conv = conversations$.get(id);
   if (conv) {
+    // New rows always belong to main (the server appends there), never to a
+    // backup branch that happens to be shown (gptme/gptme#6800).
+    showMainForLiveEvent(id);
     conv.data.log.push(message);
   }
+}
+
+/** True while a send, stream or tool run can still write to the shown log. Live writers target data.log, so leaving main now would freeze the
+ *  in-flight row in the main snapshot and send later events to another branch
+ *  (gptme/gptme#6800). A settled failure (`failed`, Retry persistence
+ *  `unknown`) is not in flight: nothing writes to it until the user acts.
+ *
+ *  `pendingGenerationPrompt` covers the window after a prompt is marked `sent`
+ *  but before the first SSE event sets `isGenerating`: the step HTTP request is
+ *  still outstanding, and its failure writes the inline error and Retry to the
+ *  shown log. */
+export function hasLiveLogWrites(id: string): boolean {
+  const conv = conversations$.get(id);
+  if (!conv?.peek()) return false;
+  return (
+    conv.isGenerating.peek() ||
+    conv.executingTool.peek() !== null ||
+    conv.pendingGenerationPrompt.peek() !== undefined ||
+    (conv.data.log.peek() ?? []).some((message) => message._status === 'pending')
+  );
+}
+
+/** Like showMainForLiveEvent, but only while a turn is open. Transport errors
+ *  on an idle conversation have no main row to clean up, so they leave the
+ *  branch the user is browsing alone. */
+export function showMainForOpenTurn(id: string) {
+  const conv = conversations$.get(id);
+  if (
+    conv?.isGenerating.peek() ||
+    conv?.generationPrompt.peek() !== undefined ||
+    conv?.pendingGenerationPrompt.peek() !== undefined
+  ) {
+    showMainForLiveEvent(id);
+  }
+}
+
+/** Why the user may not switch to `branch` right now, or null when it is safe.
+ *  Returning to main is always allowed (gptme/gptme#6800). */
+export function branchSwitchBlockReason(
+  id: string,
+  branch: string
+): { title: string; description: string } | null {
+  if (branch === 'main' || conversations$.get(id)?.currentBranch.peek() === branch) return null;
+  if (!hasLiveLogWrites(id)) return null;
+  return {
+    title: 'Response in progress',
+    description: 'Wait for the current message or response to finish before switching branches.',
+  };
+}
+
+/** Show main before a live event writes to the displayed log. Live events
+ *  (stream start, tokens, added messages, sends) always belong to main; while a
+ *  backup branch is shown they would otherwise land in that branch's view and
+ *  be dropped when the user returns to main (gptme/gptme#6800). */
+export function showMainForLiveEvent(id: string) {
+  const conv = conversations$.get(id);
+  if (!conv?.peek() || conv.currentBranch.peek() === 'main') return;
+  setCurrentBranch(id, 'main');
 }
 
 /** Update the _status of the last message with the given timestamp */
@@ -161,6 +312,9 @@ export function setMessageStatus(
 ) {
   const conv = conversations$.get(id);
   if (!conv) return;
+  // Rows are looked up in the shown log, and live rows belong to main. Do not
+  // rely on hasLiveLogWrites() having kept the user off a backup branch.
+  showMainForLiveEvent(id);
   const log = conv.data.log.get();
   // Find the message by timestamp (searching from end since it's usually the latest)
   for (let i = log.length - 1; i >= 0; i--) {
@@ -178,10 +332,35 @@ export function setMessageStatus(
 export function removeMessage(id: string, timestamp: string) {
   const conv = conversations$.get(id);
   if (!conv) return;
+  showMainForLiveEvent(id); // same reason as setMessageStatus
   const log = conv.data.log.get();
   const idx = log.findIndex((m) => m.timestamp === timestamp);
   if (idx !== -1) {
     conv.data.log.splice(idx, 1);
+  }
+}
+
+/** Steering messages the server accepted but has not added to the log yet. */
+export function addPendingSteer(id: string, content: string) {
+  const conv = conversations$.get(id);
+  if (!conv) return;
+  conv.pendingSteers.set([...(conv.pendingSteers.peek() ?? []), content]);
+}
+
+export function removePendingSteer(id: string, content: string) {
+  const conv = conversations$.get(id);
+  const pending = conv?.pendingSteers.peek();
+  // The server stores the message trimmed.
+  const index = pending?.findIndex((item) => item.trim() === content.trim()) ?? -1;
+  if (conv && pending && index >= 0) {
+    conv.pendingSteers.set(pending.filter((_, i) => i !== index));
+  }
+}
+
+export function setGenerationRetry(id: string, generationRetry: GenerationRetry | null) {
+  // Called for every streamed token, so write only when there is something to change.
+  if (generationRetry || conversations$.get(id)?.generationRetry?.peek()) {
+    updateConversation(id, { generationRetry });
   }
 }
 
@@ -232,6 +411,86 @@ export function setPendingTool(id: string, toolId: string | null, tooluse: ToolU
   });
 }
 
+export function setAnnouncedTools(id: string, tools: AnnouncedTool[]) {
+  // updateConversation() merges in place, which would rewrite these entries and
+  // any tool-use object they share with the pendingTool card.
+  conversations$
+    .get(id)
+    ?.announcedTools?.set(tools.map((tool) => ({ ...tool, tooluse: { ...tool.tooluse } })));
+}
+
+/** Show the oldest approval the user has not answered, if no card is up. */
+export function showNextApproval(id: string) {
+  const conversation = conversations$.get(id);
+  if (conversation?.pendingTool.peek()) return;
+  const next = conversation?.announcedTools?.peek()?.find((tool) => !tool.auto);
+  if (!next) return;
+  updateConversation(id, {
+    isGenerating: false,
+    pendingTool: { id: next.id, tooluse: { ...next.tooluse } },
+  });
+}
+
+/** Forget a tool that started, was skipped, or was already handled. */
+export function dropAnnouncedTool(id: string, toolId: string) {
+  const tools = conversations$.get(id)?.announcedTools?.peek() ?? [];
+  if (tools.some((tool) => tool.id === toolId)) {
+    setAnnouncedTools(
+      id,
+      tools.filter((tool) => tool.id !== toolId)
+    );
+  }
+}
+
+// Approvals answered here or by another viewer, by tool id: a tool skipped here
+// may already run because another viewer approved it. Kept apart from
+// announcedTools, which holds only what the server still waits on: after a Skip
+// no start follows, and a leftover there would keep the turn from settling.
+// Most never start, so only the latest are kept.
+const answeredTools = new Map<string, ToolUse>();
+const MAX_ANSWERED_TOOLS = 20;
+
+/** Drop an answered approval, but remember its tool in case it starts anyway. */
+export function markAnswered(id: string, toolId: string, tooluse: ToolUse) {
+  dropAnnouncedTool(id, toolId);
+  answeredTools.delete(toolId);
+  answeredTools.set(toolId, tooluse);
+  if (answeredTools.size > MAX_ANSWERED_TOOLS) {
+    answeredTools.delete(answeredTools.keys().next().value!);
+  }
+}
+
+/** Take the tool-use of a tool that starts now, if this page knows it. */
+export function takeStartingTool(id: string, toolId: string): ToolUse | undefined {
+  const tools = conversations$.get(id)?.announcedTools?.peek() ?? [];
+  const tooluse = tools.find((tool) => tool.id === toolId)?.tooluse ?? answeredTools.get(toolId);
+  dropAnnouncedTool(id, toolId);
+  answeredTools.delete(toolId);
+  return tooluse;
+}
+
+export function setPendingElicitation(id: string, elicitation: PendingElicitation | null) {
+  updateConversation(id, {
+    pendingElicitation: elicitation,
+    elicitationRevision: (conversations$.get(id)?.elicitationRevision.peek() ?? 0) + 1,
+    // A replaced/cleared question cannot still have an answer in flight from
+    // its predecessor, so never inherit a stuck guard.
+    elicitationSubmitting: false,
+  });
+}
+
+/**
+ * Marks an elicitation answer as in flight for a conversation.
+ *
+ * Kept in the store rather than component state so that two panes showing the
+ * same conversation (split view can open the same id in both panes) share one
+ * guard: the second pane's controls disable instead of issuing a duplicate
+ * POST for the same elicit_id.
+ */
+export function setElicitationSubmitting(id: string, submitting: boolean) {
+  updateConversation(id, { elicitationSubmitting: submitting });
+}
+
 export function setExecutingTool(
   id: string,
   toolId: string | null,
@@ -270,7 +529,13 @@ export function setToolComplete(
 ) {
   updateConversation(id, {
     executingTool: null,
-    lastCompletedTool: { toolName, durationMs, completedAt: Date.now(), success },
+    lastCompletedTool: {
+      toolId: conversations$.get(id)?.executingTool.peek()?.id,
+      toolName,
+      durationMs,
+      completedAt: Date.now(),
+      success,
+    },
   });
 }
 
@@ -278,9 +543,10 @@ export function setToolComplete(
 export function initConversation(
   id: string,
   data?: ConversationResponse,
-  options?: { needsInitialStep?: boolean; initialStepStream?: boolean }
+  options?: { needsInitialStep?: boolean; initialStepStream?: boolean; pendingModel?: string }
 ) {
   const initial: ConversationState = {
+    toolStateRevision: (conversations$.get(id)?.toolStateRevision.peek() ?? 0) + 1,
     data: data || {
       id,
       name: '',
@@ -299,12 +565,14 @@ export function initConversation(
     reconnectRetryStartedAt: null,
     loadError: null,
     pendingTool: null,
+    pendingElicitation: null,
     executingTool: null,
     lastCompletedTool: null,
     showInitialSystem: false,
     chatConfig: undefined,
     needsInitialStep: options?.needsInitialStep ?? false,
     initialStepStream: options?.initialStepStream,
+    pendingModel: options?.pendingModel,
     currentBranch: 'main',
     logRevision: 0,
     logOffset: 0,
@@ -359,6 +627,7 @@ export function updateConversationData(id: string, data: ConversationResponse) {
   const logOffset = data.has_more ? (data.before ?? 0) : 0;
   batch(() => {
     conv.data.set(data);
+    conv.historyOrderUncertain.set(false);
     conv.logRevision.set((revision) => revision + 1);
     conv.logOffset.set(logOffset);
     conv.hasMoreBefore.set(data.has_more ?? false);
@@ -366,21 +635,46 @@ export function updateConversationData(id: string, data: ConversationResponse) {
   });
 }
 
-/** Switch to a different branch, updating the displayed log */
+/** Switch to a different branch, updating the displayed log.
+ *  Leaving for a backup branch is refused while live writes are in flight
+ *  (see hasLiveLogWrites); returning to main is always allowed. */
 export function setCurrentBranch(id: string, branch: string) {
   const conv = conversations$.get(id);
   if (!conv) return;
   const branches = conv.data.branches?.get();
   if (!branches || !branches[branch]) return;
+  if (branch !== 'main' && hasLiveLogWrites(id)) return;
+  // Sends, streaming and SSE append to data.log only, so branches.main goes
+  // stale after load. Save the live main log before leaving it; a windowed log
+  // keeps the snapshot's older messages before logOffset.
+  let nextBranches = branches;
+  if (conv.currentBranch.get() === 'main' && branch !== 'main') {
+    const olderMessages = (branches.main ?? []).slice(0, conv.logOffset.get());
+    nextBranches = {
+      ...branches,
+      main: [...olderMessages, ...conv.data.log.get()],
+    };
+  }
   // Reset window metadata: branch logs are always full logs, never windowed.
   batch(() => {
+    if (nextBranches !== branches) conv.data.branches.set(nextBranches);
     conv.currentBranch.set(branch);
-    conv.data.log.set(branches[branch]);
+    // Copy the messages too, not just the array: field writes through
+    // data.log[i] (interrupt/error/status) would otherwise land in the snapshot.
+    conv.data.log.set(nextBranches[branch].map((message) => ({ ...message })));
     conv.logRevision.set((revision) => revision + 1);
     conv.logOffset.set(0);
     conv.hasMoreBefore.set(false);
     conv.isWindowHydrated.set(true);
   });
+}
+
+/** User-initiated branch pick: re-selecting the shown branch is a no-op.
+ *  setCurrentBranch replaces data.log with the stored snapshot, which would drop
+ *  messages added since load when the shown branch is main. */
+export function selectBranch(id: string, branch: string) {
+  if (conversations$.get(id)?.currentBranch.get() === branch) return;
+  setCurrentBranch(id, branch);
 }
 
 /** Replace the entire log (used after server-side edit).
@@ -394,6 +688,26 @@ export function replaceLog(id: string, log: Message[]) {
     conv.logRevision.set((revision) => revision + 1);
     conv.logOffset.set(0);
     conv.hasMoreBefore.set(false);
+    conv.isWindowHydrated.set(true);
+  });
+}
+
+/** Replace the displayed log while keeping explicit window metadata.
+ *  Used by the reconnect resync, which may splice a fresh server window onto
+ *  older pages the user already loaded. */
+export function replaceLogWindow(
+  id: string,
+  log: Message[],
+  logOffset: number,
+  hasMoreBefore: boolean
+) {
+  const conv = conversations$.get(id);
+  if (!conv) return;
+  batch(() => {
+    conv.data.log.set(log);
+    conv.logRevision.set((revision) => revision + 1);
+    conv.logOffset.set(logOffset);
+    conv.hasMoreBefore.set(hasMoreBefore);
     conv.isWindowHydrated.set(true);
   });
 }
@@ -452,6 +766,7 @@ export async function initializeConversations(
           logfile: id,
           branches: {},
           workspace: demoConv.workspace || '/demo/workspace',
+          agent: DEMO_AGENT,
         });
         return;
       }

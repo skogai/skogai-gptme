@@ -6,6 +6,7 @@ Originally prototyped as scripts/gh-pr-view-with-pr-comments.py (since removed)
 
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -41,6 +42,8 @@ def run_gh_json(
             args,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout,
         )
@@ -86,7 +89,7 @@ def infer_owner_repo() -> str | None:
     return None
 
 
-def is_bot_user(user: dict) -> bool:
+def is_bot_user(user: dict | None) -> bool:
     """Return ``True`` when a GitHub user dict describes a bot account.
 
     GitHub bots can be detected by either ``type == "Bot"`` or a login
@@ -95,8 +98,10 @@ def is_bot_user(user: dict) -> bool:
     consumes PR comments) to exclude bot-generated noise from trusted-reviewer
     filtering.
     """
-    utype = user.get("type", "")
-    login = user.get("login", "")
+    if not user:
+        return False
+    utype = user.get("type") or ""
+    login = user.get("login") or ""
     return utype == "Bot" or login.endswith("[bot]")
 
 
@@ -104,14 +109,15 @@ def is_trusted_reviewer(comment: dict) -> bool:
     """Return ``True`` when a PR comment comes from a trusted human contributor.
 
     A comment is trusted when:
+    - The author is known (GitHub sends a null user for deleted accounts).
     - The author is NOT a bot account (``is_bot_user``).
     - The ``author_association`` is one of OWNER / MEMBER / COLLABORATOR.
 
     Used by review-watch to gate autonomous fix sessions against prompt
     injection from untrusted users who can comment on a public PR.
     """
-    user = comment.get("user", {})
-    if is_bot_user(user):
+    user = comment.get("user")
+    if not user or is_bot_user(user):
         return False
     assoc = comment.get("author_association", "")
     return assoc in TRUSTED_ASSOCIATIONS
@@ -165,23 +171,75 @@ def _truncate_body(body: str, max_tokens: int = DEFAULT_TRUNCATE_TOKENS) -> str:
     )
 
 
+def _get_commit_check_runs(owner: str, repo: str, sha: str) -> list[dict]:
+    """Collect a complete, consistent check-run listing or raise on partial data."""
+    runs: list[dict] = []
+    seen: set[int] = set()
+    total: int | None = None
+    page = 1
+    while True:
+        result = subprocess.run(
+            [
+                "gh",
+                "api",
+                f"/repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100&page={page}",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=30,
+        )
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict):
+            raise ValueError("Invalid check-run response")
+        count = data.get("total_count")
+        batch = data.get("check_runs")
+        if type(count) is not int or count < 0 or not isinstance(batch, list):
+            raise ValueError("Missing or invalid check-run count/list")
+        if total is None:
+            total = count
+        if count != total:
+            raise ValueError("Check-run total changed during pagination; retry")
+        for run in batch:
+            if not isinstance(run, dict) or type(run.get("id")) is not int:
+                raise ValueError("Invalid check-run entry")
+            if run["id"] in seen:
+                raise ValueError("Repeated check run during pagination; retry")
+            seen.add(run["id"])
+            runs.append(run)
+        if len(runs) > total:
+            raise ValueError("Check-run listing exceeds reported total")
+        if len(runs) == total:
+            return runs
+        if not batch:
+            raise ValueError("Incomplete check-run listing: empty page before total")
+        page += 1
+
+
+#: States whose check names matter most; they get a larger name budget.
+_ATTENTION_STATES = frozenset({"failure", "cancelled", "action_required", "timed_out"})
+#: Per-state name caps for the ``pr view`` Actions summary. Counts stay exact;
+#: only the listed names are capped, so a large CI matrix's passing jobs do not
+#: crowd the context while failures stay visible.
+_CHECK_NAMES_ATTENTION_LIMIT = 25
+_CHECK_NAMES_OTHER_LIMIT = 5
+
+
+def _cap_check_names(names: list[str], attention: bool) -> str:
+    limit = _CHECK_NAMES_ATTENTION_LIMIT if attention else _CHECK_NAMES_OTHER_LIMIT
+    if len(names) <= limit:
+        return ", ".join(names)
+    return f"{', '.join(names[:limit])}, ... (+{len(names) - limit} more)"
+
+
 def _get_github_actions_status(owner: str, repo: str, sha: str) -> str | None:
     """Get GitHub Actions status for a commit SHA."""
     try:
-        # Get check runs for the commit
-        check_runs_result = subprocess.run(
-            ["gh", "api", f"/repos/{owner}/{repo}/commits/{sha}/check-runs"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-
-        if check_runs_result.returncode != 0:
-            return None
-
-        check_runs_data = json.loads(check_runs_result.stdout)
-        check_runs = check_runs_data.get("check_runs", [])
+        # Read every page: a failure past the first page must not be reported
+        # as an all-green summary. Partial or inconsistent listings raise.
+        check_runs = _get_commit_check_runs(owner, repo, sha)
 
         if not check_runs:
             return None
@@ -239,9 +297,8 @@ def _get_github_actions_status(owner: str, repo: str, sha: str) -> str | None:
                 if len(checks) == 1:
                     lines.append(f"{emoji} {checks[0]}: {state}")
                 else:
-                    lines.append(
-                        f"{emoji} {len(checks)} checks {state}: {', '.join(checks)}"
-                    )
+                    names = _cap_check_names(checks, state in _ATTENTION_STATES)
+                    lines.append(f"{emoji} {len(checks)} checks {state}: {names}")
 
         # Add any remaining states not in priority order
         for state, checks in status_summary.items():
@@ -249,20 +306,31 @@ def _get_github_actions_status(owner: str, repo: str, sha: str) -> str | None:
                 if len(checks) == 1:
                     lines.append(f"❓ {checks[0]}: {state}")
                 else:
-                    lines.append(
-                        f"❓ {len(checks)} checks {state}: {', '.join(checks)}"
-                    )
+                    # Unknown states may need action: give them the larger cap.
+                    names = _cap_check_names(checks, True)
+                    lines.append(f"❓ {len(checks)} checks {state}: {names}")
 
         return "\n".join(lines) if lines else None
 
     except (
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,
-        json.JSONDecodeError,
+        ValueError,
         KeyError,
     ) as e:
         logger.debug(f"Failed to get GitHub Actions status: {e}")
-        return None
+        return "⚠️ CI status unavailable (could not obtain a complete check listing; retry)."
+
+
+_GITHUB_HOSTS = ("github.com", "www.github.com")
+
+
+def _extract_github_owner_repo(path: str) -> tuple[str, str] | None:
+    """Extract ``(owner, repo)`` from a GitHub remote path."""
+    path_parts = path.strip("/").removesuffix(".git").split("/")
+    if len(path_parts) == 2 and all(path_parts):
+        return path_parts[0], path_parts[1]
+    return None
 
 
 def _get_repo_from_git_remote(
@@ -284,20 +352,18 @@ def _get_repo_from_git_remote(
         )
         remote_url = result.stdout.strip()
 
-        # Handle SSH format: git@github.com:owner/repo.git
-        if remote_url.startswith("git@github.com:"):
-            path = remote_url[len("git@github.com:") :]
-            path = path.removesuffix(".git")
-            parts = path.split("/")
-            if len(parts) == 2:
-                return parts[0], parts[1]
+        # Handle SCP-style SSH format: git@github.com:owner/repo.git
+        if "://" not in remote_url and ":" in remote_url:
+            host_part, path = remote_url.split(":", 1)
+            host = host_part.rsplit("@", 1)[-1].lower()
+            if "/" not in host_part and host in _GITHUB_HOSTS:
+                return _extract_github_owner_repo(path)
 
-        # Handle HTTPS format: https://github.com/owner/repo.git
+        # Handle URL formats: https://, ssh://, git:// (including tokens, ports, www.)
         parsed = urllib.parse.urlparse(remote_url)
-        if parsed.netloc == "github.com":
-            path_parts = parsed.path.strip("/").removesuffix(".git").split("/")
-            if len(path_parts) == 2:
-                return path_parts[0], path_parts[1]
+        _ = parsed.port  # validate port if present (raises ValueError on invalid port)
+        if parsed.hostname in _GITHUB_HOSTS:
+            return _extract_github_owner_repo(parsed.path)
     except (
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,
@@ -372,11 +438,19 @@ def parse_github_url(url: str) -> dict[str, str] | None:
     """
     try:
         parsed = urllib.parse.urlparse(url)
-        if parsed.netloc != "github.com":
+        _ = parsed.port  # validate port if present (raises ValueError on invalid port)
+        if parsed.hostname not in _GITHUB_HOSTS:
             return None
 
         path_parts = parsed.path.strip("/").split("/")
-        if len(path_parts) >= 4 and path_parts[2] in ["issues", "pull"]:
+        if (
+            len(path_parts) >= 4
+            and path_parts[0]
+            and path_parts[1]
+            and path_parts[2] in ("issues", "pull")
+            and path_parts[3].isascii()
+            and path_parts[3].isdigit()
+        ):
             return {
                 "owner": path_parts[0],
                 "repo": path_parts[1],
@@ -412,7 +486,7 @@ def transform_github_url(url: str) -> str:
     and fetch the wrong file.
     """
     parsed = urllib.parse.urlparse(url)
-    if parsed.hostname not in ("github.com", "www.github.com"):
+    if parsed.hostname not in _GITHUB_HOSTS:
         return url
 
     # Leading "" from the root slash, so the view segment sits at index 3:
@@ -454,6 +528,8 @@ def get_github_pr_diff(
             ["gh", "pr", "diff", number, "--repo", repo_ref, "--stat"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
         )
@@ -463,6 +539,8 @@ def get_github_pr_diff(
             ["gh", "pr", "diff", number, "--repo", repo_ref],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=60,
         )
@@ -544,7 +622,13 @@ def get_github_issue_list(
 
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, check=True, timeout=30
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=30,
         )
         issues = json.loads(result.stdout)
 
@@ -626,7 +710,13 @@ def get_github_pr_list(
 
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, check=True, timeout=30
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=30,
         )
         prs = json.loads(result.stdout)
 
@@ -695,6 +785,8 @@ def get_github_issue_content(owner: str, repo: str, number: str) -> str | None:
             ["gh", "issue", "view", number, "--repo", f"{owner}/{repo}"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
         )
@@ -704,6 +796,8 @@ def get_github_issue_content(owner: str, repo: str, number: str) -> str | None:
             ["gh", "issue", "view", number, "--repo", f"{owner}/{repo}", "--comments"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=60,
         )
@@ -748,6 +842,8 @@ def _get_linked_prs(owner: str, repo: str, issue_number: str) -> str | None:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )
@@ -804,6 +900,8 @@ def get_github_pr_content(url: str) -> str | None:
             ["gh", "pr", "view", number, "--repo", f"{owner}/{repo}"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
         )
@@ -813,6 +911,8 @@ def get_github_pr_content(url: str) -> str | None:
             ["gh", "pr", "view", number, "--repo", f"{owner}/{repo}", "--comments"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=60,
         )
@@ -822,6 +922,8 @@ def get_github_pr_content(url: str) -> str | None:
             ["gh", "api", f"/repos/{owner}/{repo}/pulls/{number}"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=30,
         )
@@ -831,6 +933,8 @@ def get_github_pr_content(url: str) -> str | None:
             ["gh", "api", f"/repos/{owner}/{repo}/pulls/{number}/comments"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,  # Don't fail if this doesn't work
             timeout=60,
         )
@@ -871,6 +975,8 @@ def get_github_pr_content(url: str) -> str | None:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=30,
         )
@@ -928,7 +1034,7 @@ def get_github_pr_content(url: str) -> str | None:
                 if unresolved_comments:
                     content += "\n\n## Review Comments (Unresolved)\n"
                     for comment in unresolved_comments:
-                        user = comment.get("user", {}).get("login", "unknown")
+                        user = (comment.get("user") or {}).get("login") or "unknown"
                         original_body = comment.get("body", "")
                         body = _truncate_body(original_body)
                         path = comment.get("path", "")
@@ -1022,6 +1128,45 @@ def get_github_pr_content(url: str) -> str | None:
 DEFAULT_LOG_MAX_TOKENS = 4000
 
 
+def redact_gh_output(text: str) -> str:
+    """Apply the shell's credential-redaction policy to gh output.
+
+    ``gh auth token`` and similar commands print credentials on stdout, and CI
+    job logs can echo them. Shell, tmux and python output already pass this
+    policy before it is shown inline or written to ``tool-outputs/``. Same
+    switch (``GPTME_SHELL_REDACT_SECRETS``) and same heuristic -- this is not a
+    general secret scanner.
+    """
+    from ..config import get_config
+    from .redact import redact_secret_values_from_output
+
+    if not get_config().get_env_bool("GPTME_SHELL_REDACT_SECRETS", True):
+        return text
+    return redact_secret_values_from_output(text)[0]
+
+
+def _truncate_log_tail(text: str, max_chars: int, hint: str = "") -> str:
+    """Trim a CI log to ``max_chars`` by dropping the *head*, not the tail.
+
+    CI runners write the failure block last — pytest's FAILURES section and the
+    exit-code trailer are at the end of the job log. Head-truncation therefore
+    discarded the only part the caller wanted, while a multi-megabyte log's
+    opening lines are usually setup output.
+    """
+    if len(text) <= max_chars:
+        return text
+    # Keep partial lines too: advancing to a newline can discard the diagnostic
+    # suffix while retaining only a short exit-code trailer.
+    cut = len(text) - max_chars
+    omitted = cut
+    marker = (
+        f"[... {omitted} chars omitted — {hint}]"
+        if hint
+        else (f"[... {omitted} chars omitted]")
+    )
+    return f"{marker}\n{text[cut:]}"
+
+
 def _extract_failure_sections(log_text: str) -> str:
     """Extract the most relevant failure sections from CI log output.
 
@@ -1032,12 +1177,16 @@ def _extract_failure_sections(log_text: str) -> str:
     if not lines:
         return log_text
 
-    # Patterns that indicate failure-relevant lines
+    # Match failure words, not substrings in passing test ids such as
+    # `test_handles_failed_upload`. Word boundaries keep free-form diagnostics
+    # (including lowercase prose) without selecting thousands of passing tests.
+    # A summary such as `0 failed, 4000 passed` may select a few context lines;
+    # preserving that is safer than guessing whether arbitrary prose is benign.
     error_patterns = [
+        r"(?i)\b(?:failed|failures?)\b",
+        r"(?i)\bfatal:",
         r"(?i)error[:\[\s]",
-        r"(?i)failed",
-        r"(?i)failure",
-        r"(?i)FAILED",
+        r"(?i)\bnpm\s+ERR!",
         r"(?i)assert(ion)?error",
         r"(?i)traceback",
         r"(?i)exception",
@@ -1101,7 +1250,9 @@ def _extract_failure_sections(log_text: str) -> str:
 
 
 def get_github_run_logs(
-    run_id: str, max_tokens: int = DEFAULT_LOG_MAX_TOKENS
+    run_id: str,
+    max_tokens: int = DEFAULT_LOG_MAX_TOKENS,
+    repo: str | None = None,
 ) -> str | None:
     """Get failed job logs from a GitHub Actions run.
 
@@ -1110,14 +1261,48 @@ def get_github_run_logs(
 
     Args:
         run_id: The workflow run ID (numeric string)
-        max_tokens: Maximum tokens for the output (default: 4000)
+        max_tokens: Approximate total output budget, at four characters per token
+            including metadata and truncation notices (default: 4000)
+        repo: Optional explicit ``owner/repo`` the run belongs to. When omitted,
+            ``gh`` resolves the repository from the session checkout.
 
     Returns:
-        Formatted string with run info and failure logs, or None on error
+        Formatted string with run info and failure logs, or None on error.
+        Raw job-log text is credential-redacted (``redact_gh_output``) before
+        failure extraction and truncation, so a credential is never clipped into
+        a fragment the filter no longer recognizes.
     """
     if not shutil.which("gh"):
         logger.debug("gh CLI not available")
         return None
+
+    from .workspace import get_workspace_cwd
+
+    cwd = get_workspace_cwd()
+    # An explicit repository does not need checkout inference. If the session
+    # checkout was removed, use a neutral directory, never the server's repo.
+    if repo and cwd and not Path(cwd).is_dir():
+        cwd = os.path.abspath(os.sep)
+    repo_args = ["--repo", repo] if repo else []
+    repo_flag = f" --repo {repo}" if repo else ""
+    recovery_command = f"gh run view {run_id}{repo_flag} --log-failed"
+
+    def bounded_output(output: str) -> str:
+        # Per-job allocations are useful previews, not an aggregate bound:
+        # minimum allocations and metadata can exceed the budget on large matrices.
+        max_chars = max(0, max_tokens * 4)
+        if len(output) <= max_chars:
+            return output
+        marker = (
+            "\n[... run output truncated; use shell "
+            f"`{recovery_command}` for full logs ...]\n"
+        )
+        if max_chars <= len(marker):
+            return marker[:max_chars]
+        available = max_chars - len(marker)
+        head_chars = min(1000, available // 4)
+        tail_chars = available - head_chars
+        return output[:head_chars] + marker + output[-tail_chars:]
 
     try:
         # Get run metadata
@@ -1129,9 +1314,13 @@ def get_github_run_logs(
                 run_id,
                 "--json",
                 "databaseId,displayTitle,event,headBranch,conclusion,status,workflowName,createdAt,updatedAt,url,jobs",
+                *repo_args,
             ],
+            cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
         )
@@ -1156,7 +1345,7 @@ def get_github_run_logs(
         jobs = run_data.get("jobs", [])
         if not jobs:
             output += "\nNo job data available."
-            return output
+            return bounded_output(output)
 
         # Summarize all jobs
         output += "\n### Jobs\n"
@@ -1181,7 +1370,7 @@ def get_github_run_logs(
                 output += "\nAll jobs passed."
             else:
                 output += f"\nNo failed jobs found (run conclusion: {conclusion})."
-            return output
+            return bounded_output(output)
 
         # Fetch logs for failed jobs
         output += "\n### Failed Job Logs\n"
@@ -1189,14 +1378,17 @@ def get_github_run_logs(
         # Fetch all failed logs once (gh run view --log-failed returns
         # logs for ALL failed jobs in a single call)
         log_result = subprocess.run(
-            ["gh", "run", "view", run_id, "--log-failed"],
+            ["gh", "run", "view", run_id, "--log-failed", *repo_args],
+            cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=60,
         )
         all_log_text = (
-            log_result.stdout
+            redact_gh_output(log_result.stdout)
             if log_result.returncode == 0 and log_result.stdout.strip()
             else ""
         )
@@ -1235,16 +1427,13 @@ def get_github_run_logs(
                 # Extract failure sections
                 extracted = _extract_failure_sections(relevant_text)
 
-                # Truncate to budget
-                max_chars = tokens_per_job * 4
-                if len(extracted) > max_chars:
-                    cut = extracted.rfind("\n", 0, max_chars)
-                    cut = cut + 1 if cut != -1 else max_chars
-                    truncated = len(extracted) - cut
-                    extracted = (
-                        extracted[:cut] + f"\n[... {truncated} chars truncated — "
-                        f"use `gh run view {run_id} --log-failed` for full logs]\n"
-                    )
+                # Truncate to budget, keeping the tail: CI runners put the
+                # failure summary and traceback at the end of a job log.
+                extracted = _truncate_log_tail(
+                    extracted,
+                    tokens_per_job * 4,
+                    hint=f"use shell `{recovery_command}` for full logs",
+                )
 
                 output += f"\n```\n{extracted}\n```\n"
             else:
@@ -1253,38 +1442,42 @@ def get_github_run_logs(
                 # https://github.com/owner/repo/actions/runs/12345) so the
                 # jobs-logs endpoint is reachable; the URL needs the real
                 # values, not {owner}/{repo} placeholders.
-                owner, repo = "", ""
-                if url:
+                owner, repo_name = "", ""
+                if repo:
+                    owner, _, repo_name = repo.partition("/")
+                elif url:
                     parts = urllib.parse.urlparse(url).path.strip("/").split("/")
                     if len(parts) >= 2:
-                        owner, repo = parts[0], parts[1]
+                        owner, repo_name = parts[0], parts[1]
 
                 api_result = subprocess.run(
                     [
                         "gh",
                         "api",
-                        f"/repos/{owner}/{repo}/actions/jobs/{job_id}/logs",
+                        f"/repos/{owner}/{repo_name}/actions/jobs/{job_id}/logs",
                     ],
+                    cwd=cwd,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                     timeout=60,
                 )
                 if api_result.returncode == 0 and api_result.stdout.strip():
-                    extracted = _extract_failure_sections(api_result.stdout)
-                    max_chars = tokens_per_job * 4
-                    if len(extracted) > max_chars:
-                        extracted = extracted[:max_chars] + "\n[... truncated]\n"
+                    extracted = _truncate_log_tail(
+                        _extract_failure_sections(redact_gh_output(api_result.stdout)),
+                        tokens_per_job * 4,
+                    )
                     output += f"\n```\n{extracted}\n```\n"
                 else:
                     output += (
-                        f"\nCould not fetch logs. "
-                        f"Try: `gh run view {run_id} --log-failed`\n"
+                        f"\nCould not fetch logs. Try shell: `{recovery_command}`\n"
                     )
 
-        return output
+        return bounded_output(output)
 
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
         logger.warning(f"Failed to get run info: {e}")
         return None
     except json.JSONDecodeError as e:
@@ -1343,7 +1536,13 @@ def search_github_issues(
 
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, check=True, timeout=30
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=30,
         )
         issues = json.loads(result.stdout)
 
@@ -1445,7 +1644,13 @@ def search_github_prs(
 
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, check=True, timeout=30
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=30,
         )
         prs = json.loads(result.stdout)
 
@@ -1553,6 +1758,8 @@ def merge_github_pr(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
         )
@@ -1582,6 +1789,8 @@ def merge_github_pr(
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=True,
                     timeout=30,
                 )
@@ -1665,6 +1874,8 @@ def create_github_issue(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
         )
@@ -1732,6 +1943,8 @@ def comment_on_github(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
         )

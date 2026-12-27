@@ -3,6 +3,11 @@
 import { defineConfig, devices } from '@playwright/test';
 
 const port = process.env.PORT || 5701;
+const parsedWorkers = Number.parseInt(process.env.PLAYWRIGHT_WORKERS ?? '', 10);
+// 2 workers on 4-vCPU CI runners cuts the 113-test suite ~2x while leaving
+// full CPU headroom for Vite, gptme-server, and rAF frame-timing specs
+// (3 workers caused 1px peakScrollHeight jitter in turn-stability.spec.ts).
+const ciWorkers = Number.isFinite(parsedWorkers) && parsedWorkers > 0 ? parsedWorkers : 2;
 
 export default defineConfig({
   testDir: './e2e',
@@ -10,11 +15,14 @@ export default defineConfig({
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
-  workers: process.env.CI ? 1 : undefined,
+  workers: process.env.CI ? ciWorkers : undefined,
   reporter: 'html',
   use: {
     baseURL: 'http://127.0.0.1:' + port,
     trace: 'on-first-retry',
+    // Failing frame/geometry oracles (turn-stability.spec.ts) report chunk, phase and
+    // text; the screenshot is the nearest visual evidence of the final page state.
+    screenshot: 'only-on-failure',
     // Skip the first-run setup wizard in all E2E tests by default.
     // Tests that need to verify the wizard itself must override storageState
     // at the test level (e.g. `test.use({ storageState: { cookies: [], origins: [] } })`).

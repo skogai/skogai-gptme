@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -105,29 +106,17 @@ def _generate_llm_name(
         return None
 
     try:
-        from ..llm import _chat_complete
-        from ..llm.models import ModelMeta, get_model, get_summary_model
+        from ..llm.models import ModelMeta
+        from .summary import complete_summary
 
         # Handle case where model is already a ModelMeta object
         if isinstance(model, ModelMeta):
             model = model.full
 
-        # Try to use cheaper summary model (if available for provider)
-        naming_model = model
-        try:
-            current_model = get_model(model)
-            if current_model.provider != "unknown":
-                summary_model_name = get_summary_model(current_model.provider)
-                # Only switch models if a summary model is defined for this provider
-                if summary_model_name is not None:
-                    naming_model = f"{current_model.provider}/{summary_model_name}"
-                # For local/unknown providers, keep using the original model
-        except Exception:
-            logger.exception("exception during auto-name")
-
-        # Create context from recent messages
+        # Create context from recent messages (context-only data is not topic)
         context = ""
-        for msg in messages[-4:]:
+        turns = [m for m in messages if not (m.metadata or {}).get("context_only")]
+        for msg in turns[-4:]:
             if msg.role in ["user", "assistant"]:
                 content = (
                     msg.content[:200] + "..." if len(msg.content) > 200 else msg.content
@@ -135,7 +124,7 @@ def _generate_llm_name(
                 context += f"{msg.role.title()}: {content}\n"
 
         if not context.strip():
-            logger.warning("no context for auto-name")
+            logger.debug("no context for auto-name")
             return None
 
         # Check if context has enough substance for meaningful naming
@@ -191,14 +180,12 @@ Examples of GOOD titles:
 Conversation:
 {context}"""
 
-        # Use summary model directly (no fallback)
-        response, _metadata = _chat_complete(
+        response = complete_summary(
             [
                 Message("system", "Generate concise conversation titles."),
                 Message("user", prompt),
             ],
-            naming_model,
-            None,
+            model,
         )
 
         # Strip think tags (Claude models may use these)
@@ -209,7 +196,7 @@ Conversation:
             response = response[think_end + len("</think>") :]
         elif "<think>" in response:
             # Incomplete think tag, skip this response
-            logger.warning("Incomplete think tag in response, skipping")
+            logger.debug("Incomplete think tag in response, skipping")
             return None
 
         name = response.strip().strip('"').strip("'").split("\n")[0][:50]
@@ -221,12 +208,13 @@ Conversation:
             # Validate that the response is a proper title, not an error message
             # (fallback safety net for models that don't follow sentinel instruction)
             if _is_invalid_title(name):
-                logger.warning(f"LLM returned invalid title: {name}")
+                logger.debug(f"LLM returned invalid title: {name}")
                 return None
             return name
 
     except Exception as e:
-        logger.warning(f"LLM naming failed: {e}")
+        # The chat works without a name, so this is not worth a warning
+        logger.debug(f"LLM naming failed: {e}")
 
     return None
 
@@ -312,14 +300,17 @@ def try_auto_name(
     messages: list[Message],
     model: str,
     max_assistant_msgs: int = MAX_ASSISTANT_MSGS_FOR_NAMING,
+    save_lock: AbstractContextManager | None = None,
 ) -> str | None:
     """Try to auto-generate a conversation name, updating config on success.
 
     Checks conditions (assistant message count, no existing name) before
     calling the LLM. Returns the generated name or None.
 
-    Used by both CLI (chat.py, in background thread) and server
-    (api_v2_sessions.py, synchronously) to avoid duplicating naming logic.
+    Used by both CLI (chat.py) and server (session_step.py), each in a
+    background thread, to avoid duplicating naming logic. The server passes the
+    lock under which it changes and deletes conversations as ``save_lock``; it is
+    held to save the name, not during the LLM call.
     """
     if config.name:
         return None
@@ -336,13 +327,23 @@ def try_auto_name(
                 from ..config import ChatConfig as _ChatConfig
                 from ..config.chat import chat_config_lock
 
-                with chat_config_lock(Path(logdir)):
-                    current = _ChatConfig.from_logdir(Path(logdir))
-                    if current.name:
-                        logger.debug("Conversation was named concurrently; keeping it")
+                with save_lock or nullcontext():
+                    if not Path(logdir).exists():
+                        logger.debug("Conversation was deleted while being named")
                         return None
-                    config.name = display_name
-                    config.save()
+                    with chat_config_lock(Path(logdir)):
+                        current = _ChatConfig.from_logdir(Path(logdir))
+                        if current.name:
+                            logger.debug(
+                                "Conversation was named concurrently; keeping it"
+                            )
+                            return None
+                        # Write only the name. The caller read its config before the
+                        # LLM call, so saving that copy would revert any setting
+                        # changed since (model, tools, ...).
+                        current.name = display_name
+                        current.save()
+                config.name = display_name
             else:
                 config.name = display_name
                 config.save()
@@ -366,9 +367,9 @@ def generate_llm_name(messages: list[Message]) -> str:
     Falls back to random name if LLM naming fails.
     """
     try:
-        from ..llm.models import get_default_model_summary
+        from ..llm.models import get_default_model
 
-        model = get_default_model_summary()
+        model = get_default_model()
         if model:
             name = generate_conversation_name(
                 strategy="llm", messages=messages, model=model.full, dash_separated=True

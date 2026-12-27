@@ -32,6 +32,8 @@ _SLOP_20W = (
     "in order to navigate the complexities of the ever-evolving landscape here."
 )
 
+_SUPPRESSION_NOTICE = "(gate suppressed by --no-fail; exit 0)"
+
 # ---------------------------------------------------------------------------
 # detect_smells
 # ---------------------------------------------------------------------------
@@ -56,6 +58,24 @@ def test_detect_high_confidence_tells():
     assert report["weighted_score"] > 0
 
 
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "It's worth noting that the cache is cold.",
+        "It's important to note that the cache is cold.",
+        "It's not just fast, it's small.",
+        "This isn't just fast but small.",
+        "I'd be happy to look at the cache.",
+        "Here's the thing about the cache.",
+        "Let's explore the cache.",
+    ],
+)
+def test_detect_typographic_apostrophe_like_straight(phrase):
+    report = detect_smells(phrase)
+    assert report["total_hits"] == 1
+    assert detect_smells(phrase.replace("'", "’")) == report
+
+
 def test_detect_em_dash_tolerance():
     # 100 words of clean text with 6 em-dashes
     text = ("word " * 100).strip() + " — " * 6
@@ -66,6 +86,54 @@ def test_detect_em_dash_tolerance():
     strict_em = r_strict.get("by_category", {}).get("em_dash", 0)
     relaxed_em = r_relaxed.get("by_category", {}).get("em_dash", 0)
     assert relaxed_em <= strict_em
+
+
+def test_gate_relaxed_single_em_dash_short_paragraph():
+    # Regression: round(tolerated) → 0 for short texts made even 1 em dash
+    # count as excess in relaxed mode, WARNing when it should PASS.
+    # 45-word paragraph with exactly one em dash — relaxed mode should pass.
+    text = (
+        "The compiler generates IR from the AST in a single forward pass. "
+        "Each node is visited exactly once — the visitor accumulates register "
+        "assignments and emits instructions as it goes. Jumps and branch targets "
+        "are patched in a second fixup pass after all instructions are emitted."
+    )
+    r = evaluate_gate(text, mode="relaxed")
+    assert r["status"] == "pass", (
+        f"Expected pass for 1 em dash in ~45 words (relaxed), got {r['status']!r} "
+        f"(score={r['smell_report']['weighted_score']})"
+    )
+
+
+def test_gate_strict_rounding_does_not_flip_gate():
+    # Regression: rounding em_excess to 2 dp before scoring changed gate decisions.
+    # 91 words, 1 em dash, strict mode (em_tol=3/1k, warn=8):
+    #   exact excess = 1 - 0.273 = 0.727; score = 0.727 × (1000/91) ≈ 7.99 → PASS
+    #   rounded excess = 0.73;            score = 0.73  × (1000/91) ≈ 8.02 → WARN (wrong)
+    text = " ".join(["word"] * 90) + " — sentence"
+    r = evaluate_gate(text, mode="strict")
+    assert r["status"] == "pass", (
+        f"Expected pass for 1 em dash in 91 words (strict), got {r['status']!r} "
+        f"(score={r['smell_report']['weighted_score']})"
+    )
+
+
+@pytest.mark.parametrize(
+    ("word_count", "tolerance", "expected_excess"),
+    [(100, 8.0, 0.2), (333, 3.0, 0.001)],
+)
+def test_gate_fractional_excess_is_reported(
+    word_count: int, tolerance: float, expected_excess: float
+):
+    # Every positive score contribution must remain positive in the report,
+    # including values below two decimal places.
+    text = " ".join(["word"] * (word_count - 1)) + " — sentence"
+    r = detect_smells(text, em_dash_tolerance=tolerance)
+    em_hits = [h for h in r["hits"] if h["category"] == "em_dash"]
+    assert len(em_hits) == 1
+    assert em_hits[0]["count"] == pytest.approx(expected_excess)
+    assert r["by_category"]["em_dash"] == pytest.approx(expected_excess)
+    assert r["total_hits"] == pytest.approx(expected_excess)
 
 
 def test_detect_returns_word_count():
@@ -163,6 +231,120 @@ def test_gate_skips_short_artifact_only_evidence():
     assert all(h["category"] in ("em_dash", "staccato") for h in hits)
 
 
+def test_staccato_no_false_positive_on_technical_doc_sentences():
+    """Technical documentation sentences of up to 8 words must not trigger staccato.
+    A run of three ≤8-word sentences used to fire because STACCATO_MAX_WORDS
+    was 8; lowering it to 7 excludes normal doc sentences while still catching
+    genuine punchy slop."""
+    # Sentences with 8, 6, and 8 words — normal technical documentation style
+    tech_doc = (
+        "The function returns a sorted list of integers. "
+        "Pass --verbose to enable debug output. "
+        "Exit code 0 means success, 1 means failure."
+    )
+    report = evaluate_gate(tech_doc)
+    assert report["status"] in ("pass", "skip"), (
+        f"technical doc sentences (≤8 words) should not fail staccato: {report}"
+    )
+    staccato_hits = [
+        h for h in report["smell_report"]["hits"] if h["category"] == "staccato"
+    ]
+    assert not staccato_hits, (
+        f"staccato false positive on technical docs: {staccato_hits}"
+    )
+
+    # Real slop still triggers (5, 4, and 6 word short punchy sentences)
+    slop = "It works well every time. It scales up fast. It delivers clean results every day."
+    report_slop = detect_smells(slop)
+    staccato_slop = [h for h in report_slop["hits"] if h["category"] == "staccato"]
+    assert staccato_slop, (
+        "staccato should still fire on genuinely short punchy sentences"
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # One ordinary sentence: abbreviation periods are not sentence ends.
+        (
+            "Our team rewrote the scheduler so that every queued job gets retried "
+            "with exponential backoff, e.g. after a transient network failure, i.e. "
+            "a DNS flap or a reset socket from the upstream provider."
+        ),
+        # Version strings and file names contain periods too.
+        (
+            "Upgrade to gptme v0.35.2.dev20261019 and edit gptme.toml before "
+            "restarting the server so the new provider settings are picked up "
+            "by every running agent on the host."
+        ),
+    ],
+)
+def test_staccato_ignores_non_terminal_periods(text):
+    """Periods inside abbreviations, versions and file names do not end sentences."""
+    hits = detect_smells(text)["hits"]
+    assert not [h for h in hits if h["category"] == "staccato"], hits
+    assert evaluate_gate(text)["status"] == "pass"
+
+
+@pytest.mark.parametrize("abbreviation", ["e.g.", "i.e.", "etc.", "vs.", "cf.", "E.G."])
+def test_staccato_preserves_abbreviation_separated_clauses(abbreviation):
+    text = (
+        f"Use {abbreviation} after resets {abbreviation} network faults {abbreviation} "
+        "while checking logs and recording detailed diagnostics for every retry "
+        "attempt on the production server."
+    )
+    hits = detect_smells(text)["hits"]
+    assert not [h for h in hits if h["category"] == "staccato"], hits
+    assert evaluate_gate(text)["status"] == "pass"
+
+
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [
+        ('"', '"'),
+        ("'", "'"),
+        ("“", "”"),
+        ("‘", "’"),
+        ("(", ")"),
+        ("**", "**"),
+        ("_", "_"),
+        ("`", "`"),
+        ("~~", "~~"),
+        ("**“", "”**"),
+    ],
+)
+@pytest.mark.parametrize("terminator", [".", "!", "?"])
+def test_staccato_detects_formatted_sentences(opening, closing, terminator):
+    sentences = [
+        "It works well every single time",
+        "It scales up fast under heavy load",
+        "It delivers clean results every single day",
+    ]
+    text = " ".join(f"{opening}{s}{terminator}{closing}" for s in sentences)
+    hits = detect_smells(text)["hits"]
+    assert [h for h in hits if h["category"] == "staccato"], hits
+    assert evaluate_gate(text)["status"] == "fail"
+
+
+@pytest.mark.parametrize("terminator", ["!", "?", ".!", ".?", "...?"])
+def test_staccato_abbreviation_prefix_does_not_hide_other_terminators(terminator):
+    text = terminator.join(
+        [
+            "It handles retries and resets etc",
+            " It scales up fast under heavy load",
+            " It delivers clean results every single day",
+            "",
+        ]
+    )
+    assert evaluate_gate(text)["status"] == "fail"
+
+
+@pytest.mark.timeout(5)
+def test_staccato_handles_long_non_terminal_punctuation_run():
+    text = "a" + "." * 100_000 + "b"
+    assert not [h for h in detect_smells(text)["hits"] if h["category"] == "staccato"]
+
+
 # ---------------------------------------------------------------------------
 # evaluate_gate — scoring and modes
 # ---------------------------------------------------------------------------
@@ -240,6 +422,21 @@ def test_cli_check_skips_short_text():
     assert "SKIP" in result.output
 
 
+@pytest.mark.parametrize(
+    ("word_count", "mode", "expected_count"),
+    [(100, "relaxed", "0.2"), (333, "strict", "0.001")],
+)
+def test_cli_check_formats_fractional_em_dash_count(
+    word_count: int, mode: str, expected_count: str
+):
+    text = " ".join(["word"] * (word_count - 1)) + " — sentence"
+    runner = CliRunner()
+    result = runner.invoke(anti_slop, ["check", "--text", text, "--mode", mode])
+    assert result.exit_code == 0
+    assert f"hits: {expected_count}" in result.output
+    assert f"em-dash abuse                x{expected_count}" in result.output
+
+
 def test_cli_check_fails_on_slop():
     runner = CliRunner()
     result = runner.invoke(anti_slop, ["check", "--text", _SLOP_20W])
@@ -265,6 +462,34 @@ def test_cli_check_no_fail_always_exits_zero():
     runner = CliRunner()
     result = runner.invoke(anti_slop, ["check", "--text", _SLOP_20W, "--no-fail"])
     assert result.exit_code == 0
+    assert "FAIL" in result.stdout
+    assert _SUPPRESSION_NOTICE in result.stderr
+    assert _SUPPRESSION_NOTICE not in result.stdout
+
+
+def test_cli_check_no_fail_json_preserves_fail_status():
+    runner = CliRunner()
+    result = runner.invoke(
+        anti_slop, ["check", "--text", _SLOP_20W, "--no-fail", "--json"]
+    )
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)
+    assert data["status"] == "fail"
+    assert _SUPPRESSION_NOTICE in result.stderr
+    assert _SUPPRESSION_NOTICE not in result.stdout
+
+
+def test_cli_check_emits_no_suppression_notice_without_override():
+    runner = CliRunner()
+    failing = runner.invoke(anti_slop, ["check", "--text", _SLOP_20W])
+    assert failing.exit_code == 1
+    assert _SUPPRESSION_NOTICE not in failing.stderr
+    assert _SUPPRESSION_NOTICE not in failing.stdout
+
+    clean = runner.invoke(anti_slop, ["check", "--text", _CLEAN_20W, "--no-fail"])
+    assert clean.exit_code == 0
+    assert _SUPPRESSION_NOTICE not in clean.stderr
+    assert _SUPPRESSION_NOTICE not in clean.stdout
 
 
 def test_cli_check_json_output():

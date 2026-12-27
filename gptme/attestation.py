@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import Any
 
 from .__version__ import __version__
-from .llm.models.resolution import get_default_model
-from .util.git_cmd import GIT_CMD
+from .util.git_cmd import git_inspect_cmd, git_inspect_env
 from .util.git_worktree import get_git_root
 
 _SESSION_ENV_VARS = (
     "GPTME_SESSION_ID",
+    "AGENT_SESSION_ID",
     "BOB_SESSION_ID",
     "SESSION_ID",
     "GIT_COMMITTER_SESSION_ID",
@@ -63,12 +63,13 @@ def _base62_encode(data: bytes, *, min_length: int = 1) -> str:
 def _run_git(repo_root: Path, args: list[str]) -> str:
     try:
         result = subprocess.run(
-            [GIT_CMD, *args],
+            [*git_inspect_cmd(), *args],
             cwd=repo_root,
             check=False,
             capture_output=True,
             text=True,
             timeout=10,
+            env=git_inspect_env(),
         )
     except subprocess.TimeoutExpired:
         raise AttestationError(
@@ -125,6 +126,10 @@ def get_model_identity() -> tuple[str, str]:
                 provider, _ = value.split("/", 1)
                 return value, provider
             return value, "unknown"
+
+    # Deferred: gptme.llm.models costs ~100 ms and is only needed when no
+    # model env var is set (keeps `gptme-attest --help` cheap).
+    from .llm.models.resolution import get_default_model
 
     model = get_default_model()
     if model is None:
@@ -242,7 +247,9 @@ def write_attestation(
     )
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(attestation, indent=2, sort_keys=True) + "\n")
+        out_path.write_text(
+            json.dumps(attestation, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
     except OSError as exc:
         raise AttestationError(
             f"Failed to write attestation to {out_path}: {exc}"
@@ -252,8 +259,8 @@ def write_attestation(
 
 def load_attestation(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError as exc:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise AttestationError(f"Invalid attestation JSON: {path}") from exc
 
     if not isinstance(data, dict):

@@ -89,6 +89,40 @@ class TestServerElicitHook:
 
 
 @pytest.mark.skipif(not _has_flask, reason="flask not installed (server extra)")
+@pytest.mark.parametrize(
+    "failure", ["timeout", "missing_result", "exception", "cancel"]
+)
+def test_server_failure_is_not_user_cancellation(monkeypatch, failure):
+    from gptme.hooks import server_elicit as se
+    from gptme.server.api_v2_sessions import SessionManager
+
+    def emit(conversation_id, event):
+        if failure == "exception":
+            raise RuntimeError("SSE unavailable")
+        pending = get_pending(event["elicit_id"])
+        assert pending is not None
+        if failure == "cancel":
+            resolve_pending(event["elicit_id"], ElicitationResponse.cancel())
+        elif failure == "missing_result":
+            pending.event.set()
+
+    monkeypatch.setattr(SessionManager, "add_event", emit)
+    monkeypatch.setattr(se, "PENDING_WAIT_TIMEOUT_S", 0)
+    conversation_token = se.current_conversation_id.set("feedback-failure")
+    session_token = se.current_session_id.set("feedback-session")
+    try:
+        response = se.server_elicit_hook(
+            ElicitationRequest(type="confirmation", prompt="Send?")
+        )
+    finally:
+        se.current_session_id.reset(session_token)
+        se.current_conversation_id.reset(conversation_token)
+    assert response is not None and response.cancelled
+    assert response.unavailable == (failure != "cancel")
+    assert not se.list_pending_events("feedback-failure")
+
+
+@pytest.mark.skipif(not _has_flask, reason="flask not installed (server extra)")
 class TestResolveHookElicitation:
     """Test the HTTP-to-hook resolution function."""
 
@@ -143,6 +177,72 @@ class TestResolveHookElicitation:
         assert pending.result.value is None
         assert not pending.result.cancelled
         remove_pending("resolve-4")
+
+
+@pytest.mark.skipif(not _has_flask, reason="flask not installed (server extra)")
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+@pytest.mark.parametrize("tool", ["choice", "form"])
+def test_tools_through_server_hook(
+    monkeypatch: pytest.MonkeyPatch, tool: str, action: str
+) -> None:
+    """Tools emit real server requests and consume the HTTP resolver's responses."""
+    from types import SimpleNamespace
+
+    from gptme.hooks.server_confirm import current_conversation_id, current_session_id
+    from gptme.hooks.server_elicit import server_elicit_hook
+    from gptme.server.api_v2_sessions import SessionManager
+    from gptme.server.session_step import resolve_hook_elicitation
+    from gptme.tools.choice import execute_choice
+    from gptme.tools.form import execute_form
+
+    hook = SimpleNamespace(name="server_elicit", enabled=True, func=server_elicit_hook)
+    monkeypatch.setattr("gptme.hooks.get_hooks", lambda *a, **k: [hook])
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    events = []
+    answer = "Beta" if tool == "choice" else '{"count": 12, "ok": false}'
+
+    def respond(conversation_id, event):
+        assert conversation_id == "tool-contract"
+        events.append(event)
+        resolve_hook_elicitation(event["elicit_id"], action, value=answer)
+
+    monkeypatch.setattr(SessionManager, "add_event", respond)
+    conversation_token = current_conversation_id.set("tool-contract")
+    session_token = current_session_id.set("tool-session")
+    try:
+        if tool == "choice":
+            messages = list(execute_choice("Pick one?\nAlpha\nBeta", None, None))
+            expected = (
+                "User selected: Beta" if action == "accept" else "Selection cancelled"
+            )
+        else:
+            messages = list(
+                execute_form(
+                    "count: Count? (number)\nok: Proceed? [yes/no]", None, None
+                )
+            )
+            expected = (
+                'Form submitted:\n```json\n{\n  "count": 12,\n  "ok": false\n}\n```'
+                if action == "accept"
+                else "Form cancelled"
+            )
+    finally:
+        current_session_id.reset(session_token)
+        current_conversation_id.reset(conversation_token)
+
+    assert [message.content for message in messages] == [expected]
+    (event,) = events
+    assert event["type"] == "elicit_pending"
+    assert event["elicit_type"] == tool
+    assert get_pending(event["elicit_id"]) is None
+    if tool == "choice":
+        assert event["options"] == ["Alpha", "Beta"]
+    else:
+        assert [(f["name"], f["type"]) for f in event["fields"]] == [
+            ("count", "number"),
+            ("ok", "boolean"),
+        ]
+        assert event["fields"][1]["default"] is False
 
 
 @pytest.mark.skipif(not _has_flask, reason="flask not installed (server extra)")

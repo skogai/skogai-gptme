@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Sequence
 
-from .base import ContextItem, ContextSelector
+from .base import ContextItem, ContextSelector, check_cap
 from .config import ContextSelectorConfig
 from .llm_based import LLMSelector
 from .rule_based import RuleBasedSelector
@@ -37,6 +37,9 @@ class HybridSelector(ContextSelector):
         max_results: int = 5,
     ) -> list[ContextItem]:
         """Select using hybrid approach: rule pre-filter + LLM refinement."""
+        check_cap("max_results", max_results)
+        if max_results == 0:
+            return []
 
         # Phase 1: Rule-based pre-filter
         max_candidates = self.config.max_candidates
@@ -60,10 +63,19 @@ class HybridSelector(ContextSelector):
         logger.debug(
             f"HybridSelector: LLM refining {len(pre_filtered)} -> {max_results}"
         )
-        refined = self.llm_selector.select(
-            query=query,
-            candidates=pre_filtered,
-            max_results=max_results,
-        )
+        try:
+            refined = self.llm_selector.select(
+                query=query,
+                candidates=pre_filtered,
+                max_results=max_results,
+            )
+        except ValueError as e:
+            # A malformed LLM reply must not turn a recoverable degraded
+            # selection into a hard failure; fall back to the rule-based ranking.
+            logger.warning(
+                f"HybridSelector: LLM refinement failed ({e}); "
+                f"falling back to rule-based pre-filter"
+            )
+            return pre_filtered[:max_results]
 
         return refined

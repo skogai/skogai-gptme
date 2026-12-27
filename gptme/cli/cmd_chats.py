@@ -1,41 +1,63 @@
-"""CLI commands for chat/conversation management."""
+"""CLI commands for chat/conversation management.
+
+Heavy imports (LogManager, the tools package) are deferred into the commands that
+need them so that `gptme-util chats --help` stays cheap; see
+tests/test_util_subcommand_help_imports.py.
+"""
+
+from __future__ import annotations
 
 import json
 import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 
 from ..dirs import get_logs_dir
-from ..logmanager import LogManager
-from ..logmanager.conversations import ConversationMeta
-from ..prompt_queue import queue_prompt
-from ..tools import get_tools, init_tools
-from ..tools.chats import (
-    find_empty_conversations,
-    list_chats,
-    search_chats,
-    search_external_chats,
-)
-from ..util.conversation_ids import is_valid_conversation_id
+from ..util.conversation_ids import is_valid_conversation_lookup
+
+if TYPE_CHECKING:
+    from ..logmanager.conversations import ConversationMeta
+    from ..tools.base import ToolSpec
+
+
+# Module-level wrappers (not direct imports) keep these names patchable in tests
+# while deferring the `gptme.tools` package until a command actually runs.
+def get_tools() -> list[ToolSpec]:
+    from ..tools import get_tools as _get_tools
+
+    return _get_tools()
+
+
+def find_empty_conversations(
+    max_messages: int = 1, include_test: bool = False
+) -> list[dict]:
+    from ..tools.chats import find_empty_conversations as _find
+
+    return _find(max_messages=max_messages, include_test=include_test)
 
 
 def _is_valid_id(id: str) -> bool:
-    """Return True if id is a plausible conversation identifier.
+    """Return True if id can name an existing conversation directory.
 
-    Rejects IDs that are too long for the filesystem (Linux NAME_MAX is 255
-    UTF-8 bytes per path component) or contain path-traversal sequences.
-    These would otherwise raise ``OSError: [Errno 36] File name too long``
-    deep inside ``Path.exists()`` or ``os.stat()``.
+    Uses the lookup rule, not the naming rule: chats named ``draft..notes`` or
+    with a joined emoji exist on disk (the TUI creates ``--name`` directories
+    as given) and must stay readable. Rejects IDs too long for the filesystem
+    (Linux NAME_MAX is 255 UTF-8 bytes per path component), which would raise
+    ``OSError: [Errno 36] File name too long`` inside ``Path.exists()``, and
+    anything that is not a single path component.
     """
-    return is_valid_conversation_id(id)
+    return is_valid_conversation_lookup(id)
 
 
 def _ensure_tools():
     """Lazily initialize tools only when needed."""
     if not get_tools():
+        from ..tools import init_tools
+
         init_tools()
 
 
@@ -67,6 +89,16 @@ def _format_size(size_bytes: int) -> str:
     if size_bytes < 1024 * 1024 * 1024:
         return f"{size_bytes / (1024 * 1024):.1f} MB"
     return f"{size_bytes / (1024 * 1024 * 1024):.1f} GB"
+
+
+def _init_summary_model() -> None:
+    """Set up the provider in use, whose summary model writes the summaries."""
+    from ..init import NoProviderError, init  # fmt: skip
+
+    try:
+        init(None, interactive=False, tool_allowlist=[], tool_format="markdown")
+    except (NoProviderError, KeyError) as e:  # KeyError: the model's key is missing
+        raise click.ClickException(str(e.args[0] if e.args else e)) from e
 
 
 @click.group()
@@ -101,15 +133,9 @@ def chats_list(limit: int, summarize: bool, output_json: bool, metadata: bool):
         return
 
     if summarize:
-        from gptme.init import init  # fmt: skip
+        _init_summary_model()
+    from ..tools.chats import list_chats
 
-        # This isn't the best way to initialize the model for summarization, but it works for now
-        init(
-            "openai/gpt-4o",
-            interactive=False,
-            tool_allowlist=[],
-            tool_format="markdown",
-        )
     list_chats(max_results=limit, metadata=metadata, include_summary=summarize)
 
 
@@ -130,7 +156,10 @@ def chats_list(limit: int, summarize: bool, output_json: bool, metadata: bool):
     "-c", "--context", default=1, help="Lines of context to show around each match."
 )
 @click.option(
-    "-m", "--matches", default=1, help="Maximum matches to show per conversation."
+    "-m",
+    "--matches",
+    type=click.IntRange(min=0),
+    help="Maximum matches to show per conversation (defaults: 1 for text, 3 for JSON).",
 )
 @click.option(
     "--all-agents",
@@ -143,26 +172,32 @@ def chats_search(
     summarize: bool,
     output_json: bool,
     context: int,
-    matches: int,
+    matches: int | None,
     all_agents: bool,
 ):
-    """Search conversation logs."""
+    """Search conversation logs.
+
+    JSON snippets center on the first literal case-insensitive match. The
+    normal 200-character budget expands for longer queries or when surrounding
+    Unicode context is needed to preserve the match's lowercase form.
+    """
     if not query.strip():
         raise click.UsageError("search query cannot be empty")
     _ensure_tools()
 
     if output_json:
+        snippet_limit = 3 if matches is None else matches
         if all_agents:
             click.echo(
                 "Warning: --all-agents is not supported with --json; "
                 "only gptme native sessions will be included.",
                 err=True,
             )
-        from ..logmanager import LogManager, list_conversations  # fmt: skip
-        from ..tools.chats import _get_matching_messages  # fmt: skip
+        from ..logmanager import LogManager, get_user_conversations  # fmt: skip
+        from ..tools.chats import _get_matching_messages, _matching_excerpt  # fmt: skip
 
         results = []
-        for conv in list_conversations(10 * limit):
+        for conv in get_user_conversations():
             log_path = Path(conv.path)
             log_manager = LogManager.load(log_path, lock=False)
             matching = _get_matching_messages(log_manager, query)
@@ -172,10 +207,11 @@ def chats_search(
                 entry["snippets"] = [
                     {
                         "index": idx,
+                        "message_number": idx + 1,
                         "role": msg.role,
-                        "content": msg.content[:200],
+                        "content": _matching_excerpt(msg.content, query, budget=200),
                     }
-                    for idx, msg in matching[:3]
+                    for idx, msg in matching[:snippet_limit]
                 ]
                 results.append(entry)
                 if len(results) >= limit:
@@ -185,16 +221,16 @@ def chats_search(
         return
 
     if summarize:
-        from gptme.init import init  # fmt: skip
+        _init_summary_model()
+    from ..tools.chats import search_chats, search_external_chats
 
-        # This isn't the best way to initialize the model for summarization, but it works for now
-        init(
-            "openai/gpt-4o",
-            interactive=False,
-            tool_allowlist=[],
-            tool_format="markdown",
-        )
-    search_chats(query, max_results=limit, context_lines=context, max_matches=matches)
+    search_chats(
+        query,
+        max_results=limit,
+        context_lines=context,
+        max_matches=1 if matches is None else matches,
+        include_summary=summarize,
+    )
     if all_agents:
         search_external_chats(query, max_results=limit)
 
@@ -210,34 +246,92 @@ def chats_search(
 )
 @click.option("--system", is_flag=True, help="Include system messages.")
 @click.option(
-    "-c", "--context", default=0, help="Messages of context before start message."
+    "-c",
+    "--context",
+    default=0,
+    type=click.IntRange(min=0),
+    help="Visible context messages before start, included in --limit.",
 )
 @click.option(
     "--start",
-    type=int,
+    type=click.IntRange(min=1),
     default=None,
-    help="Start from this message number (1-indexed).",
+    help="Original-log message number (1-based, including hidden system messages).",
 )
-def chats_read(id: str, limit: int, system: bool, context: int, start: int | None):
-    """Read a specific chat log."""
+@click.option(
+    "--full",
+    is_flag=True,
+    help="Read multiline content, bounded by --max-chars per message.",
+)
+@click.option(
+    "--content-offset",
+    default=0,
+    type=click.IntRange(min=0),
+    help="Character offset; requires --full --limit 1 and no context.",
+)
+@click.option(
+    "--max-chars",
+    default=10000,
+    type=click.IntRange(min=1, max=100000),
+    help="Full-mode character limit per message (default: 10000).",
+)
+def chats_read(
+    id: str,
+    limit: int,
+    system: bool,
+    context: int,
+    start: int | None,
+    full: bool,
+    content_offset: int,
+    max_chars: int,
+):
+    """Read a chat with previews, or bounded full text using --full.
+
+    Search's message numbers and JSON message_number are accepted by --start.
+    JSON index remains zero-based for compatibility. System visibility never
+    changes message numbers. For truncated full text, continue the same message
+    with --full --limit 1 --content-offset N using the reported next offset.
+    """
     _ensure_tools()
 
-    from ..tools.chats import read_chat  # fmt: skip
+    from ..tools.chats import print_chat  # fmt: skip
 
-    if (
+    def continuation(number: int, end: int) -> str:
+        args = f"--start {number} --full --limit 1 --content-offset {end}"
+        if max_chars != 10000:
+            args += f" --max-chars {max_chars}"
+        return args + (" --system" if system else "")
+
+    from ..session_adapters import resolve
+
+    try:
+        external = resolve(id) is not None  # another harness's session
+    except ValueError as exc:
+        click.echo(str(exc))
+        raise SystemExit(1) from exc
+    if not external and (
         not _is_valid_id(id)
         or not (get_logs_dir() / id / "conversation.jsonl").exists()
     ):
         click.echo(f"Conversation '{id}' not found.")
         raise SystemExit(1)
 
-    read_chat(
-        id,
-        max_results=limit,
-        incl_system=system,
-        context_messages=context,
-        start_message=start,
-    )
+    try:
+        print_chat(
+            id,
+            max_results=limit,
+            incl_system=system,
+            context_messages=context,
+            start_message=start,
+            full=full,
+            content_offset=content_offset,
+            max_chars=max_chars,
+            continuation=continuation,
+        )
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    except TimeoutError as e:  # a hung harness adapter
+        raise click.ClickException(str(e)) from e
 
 
 @chats.command("rename")
@@ -249,37 +343,99 @@ def chats_rename(id: str, name: str):
     Updates the conversation's display name without moving files.
     The conversation ID remains unchanged.
     """
+    from tomlkit.exceptions import TOMLKitError  # fmt: skip
+
+    from ..config.user import InvalidConfigError  # fmt: skip
     from ..logmanager import rename_conversation  # fmt: skip
 
-    if not _is_valid_id(id) or not rename_conversation(id, name):
+    # Display names are single-line: a newline would break `chats list`
+    # output, and a blank name would make the chat unidentifiable.
+    name = " ".join(name.split())
+    if not name:
+        raise click.UsageError("NAME must not be blank.")
+
+    try:
+        renamed = _is_valid_id(id) and rename_conversation(id, name)
+    except InvalidConfigError as e:
+        # Subclasses TOMLKitError, but may come from another file (the saved
+        # agent's gptme.toml). Its message names the file that failed.
+        raise click.ClickException(
+            f"Cannot rename '{id}': {e}. Repair that file first."
+        ) from e
+    except TOMLKitError as e:
+        # A hand-edited config.toml that is not valid TOML cannot be updated in
+        # place; say so instead of dumping a tomlkit traceback.
+        raise click.ClickException(
+            f"Cannot rename '{id}': its config.toml is not valid TOML ({e}). "
+            "Repair the file first."
+        ) from e
+    if not renamed:
         print(f"Chat '{id}' not found")
         sys.exit(1)
     else:
         print(f"Renamed '{id}' to '{name}'")
 
 
+@chats.command("peers")
+@click.option("--workspace", type=click.Path(file_okay=False))
+def chats_peers(workspace: str | None) -> None:
+    """Discover running local agents and addressable conversations."""
+    from ..peers import list_peers
+
+    click.echo(json.dumps(list_peers(workspace), indent=2))
+
+
 @chats.command("send")
 @click.argument("id")
 @click.argument("message", nargs=-1, required=True)
-def chats_send(id: str, message: tuple[str, ...]):
+@click.option(
+    "--peer",
+    is_flag=True,
+    help="Send attributed peer input; wake supported idle surfaces.",
+)
+@click.option("--branch", default="main", show_default=True)
+@click.option(
+    "--sender", help="Sender conversation ID for peer sends outside a running chat."
+)
+def chats_send(
+    id: str, message: tuple[str, ...], peer: bool, branch: str, sender: str | None
+) -> None:
     """Queue a prompt for the next turn of a running conversation.
 
-    This is useful when another gptme process is busy in the same chat and you
-    already know the next instruction you want to send.
+    Use --peer for attributed agent input and idle wake on supported surfaces.
     """
+    content = " ".join(message).strip()
+    from ..session_adapters import resolve
+
+    # Another harness's session ("<harness>:<id>") is always a peer send.
+    try:
+        peer = peer or resolve(id) is not None
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if peer:
+        from ..peers import send_peer_message
+
+        try:
+            if sender is not None and not _is_valid_id(sender):
+                raise ValueError("Invalid sender conversation ID")
+            sender_logdir = get_logs_dir() / sender if sender is not None else None
+            receipt = send_peer_message(
+                id, content, branch=branch, sender_logdir=sender_logdir
+            )
+        except (ValueError, FileNotFoundError, PermissionError, TimeoutError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(json.dumps(receipt, indent=2))
+        return
     if not _is_valid_id(id):
-        click.echo(f"Chat '{id}' not found")
-        raise SystemExit(1)
+        raise click.ClickException(f"Chat '{id}' not found")
     logdir = get_logs_dir() / id
     if not logdir.exists():
-        click.echo(f"Chat '{id}' not found")
-        raise SystemExit(1)
-
-    content = " ".join(message).strip()
+        raise click.ClickException(f"Chat '{id}' not found")
     if not content:
         raise click.UsageError("Queued message must not be empty.")
+    from ..prompt_queue import queue_prompt
 
-    queue_prompt(logdir, content)
+    queue_prompt(logdir, content, branch=branch)
     click.echo(f"Queued prompt for '{id}'")
 
 
@@ -289,7 +445,7 @@ def chats_send(id: str, message: tuple[str, ...]):
     "-f",
     "--format",
     "fmt",
-    type=click.Choice(["html", "markdown"]),
+    type=click.Choice(["html", "markdown", "jsonl"]),
     default="markdown",
     help="Export format (default: markdown).",
 )
@@ -327,10 +483,15 @@ def chats_export(
     safety_json: bool,
     judge: bool,
 ):
-    """Export a conversation to HTML or markdown.
+    """Export a conversation to HTML, Markdown or JSONL.
 
     Exports the conversation with the given ID to a file.
-    Use --format to choose between HTML (self-contained) and markdown.
+    JSONL writes one visible message per line (role, ISO timestamp, content),
+    without attachments or internal metadata. HTML includes conversation
+    text and display assets for offline viewing; attachments are not embedded
+    and are shown as omitted rather than linked to the original server.
+    Active conversations are exported from the persisted messages loaded for
+    this invocation, without taking ownership from the running writer.
 
     Use --safety-check to run a local heuristic analysis of assistant messages
     for hedging/uncertainty signals and jailbreak bypass indicators before exporting.
@@ -346,6 +507,8 @@ def chats_export(
 
         gptme-util chats export my-conversation -f html -o chat.html
 
+        gptme-util chats export my-conversation -f jsonl
+
         gptme-util chats export my-conversation --safety-check
 
         gptme-util chats export my-conversation --safety-json
@@ -353,14 +516,25 @@ def chats_export(
         gptme-util chats export my-conversation --judge
     """
     _ensure_tools()
-    from ..util.export import export_chat_to_html, export_chat_to_markdown  # fmt: skip
+    from ..util.export import (
+        export_chat_to_html,
+        export_chat_to_jsonl,
+        export_chat_to_markdown,
+    )
 
     logdir = get_logs_dir() / id
     if not _is_valid_id(id) or not logdir.exists():
         click.echo(f"Chat '{id}' not found")
         raise SystemExit(1)
 
-    log = LogManager.load(logdir)
+    try:
+        from ..logmanager import LogManager
+
+        log = LogManager.load(logdir, lock=False)
+    except FileNotFoundError as exc:
+        raise click.ClickException(f"Chat '{id}' not found") from exc
+    except OSError as exc:
+        raise click.ClickException(f"Cannot read chat '{id}': {exc}") from exc
 
     if safety_check or safety_json or judge:
         import json as _json  # fmt: skip
@@ -377,13 +551,23 @@ def chats_export(
         if report.flags:
             click.echo(f"⚠  Safety flags: {', '.join(report.flags)}")
 
-    ext = "html" if fmt == "html" else "md"
+    ext = "md" if fmt == "markdown" else fmt
     output_path = Path(output) if output else Path(f"{id}.{ext}")
 
-    if fmt == "html":
-        export_chat_to_html(id, log.log, output_path)
-    else:
-        export_chat_to_markdown(id, log.log, output_path)
+    try:
+        # The default JSONL filename can coincide with conversation.jsonl.
+        if output_path.exists() and output_path.samefile(log.logfile):
+            raise click.ClickException("Cannot overwrite the source conversation log")
+
+        if fmt == "jsonl":
+            export_chat_to_jsonl(log.log, output_path)
+        elif fmt == "html":
+            export_chat_to_html(id, log.log, output_path)
+        else:
+            export_chat_to_markdown(id, log.log, output_path)
+    except (OSError, RuntimeError) as exc:
+        # RuntimeError: the HTML export could not fetch its display assets.
+        raise click.ClickException(f"Export failed: {exc}") from exc
 
     click.echo(f"Exported conversation to {output_path}")
 
@@ -419,7 +603,7 @@ def chats_clean(max_messages: int, include_test: bool, delete: bool, json_output
         gptme-util chats clean --delete         # Delete empty conversations
         gptme-util chats clean --include-test   # Include test/eval conversations
     """
-    from ..logmanager import delete_conversation  # fmt: skip
+    from ..logmanager.cleanup import delete_empty_conversation
 
     _ensure_tools()
 
@@ -453,10 +637,12 @@ def chats_clean(max_messages: int, include_test: bool, delete: bool, json_output
         if delete:
             for r in results:
                 try:
-                    if delete_conversation(r["conversation"].id):
+                    if delete_empty_conversation(
+                        r["conversation"].id, max_messages=max_messages
+                    ):
                         deleted_count += 1
                         freed_bytes += r["size_bytes"]
-                except PermissionError as e:
+                except OSError as e:
                     click.echo(
                         f"Warning: could not delete {r['conversation'].id}: {e}",
                         err=True,
@@ -497,10 +683,10 @@ def chats_clean(max_messages: int, include_test: bool, delete: bool, json_output
         for r in results:
             conv_id = r["conversation"].id
             try:
-                if delete_conversation(conv_id):
+                if delete_empty_conversation(conv_id, max_messages=max_messages):
                     deleted += 1
                     freed_bytes += r["size_bytes"]
-            except PermissionError as e:
+            except OSError as e:
                 click.echo(f"Warning: could not delete {conv_id}: {e}", err=True)
 
         click.echo(
@@ -573,6 +759,10 @@ def chats_fork(id: str, at_turn: int, fork_name: str | None):
     Turn 0 keeps only pre-user messages (e.g. system prompt).
     Turn N includes through the Nth complete user+assistant exchange.
 
+    Saved tools, host allowlist and agent profile are retained (including empty
+    restrictions). The fork gets its own workspace and default model; agent
+    paths, environment, MCP configuration and confirmation overrides are not copied.
+
     Examples:
 
     \b
@@ -585,7 +775,9 @@ def chats_fork(id: str, at_turn: int, fork_name: str | None):
     """
     from datetime import datetime, timezone  # fmt: skip
 
+    from ..config.chat import ChatConfig  # fmt: skip
     from ..logmanager import conversation_name_error  # fmt: skip
+    from ..logmanager.fork import copy_logdir_tree, copy_messages_for_fork  # fmt: skip
     from ..logmanager.manager import Log  # fmt: skip
 
     if not _is_valid_id(id):
@@ -630,12 +822,34 @@ def chats_fork(id: str, at_turn: int, fork_name: str | None):
         ) from None
 
     try:
-        Log(sliced).write_jsonl(new_logdir / "conversation.jsonl")
-
+        # Copy only explicit policy, never the entire config (which may contain
+        # credentials, source workspace/agent paths or confirmation overrides).
+        source_config = ChatConfig()
+        source_config_path = source_logdir / "config.toml"
+        if source_config_path.is_symlink() and not source_config_path.exists():
+            raise click.ClickException("Cannot fork unreadable source config.toml")
+        if source_config_path.exists():
+            try:
+                source_config = ChatConfig.from_logdir(source_logdir)
+            except ValueError as e:
+                raise click.ClickException(
+                    f"Cannot fork unreadable source config.toml: {e}"
+                ) from e
+            if source_config._logdir is None or source_config._degraded:
+                raise click.ClickException("Cannot fork unreadable source config.toml")
+        ChatConfig(
+            _logdir=new_logdir,
+            workspace=(new_logdir / "workspace").resolve(),
+            tools=source_config.tools,
+            allow_hosts=source_config.allow_hosts,
+            agent_profile=source_config.agent_profile,
+        ).save()
         for subdir in ("files", "attachments"):
-            src = source_logdir / subdir
-            if src.exists():
-                shutil.copytree(src, new_logdir / subdir, symlinks=True)
+            copy_logdir_tree(source_logdir / subdir, new_logdir / subdir)
+        copied = copy_messages_for_fork(
+            sliced, source_logdir, new_logdir, files_already_copied=True
+        )
+        Log(copied).write_jsonl(new_logdir / "conversation.jsonl")
     except Exception:
         shutil.rmtree(new_logdir, ignore_errors=True)
         raise
@@ -657,7 +871,10 @@ def chats_stats(id: str | None, since: str | None, as_json: bool):
     """Show conversation statistics.
 
     Without an ID, displays overview of conversation history including counts,
-    date ranges, message totals, and activity breakdown.
+    date ranges, message totals, and activity breakdown. Model usage is attributed
+    to each originating model. A conversation counts once for each model it used,
+    so model counts can exceed the total conversation count. Legacy histories
+    without per-model usage fall back to the last model (or unknown).
 
     With an ID, shows detailed stats for one conversation including role counts,
     tool calls, token usage, and duration.

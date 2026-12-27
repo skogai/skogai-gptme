@@ -88,9 +88,19 @@ class TestToolStatus:
     def test_failed_value(self):
         assert ToolStatus.FAILED.value == "failed"
 
+    def test_denied_value(self):
+        assert ToolStatus.DENIED.value == "denied"
+
     def test_all_statuses_present(self):
         values = {s.value for s in ToolStatus}
-        assert values == {"pending", "executing", "completed", "skipped", "failed"}
+        assert values == {
+            "pending",
+            "executing",
+            "completed",
+            "skipped",
+            "failed",
+            "denied",
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +141,16 @@ class TestToolExecution:
             tool_id="t1", tooluse=make_tooluse(), auto_confirm=True
         )
         assert execution.auto_confirm is True
+
+    def test_default_max_tokens_is_none(self):
+        """max_tokens defaults to None when the originating step had no override."""
+        execution = ToolExecution(tool_id="t1", tooluse=make_tooluse())
+        assert execution.max_tokens is None
+
+    def test_max_tokens_stored(self):
+        """Request-scoped max_tokens is stored on the pending tool."""
+        execution = ToolExecution(tool_id="t1", tooluse=make_tooluse(), max_tokens=64)
+        assert execution.max_tokens == 64
 
     def test_tool_id_stored(self):
         """tool_id is stored correctly."""
@@ -290,17 +310,47 @@ class TestConversationSession:
         assert len(result) == 1
         assert result[0]["n"] == total - 1  # type: ignore[typeddict-item]
 
-    def test_trim_events_skipped_when_clients_connected(self):
-        """trim_events does not trim when clients are connected."""
+    def test_add_event_trims_with_clients_connected(self):
+        """An open client must not stop trimming (unbounded growth otherwise)."""
         session = SessionManager.create_session("conv-1")
         session.clients.add("client-1")
-        for i in range(session._MAX_EVENTS + 500):
-            session.events.append({"type": "ping", "n": i})  # type: ignore[arg-type]
+        total = 2 * session._MAX_EVENTS
+        for i in range(total):
+            SessionManager.add_event("conv-1", {"type": "ping", "n": i})  # type: ignore[arg-type]
 
-        session.trim_events()
-        # No trimming because a client is connected
-        assert len(session.events) == session._MAX_EVENTS + 500
-        assert session._events_offset == 0
+        assert len(session.events) <= session._MAX_EVENTS
+        assert session.events_count == total
+
+    def test_read_events_resumes_from_oldest_kept_after_trim(self):
+        session = SessionManager.create_session("conv-1")
+        total = session._MAX_EVENTS + 1
+        for i in range(total):
+            session.append_event({"type": "ping", "n": i})  # type: ignore[arg-type]
+
+        events, next_index = session.read_events(0)
+        assert events[0]["n"] == total - session._KEEP_EVENTS  # type: ignore[typeddict-item]
+        assert next_index == total
+        assert session.read_events(next_index) == ([], total)
+
+    def test_concurrent_append_and_trim_loses_no_events(self):
+        import threading
+
+        session = SessionManager.create_session("conv-1")
+        per_thread, n_threads = 5_000, 4
+
+        def _append(t: int) -> None:
+            for i in range(per_thread):
+                session.append_event({"type": "ping", "n": t * per_thread + i})  # type: ignore[arg-type]
+
+        threads = [
+            threading.Thread(target=_append, args=(t,)) for t in range(n_threads)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert session.events_count == per_thread * n_threads
 
     def test_trim_events_skipped_below_threshold(self):
         """trim_events does nothing when below _MAX_EVENTS."""
@@ -532,6 +582,36 @@ class TestSessionManagerAddEvent:
         assert session.events_count == session._MAX_EVENTS + 1
 
 
+class TestWaitForEvents:
+    """wait_for_events lets pollers wait without clearing the shared event_flag."""
+
+    def test_wakes_a_sleeping_waiter_before_its_timeout(self):
+        session = SessionManager.create_session("conv-1")
+        start = session.events_count
+        result: list[bool] = []
+        waiter = threading.Thread(
+            target=lambda: result.append(session.wait_for_events(start, timeout=10))
+        )
+        waiter.start()
+        # Give the waiter time to block, so the wake comes from notify_all()
+        # rather than from the predicate already being true.
+        waiter.join(timeout=0.2)
+        assert waiter.is_alive()
+        SessionManager.add_event("conv-1", {"type": "error", "error": "x"})
+        waiter.join(timeout=2)
+        assert not waiter.is_alive(), "waiter slept past the appended event"
+        assert result == [True]
+
+    def test_times_out_and_leaves_event_flag_alone(self):
+        session = SessionManager.create_session("conv-1")
+        session.event_flag.set()
+        assert not session.wait_for_events(session.events_count, timeout=0.05)
+        assert session.event_flag.is_set()
+        # An index already passed returns at once.
+        SessionManager.add_event("conv-1", {"type": "error", "error": "x"})
+        assert session.wait_for_events(0, timeout=0)
+
+
 class TestSessionManagerCleanInactive:
     """Tests for SessionManager.clean_inactive_sessions()."""
 
@@ -561,6 +641,64 @@ class TestSessionManagerCleanInactive:
         SessionManager.clean_inactive_sessions(max_age_minutes=60)
         # Still present because generating=True
         assert SessionManager.get_session(session.id) is not None
+
+    def test_does_not_remove_sessions_with_connected_clients(self):
+        """A session with an open SSE client is not evicted even when idle.
+
+        SSE ping frames do not update ``last_activity``, so a client that keeps
+        the stream open without sending events would otherwise be evicted after
+        the max age — dropping a live client.
+        """
+        from datetime import datetime, timedelta, timezone
+
+        session = SessionManager.create_session("conv-clients")
+        session.last_activity = datetime.now(tz=timezone.utc) - timedelta(minutes=120)
+        session.clients.add("client-1")
+
+        SessionManager.clean_inactive_sessions(max_age_minutes=60)
+
+        assert SessionManager.get_session(session.id) is not None
+
+    def test_removes_session_after_last_client_disconnects(self):
+        """Once the last client disconnects, an idle session becomes evictable."""
+        from datetime import datetime, timedelta, timezone
+
+        session = SessionManager.create_session("conv-clients")
+        session.last_activity = datetime.now(tz=timezone.utc) - timedelta(minutes=120)
+        session.clients.add("client-1")
+
+        # Connected during the first sweep: the client set alone keeps it.
+        SessionManager.clean_inactive_sessions(max_age_minutes=60)
+        assert SessionManager.get_session(session.id) is session
+
+        session.clients.discard("client-1")
+        SessionManager.clean_inactive_sessions(max_age_minutes=60)
+        assert SessionManager.get_session(session.id) is None
+
+    def test_attach_client_registers_on_live_session(self):
+        session = SessionManager.create_session("conv-attach")
+
+        attached = SessionManager.attach_client(session, "client-1")
+
+        assert attached is session
+        assert session.clients == {"client-1"}
+
+    def test_attach_client_replaces_evicted_session(self):
+        """Attaching to a session evicted after lookup yields a fresh, live one."""
+        from datetime import datetime, timedelta, timezone
+
+        session = SessionManager.create_session("conv-attach")
+        session.last_activity = datetime.now(tz=timezone.utc) - timedelta(minutes=120)
+        SessionManager.clean_inactive_sessions(max_age_minutes=60)
+        assert SessionManager.get_session(session.id) is None
+
+        attached = SessionManager.attach_client(session, "client-1")
+
+        assert attached is not session
+        assert attached.conversation_id == "conv-attach"
+        assert attached.clients == {"client-1"}
+        assert SessionManager.get_session(attached.id) is attached
+        assert attached.id in SessionManager._conversation_sessions["conv-attach"]
 
     def test_selective_cleanup(self):
         """Only old, non-generating sessions are removed; recent ones survive."""
@@ -636,6 +774,43 @@ class TestSessionManagerCleanInactive:
         assert SessionManager.get_session(session.id) is None
         # generating flag is reset to False before removal (the key invariant this test verifies)
         assert session.generating is False
+
+    def test_stuck_session_with_clients_resets_but_not_evicted(self):
+        """Stuck-generating sessions with connected clients have generating reset but stay alive."""
+        from datetime import datetime, timedelta, timezone
+
+        session = SessionManager.create_session("conv-stuck-with-client")
+        session.generating = True
+        session.generating_since = datetime.now(tz=timezone.utc) - timedelta(minutes=15)
+        session.last_activity = datetime.now(tz=timezone.utc)
+        session.clients.add("client-1")
+
+        SessionManager.clean_inactive_sessions(max_age_minutes=60)
+        # Session is NOT removed — a live SSE client is connected
+        assert SessionManager.get_session(session.id) is not None
+        # generating is reset so the session is no longer considered stuck
+        assert session.generating is False
+
+    def test_stuck_acp_session_with_clients_is_evicted_and_runtime_closed(self):
+        """A stuck ACP session is evicted even with clients, so the next /step
+        cannot overlap the still-running prompt on the old runtime."""
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import MagicMock, patch
+
+        session = SessionManager.create_session("conv-stuck-acp-client")
+        runtime = MagicMock()
+        session.acp_runtime = runtime
+        session.use_acp = True
+        session.generating = True
+        session.generating_since = datetime.now(tz=timezone.utc) - timedelta(minutes=15)
+        session.last_activity = datetime.now(tz=timezone.utc)
+        session.clients.add("client-1")
+
+        with patch("gptme.server.session_step.close_acp_runtime_bg") as close_bg:
+            SessionManager.clean_inactive_sessions(max_age_minutes=60)
+
+        assert SessionManager.get_session(session.id) is None
+        close_bg.assert_called_once_with(runtime)
 
     def test_atomic_cleanup_removes_multiple_sessions(self):
         """clean_inactive_sessions removes multiple stale sessions atomically."""
@@ -775,3 +950,88 @@ class TestSessionManagerThreadSafety:
             t.join(timeout=10)
 
         assert not errors, f"Thread errors: {errors}"
+
+
+class TestSessionHealthMonitorStartup:
+    """The session health monitor must start with the app, not only on ACP use."""
+
+    @pytest.mark.slow
+    def test_idle_cleanup_persists_session_end_metadata(self, monkeypatch, tmp_path):
+        """The actual monitor thread inherits the configured session-end hooks."""
+        import contextvars
+        import json
+        from datetime import datetime, timedelta
+
+        from gptme.hooks import init_hooks, trigger_hook
+        from gptme.logmanager import LogManager
+        from gptme.message import Message
+        from gptme.server import session_step
+        from gptme.tools.complete import SESSION_END_BLOCK_CLOSE, SESSION_END_BLOCK_OPEN
+
+        session_step.stop_session_health_monitor()
+        monkeypatch.setattr("gptme.server.session_models.trigger_hook", trigger_hook)
+        manager = LogManager(logdir=tmp_path / "conversation", lock=False)
+        manager.append(Message("user", "Finish the task"))
+        manager.append(Message("assistant", "Done"))
+        manager.append(
+            Message(
+                "system",
+                "Session stop accepted.",
+                ui_only=True,
+                metadata={"session_stop_outcome": "completed"},
+            )
+        )
+        manager.write(sync=True)
+        session = SessionManager.create_session(str(manager.logdir))
+        session.last_activity = datetime.now(session.last_activity.tzinfo) - timedelta(
+            hours=2
+        )
+        checked = threading.Event()
+        run_health_check = session_step._run_health_check
+
+        def check_once():
+            try:
+                run_health_check()
+            finally:
+                checked.set()
+
+        monkeypatch.setattr(session_step, "_run_health_check", check_once)
+
+        def start_with_hooks():
+            init_hooks(allowlist=["session_end_metadata"], server=True)
+            session_step.start_session_health_monitor(interval=1)
+
+        # Keep registration isolated from other tests, but start the real thread.
+        contextvars.Context().run(start_with_hooks)
+        try:
+            assert checked.wait(timeout=5), "health monitor did not run"
+        finally:
+            session_step.stop_session_health_monitor()
+
+        assert SessionManager.get_session(session.id) is None
+        reopened = LogManager.load(manager.logdir, lock=False)
+        blocks = [
+            msg
+            for msg in reopened.history_log.messages
+            if msg.content.startswith(SESSION_END_BLOCK_OPEN)
+        ]
+        assert len(blocks) == 1
+        payload = blocks[0].content[
+            len(SESSION_END_BLOCK_OPEN) : -len(SESSION_END_BLOCK_CLOSE)
+        ]
+        assert json.loads(payload)["outcome"] == "completed"
+
+    def test_create_app_starts_session_health_monitor(self):
+        """create_app() starts the session cleanup thread unconditionally."""
+        from gptme.server import session_step  # fmt: skip
+        from gptme.server.app import create_app  # fmt: skip
+
+        session_step.stop_session_health_monitor()
+        assert session_step._health_monitor_thread is None
+
+        create_app()
+        try:
+            assert session_step._health_monitor_thread is not None
+            assert session_step._health_monitor_thread.is_alive()
+        finally:
+            session_step.stop_session_health_monitor()

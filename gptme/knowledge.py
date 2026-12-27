@@ -6,9 +6,10 @@ Entries are stored as JSONL at ``~/.local/share/gptme/knowledge/entries.jsonl``
 so gptme-rag's ``KnowledgeEntrySource`` can index the same JSONL.
 
 Retrieval without gptme-rag uses keyword search over problem + resolution
-text. Matching entries are injected at session start (see
-``gptme.hooks.knowledge_inject``) when the initial prompt has enough
-signal to search.
+text. Legacy session injection is opt-in via
+an explicit ``knowledge_inject`` hook allowlist entry
+(see ``gptme.hooks.knowledge_inject``).
+Use the shared Markdown memory toolkit for new memories.
 
 Entry types
 -----------
@@ -94,7 +95,7 @@ def _exclusive_lock() -> Iterator[None]:
     try:
         import fcntl as _fcntl  # Unix only
 
-        with _thread_lock, lock_path.open("w") as lf:
+        with _thread_lock, lock_path.open("w", encoding="utf-8") as lf:
             _fcntl.flock(lf, _fcntl.LOCK_EX)
             try:
                 yield
@@ -146,7 +147,7 @@ def _load_entries() -> list[KnowledgeEntry]:
     # errors="replace" keeps a corrupted (non-UTF-8) store from crashing
     # list/search/save; invalid bytes become U+FFFD and those lines fail
     # json.loads and are skipped, matching the malformed-object policy.
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").split("\n"):
         line = line.strip()
         if line:
             try:

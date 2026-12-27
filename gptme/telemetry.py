@@ -30,6 +30,7 @@ from .util._telemetry import (
 from .util._telemetry import init_telemetry as _init
 from .util._telemetry import is_telemetry_enabled as _is_enabled
 from .util._telemetry import shutdown_telemetry as _shutdown
+from .util.install import get_extras_install_command
 
 # Re-export conversation context functions for use by other modules
 __all__ = [
@@ -51,6 +52,11 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+# Successful catalogs are cached by the provider. Failed requests are not;
+# avoid retrying them for every cost calculation after an endpoint timeout.
+_openrouter_pricing_retry_after = 0.0
+_OPENROUTER_PRICING_RETRY_SECONDS = 60.0
 
 # Type variable for generic function decoration
 F = TypeVar("F", bound=Callable[..., Any])
@@ -93,7 +99,8 @@ def init_telemetry(
         )
     except ImportError:
         logger.warning(
-            "Telemetry dependencies not available. Install with: pip install gptme[telemetry]"
+            "Telemetry dependencies not available. Install with: %s",
+            get_extras_install_command("telemetry"),
         )
 
 
@@ -273,10 +280,11 @@ def record_tool_call(
     if tool_format:
         attributes["tool_format"] = tool_format
     if error_type:
-        attributes["error_type"] = error_type
-    if error_message:
-        # Truncate long error messages
-        attributes["error_message"] = error_message[:200]
+        from .util._telemetry_privacy import error_type_label
+
+        attributes["error_type"] = error_type_label(error_type)
+    # Freeform messages never belong in metric labels, even with trace opt-in:
+    # each distinct message would create a new time series.
 
     tool_counter.add(1, attributes)
 
@@ -363,34 +371,74 @@ def _calculate_llm_cost(
     cache_read_tokens: int | None = None,
 ) -> float:
     """Calculate the cost of an LLM request."""
-    from .llm.models import get_model  # lazy — breaks telemetry → llm circular dep
+    from .llm.models import (  # lazy — breaks telemetry → llm circular dep
+        PROVIDER_ALIASES,
+        PROVIDERS,
+        get_model,
+    )
 
-    lookup_model = model if "/" in model else f"{provider}/{model}"
+    # ``model`` may already carry a routing prefix (e.g.
+    # "openrouter/z-ai/glm-5.3-flash", where ``provider`` is the underlying
+    # vendor "z-ai") or be a bare catalog id ("z-ai/glm-5.3-flash" with
+    # ``provider`` "openrouter"). Only add the provider prefix when the model
+    # does not already start with a known provider namespace.
+    model_prefix = model.split("/", 1)[0] if "/" in model else ""
+    if (
+        model_prefix == provider
+        or model_prefix in PROVIDERS
+        or model_prefix in PROVIDER_ALIASES
+    ):
+        lookup_model = model
+    else:
+        lookup_model = f"{provider}/{model}"
     meta = get_model(lookup_model)
-    if not (meta and input_tokens and output_tokens):
+    if meta is None:
         return 0.0
 
     if meta.pricing_type == "subscription":
         return 0.0
 
-    price_in = (meta.price_input or 0.0) / 1e6
-    price_out = (meta.price_output or 0.0) / 1e6
-    cost = input_tokens * price_in + output_tokens * price_out
+    global _openrouter_pricing_retry_after
+    if (
+        meta.provider == "openrouter"
+        and time.monotonic() >= _openrouter_pricing_retry_after
+    ):
+        # Static metadata deliberately wins in get_model() for capabilities and
+        # startup performance. Cost accounting needs the cached catalog prices,
+        # including tiers, even when that lookup returned a static model.
+        from .llm import get_available_models
 
-    # Cache pricing per provider
+        catalog_id = meta.model.split("@", 1)[0]
+        try:
+            catalog = get_available_models("openrouter")
+            meta = next((m for m in catalog if m.model == catalog_id), meta)
+        except Exception as exc:
+            _openrouter_pricing_retry_after = (
+                time.monotonic() + _OPENROUTER_PRICING_RETRY_SECONDS
+            )
+            logger.debug("OpenRouter pricing unavailable for %s: %s", catalog_id, exc)
+
+    # Long-context tiers key off the whole prompt, cached tokens included.
+    prompt_tokens = (
+        (input_tokens or 0) + (cache_creation_tokens or 0) + (cache_read_tokens or 0)
+    )
+    tier_input, tier_output, tier_cache_read = meta.effective_prices(prompt_tokens)
+    price_in = (tier_input or 0.0) / 1e6
+    price_out = (tier_output or 0.0) / 1e6
+    cost = (input_tokens or 0) * price_in + (output_tokens or 0) * price_out
+
+    # Default to half-price reads for priced models, including custom providers.
+    price_cache_read = 0.5 * price_in
     caching_cost = 0.0
-    if provider == "anthropic":
+    if meta.provider == "anthropic":
         # anthropic charges 1.25x for cache writes + 0.1x for cache reads
-        # cache reads use input pricing (cached input tokens being read)
         price_cache_read = 0.1 * price_in
-        price_cache_write = 1.25 * price_in
-        cost_cache_read = price_cache_read * (cache_read_tokens or 0)
-        cost_cache_write = price_cache_write * (cache_creation_tokens or 0)
-        caching_cost = cost_cache_read + cost_cache_write
-    elif provider == "openai":
-        # openai charges 0.5x for cache reads (based on input pricing)
-        price_cache_read = 0.5 * price_in
-        caching_cost = price_cache_read * (cache_read_tokens or 0)
+        caching_cost = 1.25 * price_in * (cache_creation_tokens or 0)
+
+    # Zero is a known free cache read, not an absent catalog/model rate.
+    if tier_cache_read is not None:
+        price_cache_read = tier_cache_read / 1e6
+    caching_cost += price_cache_read * (cache_read_tokens or 0)
 
     return cost + caching_cost
 
@@ -404,8 +452,12 @@ def record_llm_request(
     cache_creation_tokens: int | None = None,
     cache_read_tokens: int | None = None,
     total_tokens: int | None = None,
+    cost: float | None = None,
 ) -> None:
     """Record LLM API request metrics with optional token usage.
+
+    ``cost`` is a provider-billed amount; when omitted it is estimated from
+    the model catalog.
 
     Creates a span with cost and cache metrics for Jaeger analysis,
     and records metrics for Prometheus/Grafana dashboards.
@@ -435,18 +487,20 @@ def record_llm_request(
     if total_tokens:
         diff_pct = abs(total_tokens - (total_in + total_out)) / total_tokens
         if diff_pct > 0.01:  # Suppress if <1% discrepancy (normal for providers)
-            logger.warning(
+            # For developers: a provider reports usage in a way we don't handle.
+            logger.debug(
                 f"Total tokens {total_tokens} ({diff_pct:.1%} diff) does not match sum of parts {total_in + total_out}, this is an implementation issue."
             )
 
-    cost = _calculate_llm_cost(
-        provider=provider,
-        model=model,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cache_creation_tokens=cache_creation_tokens,
-        cache_read_tokens=cache_read_tokens,
-    )
+    if cost is None:
+        cost = _calculate_llm_cost(
+            provider=provider,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            cache_read_tokens=cache_read_tokens,
+        )
     logger.debug(f"LLM request cost: ${cost:.6f}")
 
     # Record to CostTracker for session-level aggregation
@@ -522,21 +576,12 @@ def record_llm_request(
         "success": str(success).lower(),
     }
 
-    # Add token counts as attributes if provided
-    if input_tokens is not None:
-        attributes["input_tokens"] = str(input_tokens)
-    if output_tokens is not None:
-        attributes["output_tokens"] = str(output_tokens)
-    if cache_creation_tokens is not None:
-        attributes["cache_creation_tokens"] = str(cache_creation_tokens)
-    if cache_read_tokens is not None:
-        attributes["cache_read_tokens"] = str(cache_read_tokens)
-    if total_tokens is not None:
-        attributes["total_tokens"] = str(total_tokens)
-    if cost > 0:
-        attributes["cost"] = f"{cost:.6f}"
-
+    # Token counts and cost are values, not dimensions: they go to counters below
+    # (labels with unbounded numeric values explode Prometheus series cardinality).
     llm_request_counter.add(1, attributes)
+
+    if cost > 0 and (cost_counter := telemetry_objects.get("llm_cost_counter")):
+        cost_counter.add(cost, {"provider": provider, "model": model})
 
     # Also record individual token metrics for existing dashboards/queries
     if input_tokens:

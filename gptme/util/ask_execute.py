@@ -13,9 +13,11 @@ from pathlib import Path
 from rich import print
 from rich.console import Console
 from rich.syntax import Syntax
+from rich.text import Text
 
 from ..message import Message
 from .clipboard import set_copytext
+from .terminal import show_terminal_controls
 
 console = Console(log_path=False)
 
@@ -24,6 +26,11 @@ def print_confirmation_help(copiable: bool, editable: bool, default: bool = True
     """Print help text for confirmation options.
 
     This is shared with cli_confirm_hook.
+
+    ``default`` mirrors ``ToolUse.confirmation_default``. A default-No
+    confirmation (e.g. repository-definition trust) needs an explicit decision:
+    the hook ignores Enter-as-yes and refuses ``a``/``a N`` for it, so the
+    auto-confirm choices are not advertised.
     """
     lines = [
         "Options:",
@@ -34,13 +41,22 @@ def print_confirmation_help(copiable: bool, editable: bool, default: bool = True
         lines.append(" c - copy the code to the clipboard")
     if editable:
         lines.append(" e - edit the code before executing")
-    lines.extend(
-        [
-            " auto - stop asking for the rest of the session",
-            " auto N - auto-confirm next N operations",
-            f"Default is '{'y' if default else 'n'}' if answer is empty.",
-        ]
-    )
+    if default:
+        lines.extend(
+            [
+                " a - stop asking for the rest of the session",
+                " a N - auto-confirm next N operations",
+                "Default is 'y' if answer is empty.",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "This needs an explicit decision: 'y' approves, 'n' declines.",
+                "Auto-confirm is not available here.",
+                "Default is 'n' if answer is empty.",
+            ]
+        )
     print("\n".join(lines))
 
 
@@ -56,14 +72,27 @@ def print_preview(
         header: Optional header to display above the preview
     """
     print()
-    print(f"[bold white]{header or 'Preview'}[/bold white]")
+    print(Text(header or "Preview", style="bold white"))
 
     if copy:
         set_copytext(code)
 
     # NOTE: we can set background_color="default" to remove background
-    print(Syntax(code.strip("\n"), lang))
+    # always wrapped: cropping would hide the end of what is being approved
+    # controls visible: they could move the cursor and rewrite what is shown
+    print(Syntax(show_terminal_controls(code.strip("\n")), lang, word_wrap=True))
     print()
+
+
+def _execution_error(e: Exception) -> Message:
+    """Result message for an exception caught inside execute_with_confirmation.
+
+    Carries the structured ``tool_status: "failed"`` signal so the server and
+    ACP report the tool call as failed rather than completed.
+    """
+    return Message(
+        "system", f"Error during execution: {e}", metadata={"tool_status": "failed"}
+    )
 
 
 def execute_with_confirmation(
@@ -96,6 +125,7 @@ def execute_with_confirmation(
         execute_fn: Function that performs the actual execution
         get_path_fn: Function to get the path from args/kwargs
         preview_fn: Optional function to prepare preview content
+        preview_header: Non-editable metadata displayed separately from content
         preview_lang: Language for syntax highlighting
         confirm_msg: Custom confirmation message
         allow_edit: Whether to allow editing the content
@@ -112,19 +142,22 @@ def execute_with_confirmation(
 
         # Prepare preview content
         preview_content = None
-        if preview_fn and content:
+        if preview_fn:
             preview_content = preview_fn(content, path)
 
         # Get confirmation via hook system.
         result = get_confirmation(
             preview=preview_content or content,
+            preview_header=preview_header,
             workspace=confirmation_workspace,
             default_confirm=True,
         )
 
         if result.action == ConfirmAction.SKIP:
             msg = result.message or "Operation aborted: user chose not to run."
-            yield Message("system", msg)
+            # Declined or blocked by a confirmation hook (e.g. a guardrail): the
+            # call did not run, which clients read from the structured status.
+            yield Message("system", msg, metadata={"tool_status": "denied"})
             return
 
         # Handle edited content from confirmation result.  An edit is a new
@@ -138,11 +171,14 @@ def execute_with_confirmation(
                 yield Message(
                     "system",
                     "Editing is not supported for this command; execution aborted.",
+                    metadata={"tool_status": "denied"},
                 )
                 return
             if not result.edited_content:
                 yield Message(
-                    "system", "Editing returned no content; execution aborted."
+                    "system",
+                    "Editing returned no content; execution aborted.",
+                    metadata={"tool_status": "denied"},
                 )
                 return
 
@@ -152,6 +188,7 @@ def execute_with_confirmation(
                 edited_preview = preview_fn(content, path) if preview_fn else None
                 edited_result = get_confirmation(
                     preview=edited_preview or content,
+                    preview_header=preview_header,
                     workspace=confirmation_workspace,
                     default_confirm=True,
                 )
@@ -160,7 +197,7 @@ def execute_with_confirmation(
                         edited_result.message
                         or "Edited content was not confirmed; execution aborted."
                     )
-                    yield Message("system", msg)
+                    yield Message("system", msg, metadata={"tool_status": "denied"})
                     return
 
         # Execute
@@ -173,7 +210,10 @@ def execute_with_confirmation(
         except Exception as e:
             if os.getenv("PYTEST_CURRENT_TEST") and not isinstance(e, ValueError):
                 raise
-            yield Message("system", f"Error during execution: {e}")
+            # Mark the result as failed: the exception is swallowed here, so
+            # ToolUse.execute never sees it and would otherwise report the call
+            # as completed (#5152).
+            yield _execution_error(e)
             return
 
         # Add edit notification if content was edited
@@ -183,4 +223,4 @@ def execute_with_confirmation(
     except Exception as e:
         if os.getenv("PYTEST_CURRENT_TEST") and not isinstance(e, ValueError):
             raise
-        yield Message("system", f"Error during execution: {e}")
+        yield _execution_error(e)

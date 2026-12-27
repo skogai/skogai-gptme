@@ -20,6 +20,30 @@ def _has_telemetry_deps():
     )
 
 
+def test_telemetry_import_with_blocked_optional_dependency() -> None:
+    """An import hook rejecting telemetry must behave like an absent extra."""
+    code = """
+import importlib.util
+from unittest.mock import patch
+
+with patch.object(importlib.util, "find_spec", side_effect=ModuleNotFoundError("opentelemetry")):
+    from gptme.util._telemetry import (
+        TELEMETRY_AVAILABLE, TELEMETRY_IMPORT_ERROR, init_telemetry, is_telemetry_enabled,
+    )
+
+assert not TELEMETRY_AVAILABLE
+assert TELEMETRY_IMPORT_ERROR == "opentelemetry packages not installed"
+init_telemetry()
+assert not is_telemetry_enabled()
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "GPTME_TELEMETRY_ENABLED": "true"},
+        check=True,
+        timeout=30,
+    )
+
+
 def test_telemetry_imports_lazy():
     """Importing gptme.telemetry must not eagerly import opentelemetry.
 
@@ -36,6 +60,167 @@ def test_telemetry_imports_lazy():
     subprocess.check_call([sys.executable, "-c", code])
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("content_setting", "context_override"),
+    [
+        (None, False),
+        ("", False),
+        ("false", False),
+        ("true", False),
+        ("TrUe", False),
+        ("false", True),
+    ],
+)
+def test_sdk_content_capture_policy(
+    content_setting: str | None, context_override: bool
+) -> None:
+    """Actual initialization preserves SDK metadata and requires content opt-in."""
+    for dependency in (
+        "opentelemetry.exporter.otlp.proto.http.trace_exporter",
+        "opentelemetry.instrumentation.flask",
+        "opentelemetry.instrumentation.requests",
+        "opentelemetry.instrumentation.openai",
+        "opentelemetry.instrumentation.anthropic",
+        "opentelemetry.instrumentation.threading",
+    ):
+        pytest.importorskip(dependency)
+    code = """
+import json
+import os
+from unittest.mock import patch
+
+import httpx
+import httpx2
+from anthropic import Anthropic
+from openai import OpenAI
+from opentelemetry import context
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from gptme.util._telemetry import init_telemetry, is_telemetry_enabled, shutdown_telemetry
+
+prompt = "SYNTHETIC_PRIVATE_PROMPT"
+completion = "SYNTHETIC_PRIVATE_COMPLETION"
+exporter = InMemorySpanExporter()
+reader = InMemoryMetricReader()
+requests = []
+
+def respond(request):
+    assert request.url.host == "synthetic.invalid"
+    assert prompt in request.content.decode()
+    requests.append(request.url.path)
+    if request.url.path.endswith("/chat/completions"):
+        body = {
+            "id": "chatcmpl-synthetic", "object": "chat.completion", "created": 1,
+            "model": "synthetic-model",
+            "choices": [{"index": 0, "message": {
+                "role": "assistant", "content": completion}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+        }
+    else:
+        assert request.url.path.endswith("/messages")
+        body = {
+            "id": "msg-synthetic", "type": "message", "role": "assistant",
+            "model": "synthetic-model", "stop_reason": "end_turn", "stop_sequence": None,
+            "content": [{"type": "text", "text": completion}],
+            "usage": {"input_tokens": 10, "output_tokens": 2},
+        }
+    transport = httpx2 if isinstance(request, httpx2.Request) else httpx
+    return transport.Response(200, json=body)
+
+# Replace only the export boundary, keeping gptme's providers and SDK setup real.
+# Any accidental provider/collector traffic fails even during shutdown.
+with (
+    patch("socket.socket.connect", side_effect=AssertionError("Unexpected network")) as connect,
+    patch("gptme.util._telemetry_privacy.ErrorSafeOTLPSpanExporter",
+          return_value=exporter),
+    patch("opentelemetry.sdk.trace.export.BatchSpanProcessor",
+          side_effect=lambda exporter, **kwargs: SimpleSpanProcessor(exporter)),
+    patch("opentelemetry.exporter.otlp.proto.http.metric_exporter.OTLPMetricExporter"),
+    patch("opentelemetry.sdk.metrics.export.PeriodicExportingMetricReader",
+          return_value=reader),
+):
+    init_telemetry(enable_flask_instrumentation=False, enable_requests_instrumentation=False)
+    assert is_telemetry_enabled(), "Initialization failed"
+    assert os.environ["TRACELOOP_TRACE_CONTENT"] == os.environ["TEST_EXPECT_SETTING"]
+    override = os.environ["TEST_CONTEXT_OVERRIDE"] == "true"
+    token = context.attach(context.set_value("override_enable_content_tracing", override))
+    try:
+        for sdk in (OpenAI, Anthropic):
+            exporter.clear()
+            transport = httpx if sdk is OpenAI else httpx2
+            with sdk(api_key="synthetic-not-a-key", base_url="https://synthetic.invalid/v1",
+                     max_retries=0,
+                     http_client=transport.Client(transport=transport.MockTransport(respond))) as client:
+                if sdk is OpenAI:
+                    response = client.chat.completions.create(
+                        model="synthetic-model", messages=[{"role": "user", "content": prompt}])
+                    assert response.choices[0].message.content == completion
+                else:
+                    response = client.messages.create(model="synthetic-model", max_tokens=20,
+                        messages=[{"role": "user", "content": prompt}])
+                    assert response.content[0].text == completion
+            spans = exporter.get_finished_spans()
+            assert len(spans) == 1, (sdk, [span.name for span in spans])
+            span = spans[0]
+            attrs = dict(span.attributes)
+            assert span.name == ("openai.chat" if sdk is OpenAI else "anthropic.chat")
+            assert attrs["gen_ai.request.model"] == "synthetic-model"
+            assert attrs["gen_ai.response.model"] == "synthetic-model"
+            assert attrs["gen_ai.usage.input_tokens"] == 10
+            assert attrs["gen_ai.usage.output_tokens"] == 2
+            captured = json.dumps({"attributes": attrs, "events": [
+                dict(event.attributes or {}) for event in span.events]})
+            expected = os.environ["TEST_EXPECT_CONTENT"] == "true"
+            assert (prompt in captured) == expected, (sdk, "prompt", captured)
+            assert (completion in captured) == expected, (sdk, "completion", captured)
+    finally:
+        context.detach(token)
+        shutdown_telemetry()
+    assert len(requests) == 2
+    connect.assert_not_called()
+"""
+    env = {**os.environ, "GPTME_TELEMETRY_ENABLED": "true"}
+    env.pop("TRACELOOP_TRACE_CONTENT", None)
+    if content_setting is not None:
+        env["TRACELOOP_TRACE_CONTENT"] = content_setting
+    env["TEST_EXPECT_SETTING"] = content_setting or "false"
+    env["TEST_CONTEXT_OVERRIDE"] = str(context_override).lower()
+    env["TEST_EXPECT_CONTENT"] = str(
+        context_override or (content_setting or "").lower() == "true"
+    ).lower()
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_disabled_telemetry_preserves_content_setting() -> None:
+    """Disabled initialization leaves SDK imports and content policy untouched."""
+    code = """
+import os
+import sys
+from gptme.util._telemetry import init_telemetry
+
+init_telemetry()
+assert "TRACELOOP_TRACE_CONTENT" not in os.environ
+assert not any(name == "opentelemetry" or name.startswith("opentelemetry.")
+               for name in sys.modules)
+"""
+    env = {**os.environ, "GPTME_TELEMETRY_ENABLED": "false"}
+    env.pop("TRACELOOP_TRACE_CONTENT", None)
+    subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=30)
+
+
+@pytest.mark.slow
 @pytest.mark.skipif(
     not _has_telemetry_deps(),
     reason="Requires telemetry dependencies (opentelemetry, prometheus_client)",
@@ -96,6 +281,7 @@ with (
     assert "Using OTLP" in result.stderr
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(
     not _has_telemetry_deps(),
     reason="Requires telemetry dependencies (opentelemetry, prometheus_client)",
@@ -188,6 +374,132 @@ def test_calculate_llm_cost_resolves_anthropic_short_alias():
 
     assert alias_cost > 0
     assert alias_cost == pytest.approx(dated_cost)
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected"), [("openai", 0.01), ("openai-subscription", 0.0)]
+)
+def test_gpt_6_1_sol_cached_input_cost(provider: str, expected: float) -> None:
+    """Sol cache reads cost $0.10/MTok on the API and zero extra on subscription."""
+    from gptme.telemetry import _calculate_llm_cost
+
+    assert _calculate_llm_cost(
+        provider, "gpt-6.1-sol", cache_read_tokens=100_000
+    ) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("model", ["claude-fable-5-1", "claude-fable-5-1-20260901"])
+def test_calculate_llm_cost_fable51_cache_read_price(model: str):
+    """Fable 5.1 reads cached input at $0.25/MTok, with unchanged writes."""
+    from gptme.telemetry import _calculate_llm_cost
+
+    assert _calculate_llm_cost(
+        provider="anthropic",
+        model=model,
+        input_tokens=1000,
+        output_tokens=100,
+        cache_creation_tokens=2000,
+        cache_read_tokens=3000,
+    ) == pytest.approx(0.010 + 0.005 + 0.025 + 0.00075)
+
+
+@pytest.mark.parametrize("output_tokens", [0, 100])
+def test_calculate_llm_cost_fully_cached_fable51(output_tokens: int):
+    """Zero uncached input or output does not make cache reads free."""
+    from gptme.telemetry import _calculate_llm_cost
+
+    assert _calculate_llm_cost(
+        provider="anthropic",
+        model="claude-fable-5-1",
+        input_tokens=0,
+        output_tokens=output_tokens,
+        cache_read_tokens=3000,
+    ) == pytest.approx(output_tokens * 50 / 1e6 + 0.00075)
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "expected"),
+    [
+        ("anthropic", "claude-fable-5", 0.043),
+        ("anthropic", "claude-haiku-4-5", 0.0043),
+        ("openrouter", "anthropic/claude-haiku-4-5", 0.0043),
+        ("openai", "gpt-4o", 0.00725),
+        ("anthropic", "openai/gpt-4o", 0.00725),
+    ],
+)
+def test_calculate_llm_cost_default_cache_prices(
+    provider: str, model: str, expected: float
+):
+    """Models without an override keep their provider's existing cache rates."""
+    from gptme.telemetry import _calculate_llm_cost
+
+    assert _calculate_llm_cost(
+        provider=provider,
+        model=model,
+        input_tokens=1000,
+        output_tokens=100,
+        cache_creation_tokens=2000,
+        cache_read_tokens=3000,
+    ) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("provider", ["sample", "myllm"])
+@pytest.mark.parametrize(
+    ("price_input", "price_cache_read", "expected"),
+    [(3.0, None, 0.15), (3.0, 0.0, 0.0), (3.0, 0.3, 0.03), (0.0, None, 0.0)],
+)
+def test_calculate_llm_cost_namespaced_provider_cache_default(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    price_input: float,
+    price_cache_read: float | None,
+    expected: float,
+) -> None:
+    """Priced providers share the cache fallback; explicit rates still win."""
+    from gptme.llm.models.types import ModelMeta
+    from gptme.telemetry import _calculate_llm_cost
+
+    meta = ModelMeta(
+        provider="unknown",
+        model=f"{provider}/priced-model",
+        context=128_000,
+        price_input=price_input,
+        price_cache_read=price_cache_read,
+    )
+
+    def get_model(name: str) -> ModelMeta:
+        assert name == meta.model
+        return meta
+
+    monkeypatch.setattr("gptme.llm.models.get_model", get_model)
+    assert _calculate_llm_cost(
+        provider=provider,
+        model="priced-model",
+        input_tokens=0,
+        cache_read_tokens=100_000,
+    ) == pytest.approx(expected)
+
+
+def test_calculate_llm_cost_subscription_with_cache_price(monkeypatch):
+    """An explicit cache rate must not add marginal cost to a subscription."""
+    from dataclasses import replace
+
+    from gptme.llm.models import get_model
+    from gptme.telemetry import _calculate_llm_cost
+
+    meta = replace(get_model("anthropic/claude-fable-5-1"), pricing_type="subscription")
+    monkeypatch.setattr("gptme.llm.models.get_model", lambda _: meta)
+    assert (
+        _calculate_llm_cost(
+            provider="anthropic",
+            model=meta.model,
+            input_tokens=1000,
+            output_tokens=100,
+            cache_creation_tokens=2000,
+            cache_read_tokens=3000,
+        )
+        == 0.0
+    )
 
 
 @pytest.mark.skipif(
@@ -430,3 +742,122 @@ def test_otlp_timeout_seconds_overflow_falls_back(monkeypatch):
 
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "inf")
     assert _otlp_timeout_seconds(default=10.0) == 10.0
+
+
+def test_record_llm_request_keeps_values_out_of_labels(monkeypatch):
+    """Token counts and cost must be counter values, not metric labels."""
+    from unittest.mock import MagicMock
+
+    from gptme import telemetry
+
+    request_counter, cost_counter, token_counter = (
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+    )
+    objects = {
+        "tracer": None,
+        "llm_request_counter": request_counter,
+        "llm_cost_counter": cost_counter,
+        "token_counter": token_counter,
+    }
+    monkeypatch.setattr(telemetry, "is_telemetry_enabled", lambda: True)
+    monkeypatch.setattr(telemetry, "get_telemetry_objects", lambda: objects)
+    monkeypatch.setattr(telemetry, "_calculate_llm_cost", lambda **_: 0.0123)
+
+    telemetry.record_llm_request(
+        "anthropic",
+        "claude-haiku-4-5",
+        input_tokens=1000,
+        output_tokens=100,
+        total_tokens=1100,
+    )
+
+    request_counter.add.assert_called_once_with(
+        1, {"provider": "anthropic", "model": "claude-haiku-4-5", "success": "true"}
+    )
+    cost_counter.add.assert_called_once_with(
+        0.0123, {"provider": "anthropic", "model": "claude-haiku-4-5"}
+    )
+    token_counter.add.assert_any_call(1000, {"token_type": "input"})
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not _has_telemetry_deps(),
+    reason="Requires telemetry dependencies (opentelemetry, prometheus_client)",
+)
+def test_llm_cost_exported_by_real_meter():
+    """init_telemetry registers gptme_llm_cost_usd and a real meter exports it.
+
+    Catches what the mock-counter test cannot: a missing registration, a wrong
+    metric name, or a lost fractional value.
+    """
+    pytest.importorskip("opentelemetry.exporter.otlp.proto.http.metric_exporter")
+    pytest.importorskip("opentelemetry.exporter.otlp.proto.http.trace_exporter")
+    code = """
+import json
+from unittest.mock import patch
+from opentelemetry import metrics
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+# Install our provider first; init_telemetry's later set_meter_provider is
+# ignored by OpenTelemetry, so its instruments land on this in-memory reader.
+reader = InMemoryMetricReader()
+metrics.set_meter_provider(MeterProvider(metric_readers=[reader]))
+
+from gptme import telemetry
+from gptme.util._telemetry import init_telemetry, shutdown_telemetry
+
+with (
+    patch("opentelemetry.exporter.otlp.proto.http.trace_exporter.OTLPSpanExporter.export"),
+    patch("opentelemetry.exporter.otlp.proto.http.metric_exporter.OTLPMetricExporter.export"),
+    patch.object(telemetry, "_calculate_llm_cost", lambda **_: 0.0123),
+):
+    init_telemetry(
+        enable_flask_instrumentation=False,
+        enable_requests_instrumentation=False,
+        enable_openai_instrumentation=False,
+        enable_anthropic_instrumentation=False,
+        interactive=False,
+    )
+    telemetry.record_llm_request(
+        "anthropic", "claude-haiku-4-5", input_tokens=1000, output_tokens=100
+    )
+    points = {}
+    for rm in reader.get_metrics_data().resource_metrics:
+        for sm in rm.scope_metrics:
+            for m in sm.metrics:
+                points[m.name] = [
+                    (dict(p.attributes), p.value) for p in m.data.data_points
+                ]
+    print(json.dumps(points))
+    shutdown_telemetry()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        env={
+            **os.environ,
+            "GPTME_TELEMETRY_ENABLED": "true",
+            "OTLP_ENDPOINT": "http://localhost:4318",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    points = json.loads(result.stdout.strip().splitlines()[-1])
+    assert points["gptme_llm_cost_usd"] == [
+        [{"provider": "anthropic", "model": "claude-haiku-4-5"}, 0.0123]
+    ]
+    # the request counter carries no token/cost labels
+    [[labels, value]] = points["gptme_llm_requests"]
+    assert labels == {
+        "provider": "anthropic",
+        "model": "claude-haiku-4-5",
+        "success": "true",
+    }
+    assert value == 1

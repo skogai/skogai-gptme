@@ -17,10 +17,13 @@ from gptme.logmanager import (
     LogManager,
     check_for_modifications,
     conversation_name_error,
+    eventlog,
 )
 from gptme.logmanager.manager import (
     _active_prompt_generation,
+    _is_backup_branch,
     _merge_consecutive_messages,
+    prepare_messages,
 )
 from gptme.message import Message
 from gptme.tools import init_tools
@@ -100,6 +103,25 @@ def test_active_prompt_generation_keeps_only_newest_replacement():
     result = _active_prompt_generation([generation_one, user, generation_two])
 
     assert result == [generation_two, user]
+
+
+def test_active_prompt_generation_reorder_can_create_adjacent_same_role():
+    """A single generation between two user turns is pulled to the front
+    without dropping a message, so the users become adjacent at the same
+    length. prepare_messages must still merge — a len-change guard would skip.
+    """
+    gen = Message(
+        "system",
+        "prompt",
+        pinned=True,
+        hide=True,
+        metadata={"prompt_generation": "one"},
+    )
+    user1 = Message("user", "first")
+    user2 = Message("user", "second")
+    result = _active_prompt_generation([user1, gen, user2])
+    assert [m.role for m in result] == ["system", "user", "user"]
+    assert len(result) == 3
 
 
 def test_load_snapshots_initial_message_files(tmp_path: Path):
@@ -418,28 +440,6 @@ def test_check_for_modifications_skips_system_messages():
     assert check_for_modifications(log) is True
 
 
-def test_check_for_modifications_prevents_precommit_rerun_loop():
-    """Test that only the LAST assistant message is checked to prevent infinite loops.
-
-    When the agent responds to a pre-commit failure with text (no file modifications),
-    check_for_modifications must return False to avoid re-triggering pre-commit.
-    The original save is still visible in the log but should NOT cause a re-run.
-    """
-    log = Log(
-        messages=[
-            Message("user", "Create a file"),
-            Message(
-                "assistant",
-                "Here it is.\n```save test.py\nprint('hello')\n```",
-            ),
-            Message("system", "Saved to test.py"),
-            Message("system", "Pre-commit failed: E501 line too long"),
-            Message("assistant", "I see the issue, let me fix the line length..."),
-        ]
-    )
-    assert check_for_modifications(log) is False
-
-
 def test_view_write_preserves_main_history(tmp_path: Path, monkeypatch):
     """Regression test: writing while on a compacted view must preserve the full
     main branch in conversation.jsonl, not overwrite it with compacted content."""
@@ -495,10 +495,11 @@ def test_view_on_non_main_branch_persists_each_destination(tmp_path: Path, monke
     main = Log.read_jsonl(logdir / "conversation.jsonl")
     branch = Log.read_jsonl(logdir / "branches" / "dev.jsonl")
     view = Log.read_jsonl(logdir / "views" / "compacted-001.jsonl")
-    assert [message.content for message in main] == ["main history", "view message"]
+    assert [message.content for message in main] == ["main history"]
     assert [message.content for message in branch] == [
         "main history",
         "branch history",
+        "view message",
     ]
     assert [message.content for message in view] == ["summary", "view message"]
 
@@ -554,6 +555,95 @@ def test_view_undo_works_on_view():
     assert len(mgr._branches["main"]) == 2  # hello + hi
 
 
+def test_active_view_survives_reload(tmp_path: Path, monkeypatch):
+    """switch_view must persist so a new LogManager.load() keeps the compacted log."""
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
+    logdir = tmp_path / "logs" / "test-conv"
+    manager = LogManager(logdir=logdir)
+    manager.append(Message("user", "full history one"))
+    manager.append(Message("assistant", "full history two"))
+    manager.create_view("compacted-001", Log([Message("system", "summary")]))
+    manager.switch_view("compacted-001")
+
+    reloaded = LogManager.load(logdir, lock=False)
+    assert reloaded.current_view == "compacted-001"
+    assert [m.content for m in reloaded.log] == ["summary"]
+    assert [m.content for m in reloaded.master_log] == [
+        "full history one",
+        "full history two",
+    ]
+
+    reloaded.switch_to_master()
+    restored = LogManager.load(logdir, lock=False)
+    assert restored.current_view is None
+    assert [m.content for m in restored.log] == [
+        "full history one",
+        "full history two",
+    ]
+
+
+def test_active_view_does_not_override_non_main_branch(tmp_path: Path, monkeypatch):
+    """Loading a non-main branch must not restore the compacted main view."""
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
+    logdir = tmp_path / "logs" / "test-conv-branch"
+    manager = LogManager(logdir=logdir, lock=False)
+    manager.append(Message("user", "main one"))
+    manager.append(Message("assistant", "main two"))
+    manager.branch("feature")
+    manager.append(Message("user", "feature only"))
+    manager.branch("main")
+    manager.create_view("compacted-001", Log([Message("system", "summary")]))
+    manager.switch_view("compacted-001")
+
+    reloaded = LogManager.load(logdir, branch="feature", lock=False)
+    assert reloaded.current_view is None
+    assert reloaded.current_branch == "feature"
+    assert [m.content for m in reloaded.log] == [
+        "main one",
+        "main two",
+        "feature only",
+    ]
+
+    reloaded.append(Message("assistant", "feature reply"))
+    assert [m.content for m in reloaded.log] == [
+        "main one",
+        "main two",
+        "feature only",
+        "feature reply",
+    ]
+
+    main_reloaded = LogManager.load(logdir, lock=False)
+    assert main_reloaded.current_view == "compacted-001"
+    assert [m.content for m in main_reloaded.log] == ["summary"]
+    assert [m.content for m in main_reloaded.master_log] == [
+        "main one",
+        "main two",
+    ]
+
+
+def test_non_main_view_does_not_replace_persisted_main_view(
+    tmp_path: Path, monkeypatch
+):
+    """A feature-branch view must not become the active main-branch view."""
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
+    logdir = tmp_path / "logs" / "test-conv-branch-marker"
+    manager = LogManager(logdir=logdir, lock=False)
+    manager.append(Message("user", "main history"))
+    manager.branch("feature")
+    manager.append(Message("user", "feature history"))
+    manager.branch("main")
+    manager.create_view("main-view", Log([Message("system", "main summary")]))
+    manager.switch_view("main-view")
+
+    feature = LogManager.load(logdir, branch="feature", lock=False)
+    feature.create_view("feature-view", Log([Message("system", "feature summary")]))
+    feature.switch_view("feature-view")
+
+    main_reloaded = LogManager.load(logdir, lock=False)
+    assert main_reloaded.current_view == "main-view"
+    assert [message.content for message in main_reloaded.log] == ["main summary"]
+
+
 def test_undo_more_than_log_length():
     """Regression: undo(n) where n > len(log) should not crash."""
     log = LogManager()
@@ -572,22 +662,27 @@ def test_undo_on_empty_log():
     assert len(log.log) == 0
 
 
-def test_undo_early_return_persists_to_disk(tmp_path: Path, monkeypatch):
-    """Regression: undo() must persist when early-return path fires (log only had /undo command)."""
+def test_undo_lone_command_message_persists_to_disk(tmp_path: Path, monkeypatch):
+    """Undoing a log whose only message is a command line removes it on disk.
+
+    A trailing '/undo' line is an ordinary message to undo(); undoing again on
+    the now-empty log takes the "Nothing to undo" early return and must keep
+    the (empty) log persisted.
+    """
     monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
-    logdir = tmp_path / "logs" / "test-undo-early-return"
+    logdir = tmp_path / "logs" / "test-undo-lone-command"
     log = LogManager(logdir=logdir)
-    # A log whose only content is an /undo command message
     log.append(Message("user", "/undo"))
     assert len(log.log) == 1
 
-    # undo() strips the /undo msg, sees empty log, and takes the early-return path
     log.undo(quiet=True)
     assert len(log.log) == 0
+    assert len(LogManager.load(logdir).log) == 0
 
-    # Reload from disk — the strip must survive
-    reloaded = LogManager.load(logdir)
-    assert len(reloaded.log) == 0
+    # Empty log: early-return path
+    log.undo(quiet=True)
+    assert len(log.log) == 0
+    assert len(LogManager.load(logdir).log) == 0
 
 
 def test_undo_persists_to_disk(tmp_path: Path, monkeypatch):
@@ -672,6 +767,106 @@ def test_merge_consecutive_preserves_prompt_cache_boundary():
     ]
 
     assert _merge_consecutive_messages(msgs) == msgs
+
+
+def test_merge_consecutive_does_not_merge_distinct_prompt_generations():
+    """Concat keeps the first message's metadata, so gluing generations would
+    send stale + current instructions under the earlier generation marker."""
+    msgs = [
+        Message(
+            "system",
+            "old prompt",
+            pinned=True,
+            metadata={"prompt_generation": "one"},
+        ),
+        Message(
+            "system",
+            "new prompt",
+            pinned=True,
+            metadata={"prompt_generation": "two"},
+        ),
+    ]
+    result = _merge_consecutive_messages(msgs)
+    assert len(result) == 2
+    assert result[0].content == "old prompt"
+    assert result[1].content == "new prompt"
+
+
+def test_prepare_messages_selects_generation_before_merging_across_ui_only():
+    """A ui_only status between two prompt generations must not glue them.
+
+    Filter → merge → select-generation would concatenate both prompts while
+    keeping the older generation marker, so the provider would receive stale
+    instructions. Select the active generation first.
+    """
+    gen1 = Message(
+        "system",
+        "old prompt",
+        pinned=True,
+        hide=True,
+        metadata={"prompt_generation": "one"},
+    )
+    status = Message("system", "🔄 Auto-compacted conversation", ui_only=True)
+    gen2 = Message(
+        "system",
+        "new prompt",
+        pinned=True,
+        hide=True,
+        metadata={"prompt_generation": "two"},
+    )
+    user = Message("user", "hello")
+    assistant = Message("assistant", "hi")
+
+    prepared = prepare_messages([gen1, status, gen2, user, assistant])
+    contents = "\n".join(m.content for m in prepared)
+
+    assert "old prompt" not in contents
+    assert "new prompt" in contents
+    assert "Auto-compacted" not in contents
+    assert all(not m.ui_only for m in prepared)
+
+
+def test_prepare_messages_still_merges_same_role_turns_split_by_ui_only():
+    """Dropping a ui_only separator must not leave consecutive same-role turns."""
+    prepared = prepare_messages(
+        [
+            Message("user", "first"),
+            Message("system", "status", ui_only=True),
+            Message("user", "second"),
+            Message("assistant", "ok"),
+        ]
+    )
+    users = [m for m in prepared if m.role == "user"]
+    assert len(users) == 1
+    assert "first" in users[0].content
+    assert "second" in users[0].content
+
+
+def test_prepare_messages_merges_same_role_after_generation_reorder():
+    """A single generation between two user turns reorders without a length
+    change ([user, gen, user2] → [gen, user, user2] is 3→3). The early merge
+    must still run so the provider sees one user turn, not two consecutive.
+    """
+    gen = Message(
+        "system",
+        "prompt",
+        pinned=True,
+        hide=True,
+        metadata={"prompt_generation": "one"},
+    )
+    prepared = prepare_messages(
+        [
+            Message("user", "first"),
+            gen,
+            Message("user", "second"),
+            Message("assistant", "ok"),
+        ]
+    )
+    users = [m for m in prepared if m.role == "user"]
+    assert len(users) == 1
+    assert "first" in users[0].content
+    assert "second" in users[0].content
+    assert "prompt" in "\n".join(m.content for m in prepared)
 
 
 def test_read_jsonl_unknown_field(tmp_path):
@@ -908,7 +1103,11 @@ def test_read_jsonl_with_partial_tail_rewrites_before_append(tmp_path: Path):
     with _record_open_calls() as calls:
         log.write_jsonl(jsonl_file, append=True)
 
-    assert calls[0]["mode"] == "w"
+    # The unreadable partial tail goes to the sidecar first (gptme/gptme#5987),
+    # then the transcript is rewritten rather than appended to.
+    assert [call["mode"] for call in calls[:2]] == ["a+b", "w"]
+    sidecar = tmp_path / "conversation.jsonl.skipped"
+    assert sidecar.read_bytes() == b'{"role":"assistant","content":"partial\n'
     assert [message.content for message in Log.read_jsonl(jsonl_file)] == [
         "first",
         "second",
@@ -1170,3 +1369,624 @@ def test_read_jsonl_uses_explicit_utf8_encoding(tmp_path: Path):
     assert calls[0]["encoding"] == "utf-8", (
         f"read_jsonl must pass encoding='utf-8', got encoding={calls[0]['encoding']!r}"
     )
+
+
+def test_history_log_ignores_the_active_view(tmp_path: Path):
+    """``history_log`` must not return the compacted view ``log`` returns.
+
+    Compaction replaces the active view with a summary plus a retained tail, so
+    messages it summarised disappear from ``log``. Consumers that must not lose
+    pre-compaction state (the policy-block budget counts ``[policy-block]``
+    markers) read ``history_log`` instead.
+    """
+    from gptme.message import Message
+
+    manager = LogManager([Message("user", "original question")], logdir=tmp_path)
+    manager._views["compacted-001"] = Log([Message("system", "summary")])
+    manager.current_view = "compacted-001"
+
+    assert [m.content for m in manager.log.messages] == ["summary"]
+    assert [m.content for m in manager.history_log.messages] == ["original question"]
+
+
+def test_history_log_reads_branch_lossless_archive(tmp_path: Path):
+    """A branch created from a compacted view must still expose inherited history.
+
+    ``branch()`` stores the view as the new branch log and the pre-compaction
+    transcript in ``_branch_lossless_logs``. ``history_log`` has to read that
+    archive (via ``full_log``); otherwise a later append on the branch hides
+    the inherited ``[policy-block]`` markers from the budget counter.
+    """
+    from gptme.message import Message
+
+    inherited = [
+        Message("user", "do the task"),
+        Message("system", "[policy-block] one"),
+        Message("system", "[policy-block] two"),
+        Message("system", "[policy-block] three"),
+        Message("system", "[policy-block] four"),
+        Message("system", "[policy-block] five"),
+    ]
+    manager = LogManager(inherited, logdir=tmp_path, lock=False)
+    manager._views["compacted-001"] = Log([Message("system", "summary")])
+    manager.current_view = "compacted-001"
+    manager.branch("dev")
+    extra = Message("system", "[policy-block] six")
+    manager.append(extra)
+
+    assert [m.content for m in manager.log.messages] == ["summary", extra.content]
+    assert [m.content for m in manager.history_log.messages] == [
+        *(m.content for m in inherited),
+        extra.content,
+    ]
+
+
+def test_write_jsonl_preserves_concurrent_appends(tmp_path: Path):
+    """A writer holding a stale snapshot must not drop newer appends.
+
+    The server step loads its ``LogManager`` before a long generation and then
+    appends its reply. A resume/A2A writer can append meanwhile. The stale
+    writer's append fallback must keep that message instead of rewriting the
+    transcript from its pre-generation copy.
+    """
+    jsonl_file = tmp_path / "conversation.jsonl"
+    stale = Log([Message("user", "prompt")]).write_jsonl(jsonl_file, append=True)
+
+    # Another writer appends while ``stale`` holds its pre-generation snapshot.
+    Log.read_jsonl(jsonl_file).append(Message("user", "resume")).write_jsonl(
+        jsonl_file, append=True
+    )
+
+    stale = stale.append(Message("assistant", "reply"))
+    stale = stale.write_jsonl(jsonl_file, append=True)
+
+    assert [m.content for m in Log.read_jsonl(jsonl_file)] == [
+        "prompt",
+        "resume",
+        "reply",
+    ]
+    # The in-memory log learns about the merged tail too, so the next write or
+    # append does not drop it or duplicate it. The resume stays where it was
+    # written, ahead of the reply, so the other writer's prefix still matches.
+    assert [m.content for m in stale.messages] == ["prompt", "resume", "reply"]
+    assert stale.persisted_messages == 3
+
+
+def test_second_manager_append_keeps_the_other_writers_message(tmp_path: Path):
+    """Turn-taking managers must not drop a message the other already saved.
+
+    Saving from a stale manager used to put its own new message before the
+    tail already on disk. That reordered the file, so the first manager's
+    next append no longer saw its persisted prefix and rewrote the transcript
+    without the other writer's message.
+    """
+    logdir = tmp_path / "conv"
+    LogManager(
+        [Message("system", "sys"), Message("user", "u1")],
+        logdir=logdir,
+        lock=False,
+    ).write()
+
+    first = LogManager.load(logdir, lock=False)
+    second = LogManager.load(logdir, lock=False)
+    first.append(Message("assistant", "a1"))
+    second.append(Message("user", "b1"))
+    first.append(Message("assistant", "a2"))
+
+    path = logdir / "conversation.jsonl"
+
+    def contents() -> list[str]:
+        return [json.loads(line)["content"] for line in path.read_text().splitlines()]
+
+    assert contents() == ["sys", "u1", "a1", "b1", "a2"]
+    # The second manager still holds the pre-a2 snapshot. Its next append
+    # must keep a2, which landed while that snapshot was current.
+    second.append(Message("user", "b2"))
+    assert contents() == ["sys", "u1", "a1", "b1", "a2", "b2"]
+
+
+def test_write_jsonl_rewrites_when_concurrent_writer_diverges(tmp_path: Path):
+    """A non-append change to the destination keeps the rewrite semantics."""
+    jsonl_file = tmp_path / "conversation.jsonl"
+    stale = Log([Message("user", "prompt"), Message("assistant", "old")]).write_jsonl(
+        jsonl_file, append=True
+    )
+
+    # Another writer truncated and replaced the history instead of extending it.
+    Log([Message("user", "rewritten")]).write_jsonl(jsonl_file)
+
+    stale = stale.append(Message("assistant", "reply"))
+    stale = stale.write_jsonl(jsonl_file, append=True)
+
+    assert [m.content for m in Log.read_jsonl(jsonl_file)] == [
+        "prompt",
+        "old",
+        "reply",
+    ]
+
+
+@pytest.mark.parametrize("replacement", ["invalid json\n", ""])
+def test_write_jsonl_rewrites_unreadable_concurrent_file(
+    tmp_path: Path, replacement: str
+):
+    """A corrupt or missing destination cannot supply a valid foreign tail."""
+    jsonl_file = tmp_path / "conversation.jsonl"
+    stale = Log([Message("user", "prompt")]).write_jsonl(jsonl_file, append=True)
+    if replacement:
+        # Make the corrupt file larger than the persisted snapshot so reading
+        # it, rather than the size check, rejects the purported append.
+        jsonl_file.write_text(replacement * jsonl_file.stat().st_size)
+    else:
+        jsonl_file.unlink()
+
+    stale.append(Message("assistant", "reply")).write_jsonl(jsonl_file, append=True)
+
+    assert [m.content for m in Log.read_jsonl(jsonl_file)] == ["prompt", "reply"]
+
+
+@pytest.mark.parametrize("with_tail", [False, True])
+def test_write_jsonl_rewrites_grown_non_append_history(tmp_path: Path, with_tail: bool):
+    """File growth alone does not make a replacement history a concurrent tail."""
+    jsonl_file = tmp_path / "conversation.jsonl"
+    stale = Log([Message("user", "prompt")]).write_jsonl(jsonl_file, append=True)
+    replacement = Log([Message("user", "a much longer replacement prompt")])
+    if with_tail:
+        replacement = replacement.append(Message("user", "foreign tail"))
+    replacement.write_jsonl(jsonl_file)
+    assert stale.persisted_size is not None
+    assert jsonl_file.stat().st_size > stale.persisted_size
+
+    stale.append(Message("assistant", "reply")).write_jsonl(jsonl_file, append=True)
+
+    assert [m.content for m in Log.read_jsonl(jsonl_file)] == ["prompt", "reply"]
+
+
+def test_write_jsonl_without_size_cursor_rewrites(tmp_path: Path):
+    """An unknown persisted size must not be treated as a validated snapshot."""
+    jsonl_file = tmp_path / "conversation.jsonl"
+    stale = Log([Message("user", "prompt")]).write_jsonl(jsonl_file, append=True)
+    Log.read_jsonl(jsonl_file).append(Message("user", "resume")).write_jsonl(
+        jsonl_file, append=True
+    )
+
+    stale = stale.replace(persisted_size=None).append(Message("assistant", "reply"))
+    stale.write_jsonl(jsonl_file, append=True)
+
+    assert [m.content for m in Log.read_jsonl(jsonl_file)] == ["prompt", "reply"]
+
+
+def test_append_event_without_explicit_message_uses_last_or_skips_empty(tmp_path: Path):
+    """Legacy event callers can omit the message, including for an empty log."""
+    from gptme.logmanager.eventlog import EVENT_MESSAGE_APPEND, recover_messages
+
+    manager = LogManager(logdir=tmp_path, lock=False)
+    manager._write_event_log(EVENT_MESSAGE_APPEND)
+    assert recover_messages(tmp_path) is None
+
+    manager.append(Message("user", "prompt"))
+    manager._write_event_log(EVENT_MESSAGE_APPEND)
+    assert _recovered_contents(tmp_path) == ["prompt", "prompt"]
+
+
+def test_write_jsonl_merge_keeps_in_place_edits(tmp_path: Path):
+    """Merging a concurrent tail must not resurrect pre-edit history."""
+    jsonl_file = tmp_path / "conversation.jsonl"
+    stale = Log([Message("user", "prompt"), Message("assistant", "first")]).write_jsonl(
+        jsonl_file, append=True
+    )
+    Log.read_jsonl(jsonl_file).append(Message("user", "resume")).write_jsonl(
+        jsonl_file, append=True
+    )
+
+    stale.messages[-1] = stale.messages[-1].replace(content="first (edited)")
+    stale = stale.write_jsonl(jsonl_file, append=True)
+
+    assert [m.content for m in Log.read_jsonl(jsonl_file)] == [
+        "prompt",
+        "first (edited)",
+        "resume",
+    ]
+
+
+def test_write_jsonl_retry_does_not_duplicate_own_saved_messages(tmp_path: Path):
+    """A write that landed but raised before updating the cursor must not double.
+
+    ``append`` can fail after a complete line was flushed, and a rewrite can
+    raise in ``sync_directory`` after ``os.replace`` succeeded. The caller keeps
+    its old ``persisted`` cursor, so the retry must recognize the on-disk tail as
+    its own messages instead of merging them back as a concurrent append.
+    """
+    jsonl_file = tmp_path / "conversation.jsonl"
+    stale = Log([Message("user", "prompt")]).write_jsonl(jsonl_file, append=True)
+    reply = Message("assistant", "reply", metadata={"model": "mock/model", "cost": 0.1})
+    stale = stale.append(reply)
+
+    # Simulate the write having landed while the caller's cursor stayed stale.
+    Log.read_jsonl(jsonl_file).append(reply).write_jsonl(jsonl_file, append=True)
+
+    stale = stale.write_jsonl(jsonl_file, append=True)
+
+    assert [m.content for m in Log.read_jsonl(jsonl_file)] == ["prompt", "reply"]
+
+    # A foreign append after our landed write must still be preserved.
+    Log.read_jsonl(jsonl_file).append(Message("user", "resume")).write_jsonl(
+        jsonl_file, append=True
+    )
+    stale = stale.write_jsonl(jsonl_file, append=True)
+    assert [m.content for m in Log.read_jsonl(jsonl_file)] == [
+        "prompt",
+        "reply",
+        "resume",
+    ]
+
+
+def test_write_jsonl_keeps_matching_message_from_another_writer(tmp_path: Path):
+    """Same role and content from two writers are still two messages."""
+    jsonl_file = tmp_path / "conversation.jsonl"
+    attachment = tmp_path / "notes.txt"
+    attachment.write_text("notes")
+    stale = Log([Message("user", "prompt")]).write_jsonl(jsonl_file, append=True)
+
+    other = Message("user", "continue", files=[attachment])
+    Log.read_jsonl(jsonl_file).append(other).write_jsonl(jsonl_file, append=True)
+
+    stale = stale.append(Message("user", "continue"))
+    stale.write_jsonl(jsonl_file, append=True)
+
+    saved = Log.read_jsonl(jsonl_file).messages
+    assert [m.content for m in saved] == ["prompt", "continue", "continue"]
+    # The copy already on disk stays ahead of ours. It carries the attachment.
+    assert saved[1].files == [attachment.resolve()]
+    assert saved[1].timestamp == other.timestamp
+    assert not saved[-1].files
+
+
+def _recovered_contents(logdir: Path) -> list[str]:
+    from gptme.logmanager.eventlog import recover_messages
+
+    recovered = recover_messages(logdir)
+    assert recovered is not None
+    return [message["content"] for message in recovered]
+
+
+def test_event_replay_matches_transcript_after_a_merged_append(tmp_path: Path):
+    """Recovery must reproduce the order a concurrent-tail merge wrote."""
+    manager = LogManager(logdir=tmp_path, lock=False)
+    manager.append(Message("user", "prompt"))
+
+    # A resume/A2A-style writer appends while this manager holds its snapshot.
+    LogManager.load(tmp_path, lock=False).append(Message("user", "resume"))
+
+    manager.append(Message("assistant", "reply"))
+    manager.append(Message("system", "after"))
+
+    expected = ["prompt", "resume", "reply", "after"]
+    transcript = Log.read_jsonl(tmp_path / "conversation.jsonl")
+    assert [m.content for m in transcript] == expected
+    assert _recovered_contents(tmp_path) == expected
+
+
+def test_revise_updates_view_branch_and_disk_without_backup(
+    tmp_path: Path, monkeypatch
+):
+    """A revised voice turn reaches the full history, not only the active view,
+    and does not leave an edit backup branch behind."""
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
+    logdir = tmp_path / "logs" / "test-conv"
+    manager = LogManager(logdir=logdir)
+    manager.append(Message("user", "early"))
+    turn = Message("user", "Hello", metadata={"voice_call": {"turn_id": "t0"}})
+    manager.append(turn)
+    manager.create_view("compacted-001", Log([Message("system", "summary"), turn]))
+    manager.switch_view("compacted-001")
+
+    def is_t0(msg: Message) -> bool:
+        return (msg.metadata or {}).get("voice_call", {}).get("turn_id") == "t0"
+
+    assert manager.revise(is_t0, "Hello, use the other file")
+    assert not manager.revise(is_t0, "Hello, use the other file")
+
+    assert [m.content for m in manager.log] == ["summary", "Hello, use the other file"]
+    on_disk = Log.read_jsonl(logdir / "conversation.jsonl")
+    assert [m.content for m in on_disk] == ["early", "Hello, use the other file"]
+    view = Log.read_jsonl(logdir / "views" / "compacted-001.jsonl")
+    assert [m.content for m in view] == ["summary", "Hello, use the other file"]
+    manager.switch_to_master()
+    assert [m.content for m in manager.log] == ["early", "Hello, use the other file"]
+    assert list(manager._branches) == ["main"]
+    edit = [e for e in eventlog.read_events(logdir) if e["type"] == "message_edit"]
+    assert [m["content"] for m in edit[-1]["payload"]["messages"]] == [
+        "early",
+        "Hello, use the other file",
+    ]
+
+
+def test_insert_after_updates_view_branch_and_disk(tmp_path: Path, monkeypatch):
+    """A late reply inserted next to its prompt reaches the full history, not
+    only the active compacted view."""
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
+    logdir = tmp_path / "logs" / "test-conv"
+    manager = LogManager(logdir=logdir)
+    manager.append(Message("user", "early"))
+    q0 = Message("user", "q0", metadata={"acp_prompt_id": "p0"})
+    manager.append(q0)
+    manager.create_view("compacted-001", Log([Message("system", "summary"), q0]))
+    manager.switch_view("compacted-001")
+    manager.append(Message("user", "q1"))
+
+    manager.insert_after(
+        lambda m: (m.metadata or {}).get("acp_prompt_id") == "p0",
+        Message("assistant", "a0"),
+    )
+
+    assert [m.content for m in manager.log] == ["summary", "q0", "a0", "q1"]
+    on_disk = Log.read_jsonl(logdir / "conversation.jsonl")
+    assert [m.content for m in on_disk] == ["early", "q0", "a0", "q1"]
+    view = Log.read_jsonl(logdir / "views" / "compacted-001.jsonl")
+    assert [m.content for m in view] == ["summary", "q0", "a0", "q1"]
+    manager.switch_to_master()
+    assert [m.content for m in manager.log] == ["early", "q0", "a0", "q1"]
+
+
+def test_is_backup_branch_requires_parent_and_numeric_suffix():
+    branches = {"main", "main-edit-0", "main-undo-1", "other", "other-edit-2"}
+    assert _is_backup_branch("main-edit-0", branches)
+    assert _is_backup_branch("main-undo-1", branches)
+    assert _is_backup_branch("other-edit-2", branches)
+    assert not _is_backup_branch("main", branches)
+    assert not _is_backup_branch("other", branches)
+    assert not _is_backup_branch("missing-edit-0", branches)
+    assert not _is_backup_branch("main-edit-x", branches)
+
+
+def test_map_logs_updates_inactive_views_when_only_backup_branches_exist(
+    tmp_path: Path, monkeypatch
+):
+    """An edit backup must not stop map_logs from updating stored views of main."""
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
+    logdir = tmp_path / "logs" / "test-conv"
+    manager = LogManager(logdir=logdir)
+    q0 = Message("user", "q0")
+    manager.append(q0)
+    manager.create_view("compacted-001", Log([Message("system", "summary"), q0]))
+    manager.edit(list(manager.log.messages))
+    assert any(_is_backup_branch(name, manager._branches) for name in manager._branches)
+
+    def tag(messages: list[Message]) -> list[Message]:
+        return [
+            m.replace(content="tagged") if m.content == "q0" else m for m in messages
+        ]
+
+    assert manager.map_logs(tag)
+    manager.switch_view("compacted-001")
+    assert [m.content for m in manager.log] == ["summary", "tagged"]
+
+
+def test_map_logs_on_backup_branch_does_not_update_main_views(
+    tmp_path: Path, monkeypatch
+):
+    """Selecting an edit backup must not rewrite stored views of main."""
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
+    logdir = tmp_path / "logs" / "test-conv"
+    manager = LogManager(logdir=logdir)
+    q0 = Message("user", "q0")
+    manager.append(q0)
+    manager.create_view("compacted-001", Log([Message("system", "summary"), q0]))
+    manager.edit(list(manager.log.messages))
+    backup = next(
+        name for name in manager._branches if _is_backup_branch(name, manager._branches)
+    )
+    manager.branch(backup)
+
+    def tag(messages: list[Message]) -> list[Message]:
+        return [
+            m.replace(content="tagged") if m.content == "q0" else m for m in messages
+        ]
+
+    assert manager.map_logs(tag)
+    manager.branch("main")
+    manager.switch_view("compacted-001")
+    assert [m.content for m in manager.log] == ["summary", "q0"]
+
+
+def test_slash_undo_removes_exactly_one_message(tmp_path: Path):
+    """`/undo` through the command path drops the command line plus one message.
+
+    The command wrapper already auto-undoes the `/undo` line; a special case in
+    `LogManager.undo` popped it a second time, so each `/undo` lost an extra
+    message (and `/undo 3` removed four).
+    """
+    from gptme.commands import execute_cmd
+
+    manager = LogManager.load(tmp_path / "conv", create=True, lock=False)
+    for role, content in [
+        ("user", "q1"),
+        ("assistant", "a1"),
+        ("user", "q2"),
+        ("assistant", "a2"),
+    ]:
+        manager.append(Message(role, content, quiet=True))  # type: ignore[arg-type]
+    cmd = Message("user", "/undo", quiet=True)
+    manager.append(cmd)
+    execute_cmd(cmd, manager)
+
+    assert [m.content for m in manager.log] == ["q1", "a1", "q2"]
+    assert [m.content for m in Log.read_jsonl(manager.logfile)] == ["q1", "a1", "q2"]
+
+
+@pytest.mark.parametrize("conv_id", ["current-conv/", "../outside/important"])
+def test_delete_conversation_rejects_path_like_ids(
+    tmp_path: Path, monkeypatch, conv_id: str
+):
+    """Path-like ids neither bypass the current-conversation guard nor escape logs."""
+    from gptme.logmanager import delete_conversation
+
+    logs = tmp_path / "logs"
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(logs))
+    for d in (logs / "current-conv", tmp_path / "outside" / "important"):
+        d.mkdir(parents=True)
+        Log([Message("user", "hi")]).write_jsonl(d / "conversation.jsonl")
+
+    assert delete_conversation(conv_id) is False
+    assert (logs / "current-conv").exists()
+    assert (tmp_path / "outside" / "important").exists()
+
+
+def test_get_conversations_skips_conversation_deleted_during_listing(
+    tmp_path: Path, monkeypatch
+):
+    """A conversation removed after the directory scan is skipped, not a crash."""
+    import shutil
+
+    from gptme.logmanager import conversations
+
+    logs = tmp_path / "logs"
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(logs))
+    for name in ("keep", "gone"):
+        (logs / name).mkdir(parents=True)
+        Log([Message("user", name)]).write_jsonl(logs / name / "conversation.jsonl")
+
+    real_files = conversations._conversation_files
+
+    def files_then_delete():
+        files = list(real_files())
+        shutil.rmtree(logs / "gone")
+        return files
+
+    monkeypatch.setattr(conversations, "_conversation_files", files_then_delete)
+    assert [c.id for c in conversations.get_conversations()] == ["keep"]
+
+
+@pytest.mark.parametrize("conv_id", ["D:evil", "C:evil", "c:evil"])
+def test_conversation_dir_rejects_windows_drive_prefixes(conv_id: str):
+    """A drive-prefixed id must not replace or collapse the logs dir on join."""
+    from pathlib import PureWindowsPath
+
+    from gptme.logmanager.conversations import _conversation_dir
+
+    logs = PureWindowsPath("C:/Users/u/logs")
+    assert _conversation_dir(logs, conv_id) is None
+    assert _conversation_dir(logs, "ok-conv") == logs / "ok-conv"
+
+
+@pytest.mark.parametrize("conv_id", ["../evil", "x/y", "a\\b", ".", ""])
+def test_conversation_meta_direct_invalid_id_skips_logs_dir(conv_id: str, monkeypatch):
+    """Invalid ids return None before get_logs_dir() can create dirs or raise."""
+    from gptme.logmanager import conversations
+
+    def _boom():
+        raise AssertionError("get_logs_dir() must not be called for invalid ids")
+
+    monkeypatch.setattr(conversations, "get_logs_dir", _boom)
+    assert conversations.get_conversation_meta_direct(conv_id) is None
+
+
+@pytest.mark.parametrize("alias", ["alias", "Draft..Notes"])
+def test_delete_refuses_alias_of_current_conversation(
+    tmp_path: Path, monkeypatch, capsys, requires_symlinks, alias: str
+):
+    """/delete compares directories, not names, before deleting.
+
+    On case-insensitive filesystems 'Current-Conv' is the active chat's
+    directory; a symlinked alias reproduces that on any filesystem. The
+    refusal message is what discriminates the guard: without it the command
+    reaches ``shutil.rmtree`` on the symlink, which fails with an unrelated
+    OSError and leaves both paths on disk either way, so checking that the
+    files survive proves nothing.
+    """
+    from gptme.commands import execute_cmd
+
+    logs = tmp_path / "logs"
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(logs))
+    manager = LogManager.load(logs / "current-conv", create=True, lock=False)
+    manager.append(Message("user", "hi", quiet=True))
+    (logs / alias).symlink_to(logs / "current-conv", target_is_directory=True)
+
+    cmd = Message("user", f"/delete --force {alias}", quiet=True)
+    manager.append(cmd)
+    execute_cmd(cmd, manager)
+
+    out = capsys.readouterr().out
+    assert "Cannot delete the current conversation." in out
+    assert "Deleted conversation" not in out
+    assert (logs / "current-conv" / "conversation.jsonl").exists()
+    assert (logs / alias).exists()
+
+
+def test_is_current_conversation_matches_names_and_refuses_unknown_ids(
+    tmp_path: Path, monkeypatch
+):
+    """The /delete guard answers on the name, then on the directory, then gives up."""
+    from gptme.commands.session import _is_current_conversation
+
+    logs = tmp_path / "logs"
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(logs))
+    logdir = logs / "current-conv"
+    logdir.mkdir(parents=True)
+
+    # Same name: no directory lookup needed.
+    assert _is_current_conversation(logdir, "current-conv") is True
+    # Invalid id: rejected before touching a path that does not name a child.
+    assert _is_current_conversation(logdir, "../evil") is False
+    # Valid but unknown id: samefile() fails, so it is not this conversation.
+    assert _is_current_conversation(logdir, "missing-conv") is False
+
+
+def test_conversation_dir_rejects_invalid_ids():
+    """A path-like id returns None rather than a joined path outside the logs dir."""
+    from pathlib import PurePosixPath
+
+    from gptme.logmanager.conversations import _conversation_dir
+
+    logs = PurePosixPath("/logs")
+    assert _conversation_dir(logs, "../evil") is None
+    assert _conversation_dir(logs, ".") is None
+    assert _conversation_dir(logs, "conv") == logs / "conv"
+
+    # A name that merely contains '..' is a legal single child: the TUI creates
+    # such directories, so a lookup must not hide them.
+    assert _conversation_dir(logs, "draft..notes") == logs / "draft..notes"
+
+
+def test_get_conversation_meta_direct_finds_names_with_embedded_dots(
+    tmp_path: Path,
+):
+    """A conversation the TUI can create is also readable by id."""
+    from gptme.logmanager.conversations import get_conversation_meta_direct
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    logdir = logs / "draft..notes"
+    logdir.mkdir()
+    (logdir / "conversation.jsonl").write_text(
+        '{"role": "user", "content": "hi"}\n', encoding="utf-8"
+    )
+
+    meta = get_conversation_meta_direct("draft..notes", logs_dir=logs)
+    assert meta is not None
+    assert meta.id == "draft..notes"
+
+
+def test_get_conversation_meta_direct_finds_names_with_non_breaking_space(
+    tmp_path: Path,
+):
+    """A TUI-created chat with U+00A0 in its name is readable by id.
+
+    Regression: ``str.isprintable()`` is False for non-breaking space, so the
+    lookup rule hid the conversation from ``chats read`` even though the TUI
+    could create and list it.
+    """
+    from gptme.logmanager.conversations import get_conversation_meta_direct
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    conv_id = "draft\u00a0notes"
+    logdir = logs / conv_id
+    logdir.mkdir()
+    (logdir / "conversation.jsonl").write_text(
+        '{"role": "user", "content": "hi"}\n', encoding="utf-8"
+    )
+
+    meta = get_conversation_meta_direct(conv_id, logs_dir=logs)
+    assert meta is not None
+    assert meta.id == conv_id

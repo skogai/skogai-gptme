@@ -20,22 +20,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import click
+import tomllib
+
+from ..dirs import get_logs_dir as _get_logs_dir
+from .fatal_error import ReportLogsDirError
 
 # ── helpers ────────────────────────────────────────────────────────────
 
 
-def _get_logs_dir() -> Path:
-    """Return the gptme logs directory, raising UsageError if not found."""
-    try:
-        from ..dirs import get_logs_dir  # fmt: skip
-
-        return get_logs_dir()
-    except Exception as exc:
-        raise click.UsageError("Could not locate gptme logs directory") from exc
-
-
-def _list_sessions(logs_dir: Path, n: int = 20) -> list[Path]:
-    """Return up to *n* session dirs, most-recently-modified first."""
+def _list_sessions(logs_dir: Path, n: int | None = 20) -> list[Path]:
+    """Return session dirs newest first, limited to *n* unless it is None."""
     dirs = [
         d
         for d in logs_dir.iterdir()
@@ -47,58 +41,100 @@ def _list_sessions(logs_dir: Path, n: int = 20) -> list[Path]:
 
 def _session_name(session_dir: Path) -> str:
     """Extract human-readable name from config.toml or directory name."""
-    config = session_dir / "config.toml"
-    if config.exists():
-        for line in config.read_text().splitlines():
-            m = re.match(r'^name\s*=\s*"(.+)"', line.strip())
-            if m:
-                return m.group(1)
-    name = session_dir.name
-    return re.sub(r"^run-[a-z]+-", "", name)
+    try:
+        with (session_dir / "config.toml").open("rb") as config:
+            data = tomllib.loads(config.read().decode("utf-8-sig"))
+        chat = data.get("chat")
+        name = chat.get("name") if isinstance(chat, dict) else None
+        if not isinstance(name, str) or not name:
+            name = data.get("name")
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        name = None
+    if isinstance(name, str) and name:
+        return name
+    return re.sub(r"^run-[a-z]+-", "", session_dir.name)
+
+
+def _task_from_user_content(content: str) -> str:
+    """Prefer the first explicit, unquoted task heading; otherwise keep the request.
+
+    Heading recognition is deliberately conservative: column-zero Markdown
+    headings/labels outside fenced code. This is not an intent classifier for
+    arbitrary quoted prose. Keep the original text intact for the fallback.
+    """
+    lines = content.splitlines()
+    # Use the same fence state for candidate headings and section boundaries.
+    unfenced = []
+    fence: str | None = None
+    for line in lines:
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        # Backtick fence info strings cannot contain backticks (unlike tildes).
+        if marker and marker.group(1).startswith("`") and "`" in marker.group(2):
+            marker = None
+        unfenced.append(fence is None and marker is None)
+        if fence is not None:
+            if marker and re.fullmatch(
+                re.escape(fence[0]) + "{" + str(len(fence)) + ",}\\s*", line.lstrip()
+            ):
+                fence = None
+        elif marker:
+            fence = marker.group(1)
+
+    for index, line in enumerate(lines):
+        if not unfenced[index]:
+            continue
+        heading = re.fullmatch(
+            r"## (?:Mission|Task|Objective|Your Mission)(?:[ \t]+(.*))?",
+            line,
+            re.IGNORECASE,
+        )
+        label = re.match(
+            r"^\*\*(?:Mission|Title|Objective)\*\*:\s*(.*)$", line, re.IGNORECASE
+        )
+        if heading:
+            body = [heading.group(1) or ""]
+            for offset in range(index + 1, len(lines)):
+                following = lines[offset]
+                if unfenced[offset] and re.match(r"^(?:##|---|>)", following):
+                    break
+                body.append(following)
+            task = "\n".join(body).strip()
+            if len(task) > 30:
+                return task[:2000]
+        elif label:
+            task = label.group(1).strip()
+            if not task:
+                # Legacy labels also accept a value on the next nonempty line,
+                # but never promote a fenced/quoted/indented example as a value.
+                for offset in range(index + 1, len(lines)):
+                    following = lines[offset]
+                    if not following.strip():
+                        continue
+                    if unfenced[offset] and not following.startswith(
+                        (" ", "\t", ">", "#", "---")
+                    ):
+                        task = following.strip()
+                    break
+            if len(task) > 50:
+                return task[:2000]
+    return content.strip()[:2000]
 
 
 def _user_message(session_dir: Path) -> str | None:
-    """Extract the original task/mission from user or system messages."""
+    """Extract the original task only from the first user-authored message."""
     conv = session_dir / "conversation.jsonl"
     if not conv.exists():
         return None
 
-    messages = []
-    for line in conv.read_text().splitlines():
+    for line in conv.read_text(errors="replace", encoding="utf-8").split("\n"):
         try:
-            messages.append(json.loads(line))
+            msg = json.loads(line)
         except json.JSONDecodeError:
             continue
-
-    mission_patterns = [
-        r"## Mission\s*\n(.*?)(?=\n##|\n---|\Z)",
-        r"\*\*Mission\*\*:\s*(.*?)(?=\n|$)",
-        r"\*\*Title\*\*:\s*(.*?)(?=\n|$)",
-        r"\*\*Objective\*\*:\s*(.*?)(?=\n|$)",
-    ]
-    for msg in messages:
-        content = str(msg.get("content", ""))
-        for pattern in mission_patterns:
-            m = re.search(pattern, content, re.DOTALL | re.IGNORECASE)
-            if m:
-                task = m.group(1).strip()
-                if len(task) > 50:
-                    return task[:2000]
-
-    for msg in messages:
-        if msg.get("role") == "user":
-            content = str(msg.get("content", "")).strip()
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            content = str(msg.get("content", ""))
             content = re.sub(r"\n{3,}", "\n\n", content)
-            m = re.search(
-                r"(?:## Mission|## Task|## Objective|## Your Mission)(.*?)(?=\n##|\n---|\n>|---|\Z)",
-                content,
-                re.DOTALL | re.IGNORECASE,
-            )
-            if m:
-                task = m.group(1).strip()
-                if len(task) > 30:
-                    return task[:2000]
-            return content[:2000] or None
+            return _task_from_user_content(content) or None
     return None
 
 
@@ -109,12 +145,12 @@ def _last_reasoning(session_dir: Path) -> str | None:
         return None
 
     last = None
-    for line in conv.read_text().splitlines():
+    for line in conv.read_text(errors="replace", encoding="utf-8").split("\n"):
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if msg.get("role") == "assistant":
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
             last = msg
 
     if not last:
@@ -142,8 +178,29 @@ def _tools_used(session_dir: Path) -> list[str]:
     return tools
 
 
+def _session_record(session_dir: Path) -> dict[str, object]:
+    """Return the JSON metadata record for *session_dir*."""
+    mtime_ts = (session_dir / "conversation.jsonl").stat().st_mtime
+    return {
+        "session": str(session_dir),
+        "name": _session_name(session_dir),
+        "last_active": datetime.fromtimestamp(mtime_ts, tz=timezone.utc).strftime(
+            "%Y-%m-%d %H:%M UTC"
+        ),
+        "has_task": _user_message(session_dir) is not None,
+        "tools_used": _tools_used(session_dir),
+    }
+
+
 def synthesize_prompt(session_dir: Path, max_chars: int = 3000) -> str:
-    """Build a <<RESUMED SESSION>> bootstrap prompt from *session_dir*."""
+    """Build a <<RESUMED SESSION>> bootstrap prompt from *session_dir*.
+
+    ``max_chars`` bounds the generated prompt. Raise ``ValueError`` if it
+    cannot hold the framing lines; otherwise truncate the context sections
+    (original task, last reasoning) to fit the remaining budget. A section is
+    omitted entirely when there is no room for its body, so the prompt never
+    contains a header with an empty body.
+    """
     name = _session_name(session_dir)
     user_msg = _user_message(session_dir)
     reasoning = _last_reasoning(session_dir)
@@ -154,37 +211,50 @@ def synthesize_prompt(session_dir: Path, max_chars: int = 3000) -> str:
         tz=timezone.utc,
     ).strftime("%Y-%m-%d %H:%M UTC")
 
-    parts = ["<<RESUMED SESSION>>\n"]
-    parts.append(
+    header = ["<<RESUMED SESSION>>\n"]
+    header.append(
         "Your prior session was interrupted. Continue from where you left off.\n"
     )
-    parts.append(f"[SESSION: {name}]")
-    parts.append(f"[LAST ACTIVE: {mtime}]")
+    header.append(f"[SESSION: {name}]")
+    header.append(f"[LAST ACTIVE: {mtime}]")
     if tools:
-        parts.append(f"[TOOLS USED: {', '.join(tools)}]")
-    parts.append("")
+        header.append(f"[TOOLS USED: {', '.join(tools)}]")
+    header.append("")
 
-    if user_msg:
-        parts.append("[ORIGINAL TASK]")
-        available = max_chars - sum(len(p) for p in parts) - 500
-        if available > 0:
-            parts.append(user_msg[:available])
-        parts.append("")
+    footer = [
+        "--- End of prior session ---\n",
+        "Continue your work. What was your next step?",
+    ]
 
-    if reasoning:
-        parts.append("[LAST REASONING]")
-        parts.append(reasoning)
-        parts.append("")
+    # Joining inserts one newline between parts, but none after the last part.
+    framing_size = len("\n".join(header + footer))
+    if max_chars < framing_size:
+        raise ValueError(
+            f"{max_chars} is too small for the resume prompt framing "
+            f"(requires at least {framing_size} characters)."
+        )
+    budget = max_chars - framing_size
 
-    parts.append("--- End of prior session ---\n")
-    parts.append("Continue your work. What was your next step?")
+    parts = list(header)
+    for label, text in (("[ORIGINAL TASK]", user_msg), ("[LAST REASONING]", reasoning)):
+        if not text:
+            continue
+        # A section costs the label line, the body line, and a blank separator.
+        overhead = len(label) + 3
+        if budget <= overhead:
+            continue
+        chunk = text[: budget - overhead]
+        parts.extend((label, chunk, ""))
+        budget -= overhead + len(chunk)
+
+    parts.extend(footer)
     return "\n".join(parts)
 
 
 # ── command ────────────────────────────────────────────────────────────
 
 
-@click.command("resume")
+@click.command("resume", cls=ReportLogsDirError)
 @click.option("--list", "do_list", is_flag=True, help="List recent sessions and exit.")
 @click.option(
     "--last",
@@ -203,7 +273,7 @@ def synthesize_prompt(session_dir: Path, max_chars: int = 3000) -> str:
     "--max-chars",
     default=3000,
     show_default=True,
-    help="Maximum context characters in the resume prompt.",
+    help="Maximum prompt characters; must fit the session's framing lines.",
 )
 @click.option(
     "--output",
@@ -211,7 +281,10 @@ def synthesize_prompt(session_dir: Path, max_chars: int = 3000) -> str:
     type=click.Choice(["prompt", "json"], case_sensitive=False),
     default="prompt",
     show_default=True,
-    help="Output format: 'prompt' (default) or 'json' metadata.",
+    help=(
+        "Output format: 'prompt' (default) or 'json' metadata. "
+        "With --list, 'json' prints an array of session records."
+    ),
 )
 def resume(
     do_list: bool,
@@ -222,36 +295,14 @@ def resume(
 ) -> None:
     """Rehydrate a <<RESUMED SESSION>> prompt from a prior session trajectory.
 
-    Prints the resume prompt to stdout so it can be piped into gptme:
+    Prints the resume prompt to stdout so it can be passed to gptme:
 
     \b
-        gptme-resume | gptme -c "$(cat)"
+        gptme -- "$(gptme-resume)"
         gptme-resume --last 1 --output json
+        gptme-resume --list --output json
     """
-    logs_dir = _get_logs_dir()
-
-    if not logs_dir.exists():
-        raise click.ClickException(f"gptme logs directory not found: {logs_dir}")
-
-    sessions = _list_sessions(logs_dir, n=20)
-
-    if do_list:
-        if not sessions:
-            click.echo("No sessions found.", err=True)
-            return
-        click.echo(f"Recent sessions in {logs_dir}:")
-        for i, s in enumerate(sessions):
-            name = _session_name(s)
-            mtime = datetime.fromtimestamp(
-                (s / "conversation.jsonl").stat().st_mtime,
-                tz=timezone.utc,
-            ).strftime("%Y-%m-%d %H:%M")
-            has_task = _user_message(s) is not None
-            status = "has_task" if has_task else "no_user_msg"
-            click.echo(f"  [{i}] {mtime}  {name}  ({status})")
-        return
-
-    if session_path is not None:
+    if not do_list and session_path is not None:
         session_dir = Path(session_path)
         if not session_dir.exists():
             raise click.ClickException(f"Session directory not found: {session_path}")
@@ -260,6 +311,33 @@ def resume(
                 f"Not a valid gptme session (missing conversation.jsonl): {session_path}"
             )
     else:
+        logs_dir = _get_logs_dir()
+        if not logs_dir.exists():
+            raise click.ClickException(f"gptme logs directory not found: {logs_dir}")
+
+        sessions = _list_sessions(logs_dir, n=20 if do_list else None)
+        if do_list:
+            if output_fmt == "json":
+                records = [
+                    {"index": i, **_session_record(s)} for i, s in enumerate(sessions)
+                ]
+                click.echo(json.dumps(records, indent=2))
+                return
+            if not sessions:
+                click.echo("No sessions found.", err=True)
+                return
+            click.echo(f"Recent sessions in {logs_dir}:")
+            for i, s in enumerate(sessions):
+                name = _session_name(s)
+                mtime = datetime.fromtimestamp(
+                    (s / "conversation.jsonl").stat().st_mtime,
+                    tz=timezone.utc,
+                ).strftime("%Y-%m-%d %H:%M")
+                has_task = _user_message(s) is not None
+                status = "has_task" if has_task else "no_user_msg"
+                click.echo(f"  [{i}] {mtime}  {name}  ({status})")
+            return
+
         if not sessions:
             raise click.ClickException(
                 f"No sessions found in {logs_dir}. Run a gptme session first."
@@ -271,25 +349,10 @@ def resume(
         session_dir = sessions[last]
 
     if output_fmt == "json":
-        name = _session_name(session_dir)
-        mtime_ts = (session_dir / "conversation.jsonl").stat().st_mtime
-        mtime = datetime.fromtimestamp(mtime_ts, tz=timezone.utc).strftime(
-            "%Y-%m-%d %H:%M UTC"
-        )
-        has_task = _user_message(session_dir) is not None
-        tools = _tools_used(session_dir)
-        click.echo(
-            json.dumps(
-                {
-                    "session": str(session_dir),
-                    "name": name,
-                    "last_active": mtime,
-                    "has_task": has_task,
-                    "tools_used": tools,
-                },
-                indent=2,
-            )
-        )
+        click.echo(json.dumps(_session_record(session_dir), indent=2))
     else:
-        prompt = synthesize_prompt(session_dir, max_chars=max_chars)
+        try:
+            prompt = synthesize_prompt(session_dir, max_chars=max_chars)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="--max-chars") from exc
         click.echo(prompt)

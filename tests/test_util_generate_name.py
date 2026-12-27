@@ -1,8 +1,14 @@
 """Tests for the generate_name utility module."""
 
+import re
+from pathlib import Path
+
+import pytest
+
 from gptme.util.generate_name import (
     actions,
     adjectives,
+    display_name_from_id,
     generate_name,
     is_generated_name,
     nouns,
@@ -65,8 +71,49 @@ def test_is_generated_name_negative():
     assert not is_generated_name("running-happy")  # only 2 parts
 
 
+def test_is_generated_name_requires_correct_word_roles() -> None:
+    """Known words only match in action-adjective-noun order."""
+    assert is_generated_name("running-happy-cat")
+    assert not is_generated_name("cat-dog-mouse")
+    assert not is_generated_name("happy-running-cat")
+    assert not is_generated_name("running-cat-happy")
+
+
 def test_word_lists_nonempty():
     """All word lists should have entries."""
     assert len(actions) >= 10
     assert len(adjectives) >= 10
     assert len(nouns) >= 10
+
+
+@pytest.mark.parametrize(
+    ("conv_id", "expected"),
+    [
+        ("2026-12-19-dancing-blue-walrus", "Dancing Blue Walrus"),
+        ("2026-12-19-dancing-blue-walrus-2", "Dancing Blue Walrus 2"),
+        (
+            "2026-12-19-dancing-blue-walrus-0123456789ab4cde8f0123456789abcd",
+            "Dancing Blue Walrus",
+        ),
+        # Chosen names and the webui's old IDs are shown as they are.
+        ("2026-12-19-fix-login-bug", "2026-12-19-fix-login-bug"),
+        ("chat-2026-12-19T19-54-14-013Z", "chat-2026-12-19T19-54-14-013Z"),
+        ("dancing-blue-walrus", "dancing-blue-walrus"),
+    ],
+)
+def test_display_name_from_id(conv_id: str, expected: str) -> None:
+    assert display_name_from_id(conv_id) == expected
+
+
+def test_webui_word_lists_match() -> None:
+    """The webui generates IDs itself, from its own copy of the word lists."""
+    path = Path(__file__).parents[1] / "webui" / "src" / "utils" / "conversationId.ts"
+    source = path.read_text(encoding="utf-8")
+    for const, words in [
+        ("ACTIONS", actions),
+        ("ADJECTIVES", adjectives),
+        ("NOUNS", nouns),
+    ]:
+        match = re.search(rf"const {const} =\s*'([a-z ]+)'\.split", source)
+        assert match, f"{const} not found in {path}"
+        assert match[1].split(" ") == words, f"{const} differs from generate_name.py"

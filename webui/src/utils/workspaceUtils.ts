@@ -12,9 +12,20 @@ export interface Agent {
   path: string;
   description?: string;
   hasAvatar: boolean;
+  /** Set when the configured avatar is an external http(s) URL rather than a workspace file. */
+  avatarUrl?: string;
   conversationCount: number;
   lastUsed: string;
   urls?: Record<string, string>;
+  serverId?: string;
+  serverName?: string;
+}
+
+export function matchesAgent(
+  conversation: ConversationSummary,
+  agent: Pick<Agent, 'path' | 'serverId'>
+): boolean {
+  return conversation.agent_path === agent.path && conversation.serverId === agent.serverId;
 }
 
 // For now, we'll use a simple heuristic to detect agents
@@ -40,7 +51,7 @@ export function extractWorkspacesFromConversations(
     if (conversation.readonly || !conversation.workspace) continue;
 
     const workspace = conversation.workspace;
-    const name = workspace.split('/').pop() || workspace;
+    const name = folderName(workspace);
     const lastUsed = new Date(conversation.modified * 1000).toISOString(); // Convert Unix timestamp to ISO string
 
     if (workspaceMap.has(workspace)) {
@@ -65,6 +76,11 @@ export function extractWorkspacesFromConversations(
   );
 
   return result;
+}
+
+/** The last part of a folder's path, on Windows too. */
+export function folderName(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
 }
 
 // Format path by shortening home directory to ~
@@ -92,9 +108,16 @@ export function formatPath(path: string): string {
   return path;
 }
 
+/** An external http(s) avatar URL, which the browser can load directly without our auth. */
+function externalAvatarUrl(avatar: string | undefined): string | undefined {
+  return avatar && /^https?:\/\//i.test(avatar) ? avatar : undefined;
+}
+
 // Extract unique agents from conversation summaries
 export function extractAgentsFromConversations(conversations: ConversationSummary[]): Agent[] {
   const agentMap = new Map<string, Agent>();
+  // modified time of the conversation each agent's avatar came from: the most recent wins.
+  const avatarModified = new Map<string, number>();
 
   // Extract agent information from conversation summaries
   for (const conversation of conversations) {
@@ -104,8 +127,9 @@ export function extractAgentsFromConversations(conversations: ConversationSummar
     const agentName = conversation.agent_name || agentPath.split('/').pop() || 'Unknown Agent';
     const lastUsed = new Date(conversation.modified * 1000).toISOString(); // Convert Unix timestamp to ISO string
 
-    if (agentMap.has(agentPath)) {
-      const existing = agentMap.get(agentPath)!;
+    const key = JSON.stringify([conversation.serverId ?? null, agentPath]);
+    if (agentMap.has(key)) {
+      const existing = agentMap.get(key)!;
       existing.conversationCount += 1;
       // Use the most recent timestamp; prefer URLs from the most recent conversation
       if (new Date(lastUsed) > new Date(existing.lastUsed)) {
@@ -118,13 +142,21 @@ export function extractAgentsFromConversations(conversations: ConversationSummar
       }
       if (conversation.agent_avatar) {
         existing.hasAvatar = true;
+        if (conversation.modified > (avatarModified.get(key) ?? -Infinity)) {
+          avatarModified.set(key, conversation.modified);
+          existing.avatarUrl = externalAvatarUrl(conversation.agent_avatar);
+        }
       }
     } else {
-      agentMap.set(agentPath, {
+      if (conversation.agent_avatar) avatarModified.set(key, conversation.modified);
+      agentMap.set(key, {
+        serverId: conversation.serverId,
+        serverName: conversation.serverName,
         name: agentName,
         path: agentPath,
         description: formatPath(agentPath),
         hasAvatar: !!conversation.agent_avatar,
+        avatarUrl: externalAvatarUrl(conversation.agent_avatar),
         conversationCount: 1,
         lastUsed,
         urls: conversation.agent_urls,

@@ -1,7 +1,8 @@
 """
-LLM-related commands: model, tools, context, tokens.
+LLM-related commands: model, tools, context, tokens, btw.
 """
 
+import re
 from collections import defaultdict
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -10,10 +11,11 @@ from uuid import uuid4
 from .base import CommandContext, command
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterable
 
     from ..config import ChatConfig
     from ..message import Message
+    from ..prompts import ContextMode
     from ..tools import ToolFormat
 
 
@@ -73,24 +75,48 @@ def _replacement_prompt(
     *,
     model: str,
     tool_format: "ToolFormat",
+    previous_messages: "Iterable[Message]",
+    context_mode: "ContextMode | None" = None,
+    context_include: list[str] | None = None,
 ) -> list["Message"]:
-    """Generate a replacement startup prompt after runtime configuration changes."""
+    """Generate a replacement startup prompt after runtime configuration changes.
+
+    The prompt choices recorded with the conversation (``--system``,
+    ``--no-workspace``, ``--context-include``) carry over unless overridden.
+    """
     from ..config import (  # fmt: skip
         get_config,
         get_project_config,
         load_user_config,
         set_config,
     )
+    from ..profiles import get_profile  # fmt: skip
     from ..prompts import get_prompt  # fmt: skip
     from ..tools import get_tools  # fmt: skip
+    from .resume_prompt import (  # fmt: skip
+        ResumePromptArgs,
+        saved_prompt_args,
+        stamp_prompt_args,
+    )
 
+    previous_messages = list(previous_messages)
+    saved = saved_prompt_args(previous_messages)
+    if context_mode is None:
+        context_mode, context_include = saved.context_mode, saved.context_include
+    system_prompt = chat_config.system_prompt or saved.system_prompt
     # A full reload would clear loaded tools and discard the active chat config.
     set_config(replace(get_config(), user=load_user_config()))
     project_config = get_project_config(chat_config.workspace)
     prompt = (project_config.system if project_config else None) or "full"
-    if chat_config.system_prompt:
-        prompt = chat_config.system_prompt
-    return get_prompt(
+    if system_prompt:
+        prompt = system_prompt
+    # Carry the conversation's persisted agent profile into the replacement:
+    # otherwise a runtime /model or /tools switch silently drops the profile
+    # that the superseded startup prompt used to carry.
+    profile = (
+        get_profile(chat_config.agent_profile) if chat_config.agent_profile else None
+    )
+    messages = get_prompt(
         get_tools(),
         prompt=prompt,
         interactive=chat_config.interactive,
@@ -98,7 +124,14 @@ def _replacement_prompt(
         model=model,
         workspace=chat_config.workspace,
         agent_path=chat_config.agent,
+        profile=profile,
+        context_mode=context_mode,
+        context_include=context_include,
         prompt_generation=uuid4().hex,
+        previous_messages=previous_messages,
+    )
+    return stamp_prompt_args(
+        messages, ResumePromptArgs(system_prompt, context_mode, context_include)
     )
 
 
@@ -106,18 +139,39 @@ def _replacement_prompt(
 def cmd_model(ctx: CommandContext) -> "Generator[Message, None, None]":
     """Show or switch the current model."""
     from ..config import ChatConfig  # fmt: skip
+    from ..llm import get_provider_from_model, init_llm  # fmt: skip
     from ..llm.models import (  # fmt: skip
         get_default_model,
+        get_model,
         set_default_model,
     )
     from ..tools.base import get_tool_format, set_tool_format  # fmt: skip
 
     if ctx.args:
         new_model = ctx.args[0]
+        # Start the provider before anything is switched or saved. Otherwise a
+        # typo or a missing key ends the session at the next message, and the
+        # saved model keeps the conversation from being resumed. Providers
+        # (plugins too) raise whatever they like here.
+        try:
+            provider = get_provider_from_model(get_model(new_model).full)
+            init_llm(provider)
+            if provider == "openai-subscription":
+                # Its init succeeds without a login
+                from ..llm.llm_openai_subscription import get_auth  # fmt: skip
+
+                get_auth()
+        except Exception as e:
+            reason = e.args[0] if isinstance(e, KeyError) and e.args else e
+            print(f"Can't switch to {new_model}: {reason}")
+            if current := get_default_model():
+                print(f"Still using {current.full}. Use /models to list models.")
+            return
+        current_tool_format = get_tool_format()
         set_default_model(new_model)
         model_meta = get_default_model()
         assert model_meta is not None
-        new_tool_format = model_meta.default_tool_format or get_tool_format()
+        new_tool_format = model_meta.default_tool_format or current_tool_format
 
         # Persist all dependent runtime state before appending a replacement
         # generated prompt. Historical prompts remain in the append-only log;
@@ -131,9 +185,11 @@ def cmd_model(ctx: CommandContext) -> "Generator[Message, None, None]":
             chat_config,
             model=model_meta.full,
             tool_format=new_tool_format,
+            previous_messages=ctx.manager.log,
         )
         print(f"Set model to {new_model}")
-        print(f"Switched tool format to '{new_tool_format}'")
+        if new_tool_format != current_tool_format:
+            print(f"Switched tool format to '{new_tool_format}'")
     else:
         model = get_default_model()
         if not model:
@@ -196,9 +252,19 @@ def cmd_tools(ctx: CommandContext):
     """
     from ..config import ChatConfig  # fmt: skip
     from ..llm.models import get_default_model  # fmt: skip
-    from ..tools import get_available_tools, get_tool, get_tools, load_tool  # fmt: skip
+    from ..tools import (  # fmt: skip
+        get_available_tools,
+        get_tool,
+        get_tools,
+        load_tool,
+        unavailable_tools,  # fmt: skip
+    )
     from ..tools.base import get_tool_format  # fmt: skip
-    from ..util.tool_format import format_tool_info, format_tools_list  # fmt: skip
+    from ..util.tool_format import (  # fmt: skip
+        escape_for_display,
+        format_tool_info,
+        format_tools_list,
+    )
 
     show_all = ctx.args and ctx.args[0] == "--all"
     args = [a for a in ctx.args if a != "--all"] if ctx.args else []
@@ -211,23 +277,27 @@ def cmd_tools(ctx: CommandContext):
             loaded_names = {t.name for t in get_tools()}
             for t in sorted(get_available_tools(), key=lambda t: t.name):
                 if t.name not in loaded_names:
-                    print(f"  {t.name}: {t.desc}")
+                    print(
+                        f"  {escape_for_display(t.name)}: {escape_for_display(t.desc)}"
+                    )
             return
 
         tool_name = args[1]
         try:
             new_tool = load_tool(tool_name, allow_required=True)
         except ValueError as e:
-            print(f"Error: {e}")
+            print(f"Error: {escape_for_display(str(e))}")
             return
 
-        print(f"Tool '{new_tool.name}' loaded successfully.")
+        print(f"Tool '{escape_for_display(str(new_tool.name))}' loaded successfully.")
 
         # The tool overview is part of the generated startup prompt. Replace the
         # full generation so the provider sees one authoritative tool set.
         tool_format = get_tool_format()
         chat_config = ChatConfig.from_logdir(ctx.manager.logdir)
-        chat_config.tools = [tool.name for tool in get_tools()]
+        # Keep saved tools that cannot run here, so they return where they can.
+        kept = unavailable_tools(chat_config._saved_tools)
+        chat_config.tools = list(dict.fromkeys([t.name for t in get_tools()] + [*kept]))
         chat_config.save()
         model = get_default_model()
         if model is None:
@@ -236,6 +306,7 @@ def cmd_tools(ctx: CommandContext):
             chat_config,
             model=model.full,
             tool_format=tool_format,
+            previous_messages=ctx.manager.log,
         )
         return
 
@@ -250,9 +321,15 @@ def cmd_tools(ctx: CommandContext):
             if tool_name in available_dict:
                 tool = available_dict[tool_name]
             else:
-                print(f"Tool '{tool_name}' not found.")
-                print("Loaded tools:", ", ".join(t.name for t in get_tools()))
-                print("Available tools:", ", ".join(available_dict.keys()))
+                print(f"Tool '{escape_for_display(tool_name)}' not found.")
+                print(
+                    "Loaded tools:",
+                    ", ".join(escape_for_display(t.name) for t in get_tools()),
+                )
+                print(
+                    "Available tools:",
+                    ", ".join(escape_for_display(n) for n in available_dict),
+                )
                 return
         print(format_tool_info(tool))
     else:
@@ -269,7 +346,9 @@ def cmd_tools(ctx: CommandContext):
             loaded_names = {t.name for t in loaded}
             unloaded = [t for t in available if t.name not in loaded_names]
             if unloaded:
-                unloaded_names = ", ".join(sorted(t.name for t in unloaded))
+                unloaded_names = ", ".join(
+                    escape_for_display(n) for n in sorted(t.name for t in unloaded)
+                )
                 print(
                     f"\nOther available tools (use '/tools load <name>' to add): {unloaded_names}"
                 )
@@ -277,10 +356,11 @@ def cmd_tools(ctx: CommandContext):
 
 @command("context")
 def cmd_context(ctx: CommandContext) -> None:
-    """Show context token usage breakdown."""
+    """Show retained-log token breakdown and last provider-reported input."""
     from ..llm.models import get_default_model  # fmt: skip
     from ..tools import ToolUse  # fmt: skip
     from ..util import console  # fmt: skip
+    from ..util.context_measurement import last_provider_input_tokens  # fmt: skip
     from ..util.context_savings import summarize_context_savings  # fmt: skip
     from ..util.tokens import len_tokens  # fmt: skip
 
@@ -302,7 +382,8 @@ def cmd_context(ctx: CommandContext) -> None:
     by_role: dict[str, int] = defaultdict(int)
     by_type: dict[str, int] = defaultdict(int)
 
-    # Analyze each message (including hidden, since they're sent to the model)
+    # Count retained log text. Hidden/pruned messages may still be on disk
+    # even though prepare_messages drops them before the next request.
     for msg in ctx.manager.log.messages:
         content_tokens = len_tokens(msg.content, tokenizer_model)
 
@@ -335,7 +416,10 @@ def cmd_context(ctx: CommandContext) -> None:
         pct = (tokens / total_tokens * 100) if total_tokens > 0 else 0
         console.log(f"  {type_name:10s}: {tokens:6,} ({pct:5.1f}%)")
 
-    console.log(f"\n[bold]Total Context:[/bold] {total_tokens:,} tokens")
+    console.log(f"\n[bold]Retained log estimate:[/bold] {total_tokens:,} tokens")
+    console.log(
+        "[dim](log size, not provider input; request preparation may prune this log)[/dim]"
+    )
 
     savings = summarize_context_savings(ctx.manager.logdir)
     if savings.entries:
@@ -358,31 +442,32 @@ def cmd_context(ctx: CommandContext) -> None:
             f"[dim]  largest single save: {savings.max_saved_tokens:,} tokens[/dim]"
         )
 
-    # Show context window utilization if model info is available
+    # Historical last request input, not a prediction of the next prepared request.
     if current_model and current_model.context > 0:
         context_limit = current_model.context
-        remaining = max(0, context_limit - total_tokens)
-        utilization = (total_tokens / context_limit * 100) if context_limit > 0 else 0
-
-        # Color-code utilization: green < 50%, yellow 50-80%, red > 80%
-        if utilization > 80:
-            color = "red"
-        elif utilization > 50:
-            color = "yellow"
-        else:
-            color = "green"
-
-        console.log(
-            f"[bold]Context Window:[/bold] [{color}]{utilization:.0f}%[/{color}] "
-            f"used ({total_tokens:,} / {context_limit:,}), "
-            f"{remaining:,} remaining"
+        last_input = last_provider_input_tokens(
+            ctx.manager.log.messages, current_model.full
         )
-        if current_model.max_output:
-            effective_remaining = max(0, remaining - current_model.max_output)
+        if last_input is None:
             console.log(
-                f"[dim]  max output: {current_model.max_output:,} tokens, "
-                f"effective input capacity: {effective_remaining:,}[/dim]"
+                f"[bold]Last provider input:[/bold] unknown (window {context_limit:,})"
             )
+        else:
+            # Do not clamp overflow: a large historical request should still
+            # show e.g. 185%, not a hidden 100%.
+            utilization = 100 * last_input / context_limit
+            if utilization > 80:
+                color = "red"
+            elif utilization > 50:
+                color = "yellow"
+            else:
+                color = "green"
+            console.log(
+                f"[bold]Last provider input:[/bold] [{color}]{utilization:.0f}%[/{color}] "
+                f"({last_input:,} / {context_limit:,})"
+            )
+        if current_model.max_output:
+            console.log(f"[dim]  max output: {current_model.max_output:,} tokens[/dim]")
 
     if is_approximate:
         console.log(f"[dim](approximate, using {tokenizer_model} tokenizer)[/dim]")
@@ -406,6 +491,114 @@ def cmd_tokens(ctx: CommandContext) -> None:
     conversation = gather_conversation_costs(ctx.manager.log.messages)
     per_step = gather_per_step_costs(ctx.manager.log.messages)
     display_costs(session, conversation, per_step=per_step)
+
+
+_BTW_INSTRUCTION = (
+    "The user is asking a quick side question (/btw). Answer it briefly, "
+    "using the conversation above as context. Do not call or use any tools "
+    "and do not continue the main task: this question and your answer are "
+    "not saved to the conversation."
+)
+
+
+# Redacted thinking is opaque: "<think redacted>\n...\n</think redacted>".
+_REDACTED_THINK_RE = re.compile(r"<think redacted>.*?</think redacted>\s*", re.DOTALL)
+# OpenAI/DeepSeek stream unsigned reasoning as a block (newline after opener).
+# An inline ``<think>...</think>`` that starts the answer is a literal example.
+_LEADING_ADAPTER_THINK_RE = re.compile(
+    r"<(think|thinking)>\n(?:(?!<(?:think|thinking)>\n).)*?</\1>"
+    r"(?=[^\S\n]*(?:\n|\Z))\s*",
+    re.DOTALL,
+)
+
+
+def _unclosed_leading_think(text: str) -> bool:
+    """True when leftover is unfinished adapter reasoning.
+
+    Complete adapter blocks (newline after the opener, closer at end of line)
+    have already been stripped. A leftover that still starts with that form,
+    or with an unclosed redacted/inline tag, is a max_tokens cut-off. A quoted
+    ``</think>`` in unfinished reasoning must not count as a closer.
+    """
+    if text.startswith(("<think>\n", "<thinking>\n", "<think redacted>")):
+        return True
+    for tag in ("think", "thinking"):
+        if text.startswith(f"<{tag}>") and f"</{tag}>" not in text:
+            return True
+    return False
+
+
+def _answer_without_thinking(content: str) -> str:
+    """The answer text with the model's reasoning blocks removed.
+
+    Anthropic thinking is streamed as length-framed
+    ``<think>...<!-- think-sig: ... -->`` blocks. OpenAI/DeepSeek stream a
+    leading ``<think>\\n...\\n</think>`` block. Reuse the adapter's parser for
+    signed/framed blocks: reasoning may contain ``</think>`` itself, and a
+    literal ``<think>`` example that starts the answer must survive
+    (gptme/gptme#6424).
+    """
+    from ..llm.llm_anthropic import _extract_thinking_content  # fmt: skip
+
+    text = _REDACTED_THINK_RE.sub("", content)
+    # Skip the generic leading-unsigned heuristic: it treats a literal tag
+    # example at the start of the answer as reasoning.
+    text = _extract_thinking_content(text, leading_unsigned=False)[1].lstrip()
+    while match := _LEADING_ADAPTER_THINK_RE.match(text):
+        text = text[match.end() :]
+    text = text.strip()
+    # A reply cut off by max_tokens mid-reasoning leaves an unclosed leading block.
+    if _unclosed_leading_think(text):
+        return ""
+    return text
+
+
+@command("btw")
+def cmd_btw(ctx: CommandContext) -> None:
+    """Ask a side question about the conversation without saving it.
+
+    The model sees the conversation so far, but the question and answer are
+    never added to the log, and no tools are offered or executed.
+    """
+    from ..llm import reply  # fmt: skip
+    from ..llm.llm_anthropic import native_web_search_disabled  # fmt: skip
+    from ..llm.models import get_default_model  # fmt: skip
+    from ..logmanager import prepare_messages  # fmt: skip
+    from ..message import Message, is_output_json, is_output_quiet  # fmt: skip
+
+    question = ctx.full_args.strip()
+    if not question:
+        print("Usage: /btw <question>  (ask a side question; not saved)")
+        return
+
+    model = get_default_model()
+    if model is None:
+        print("No model loaded; cannot answer /btw.")
+        return
+
+    # The /btw message itself was already undone by the command decorator.
+    msgs = prepare_messages(
+        ctx.manager.log.messages, ctx.manager.workspace, logdir=ctx.manager.logdir
+    )
+    msgs.append(Message("user", f"{_BTW_INSTRUCTION}\n\nSide question: {question}"))
+
+    # tools=None: no tool schemas are offered. The answer is never appended to
+    # the log or passed to execute_msg, so any tool block in it is ignored.
+    # The Anthropic adapter adds its native search tool from an env var even
+    # when tools=None, so opt this thread's request out of it.
+    with native_web_search_disabled():
+        answer = reply(
+            msgs, model.full, stream=True, tools=None, workspace=ctx.manager.workspace
+        )
+
+    # reply() streams the answer itself only in text mode. In quiet mode (the
+    # TUI captures stdout during commands) and JSON mode it prints nothing, so
+    # show the returned answer through the mode-aware path, still unsaved.
+    # JSON mode: the command wrapper captures stdout and wraps it in one event.
+    # Reasoning models embed <think> blocks (with signature comments) in the
+    # content; drop them so only the answer is shown.
+    if is_output_json() or is_output_quiet():
+        print(_answer_without_thinking(answer.content))
 
 
 def _print_available_models() -> None:

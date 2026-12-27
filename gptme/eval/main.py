@@ -4,6 +4,8 @@ Evals for code generation tools.
 Inspired by a document by Anton Osika and Axel Theorell.
 """
 
+from __future__ import annotations
+
 import csv
 import importlib.util
 import json
@@ -14,37 +16,106 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast, get_args
+from typing import TYPE_CHECKING, cast, get_args
 
 import click
-import multiprocessing_logging
-from tabulate import tabulate
 
-from ..config import get_config
-from ..message import len_tokens
-from ..tools import ToolFormat
 from ..util.git_cmd import GIT_CMD
-from .run import run_evals
-from .suites import suites, tests_default, tests_default_ids, tests_map
-from .types import CaseResult, EvalResult, EvalSpec, ModelConfig, get_effective_format
-
-# Configure logging, including fully-qualified module names
-logging.basicConfig(
-    level=logging.INFO,
-    # helpful in debugging: %(processName)s
-    format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+from .types import (
+    TOOL_FORMATS,
+    CaseResult,
+    EvalResult,
+    EvalSpec,
+    ModelConfig,
+    Status,
+    get_effective_format,
 )
-logging.getLogger("httpx").setLevel(logging.WARNING)
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+    from ..tools import ToolFormat
+
 logger = logging.getLogger(__name__)
+
+
+def configure_logging() -> bool:
+    """Configure root logging for the ``gptme-eval`` CLI and its workers.
+
+    Logging policy: entry points own logging configuration; importing
+    ``gptme.eval`` or any of its submodules must not touch the root logger.
+    This is called from :func:`main` (``gptme-eval`` / ``python -m gptme.eval``)
+    and from explicitly opted-in eval workers (``execute`` / ``act_process``).
+    Spawn and forkserver workers never call ``main()``, so they need that
+    opt-in to restore CLI logging. Returns whether the CLI owns logging;
+    existing host handlers disable worker configuration as well.
+    Applies INFO level with fully-qualified logger names, and quiets
+    ``httpx`` to WARNING when this function is the one installing handlers.
+    ``logging.basicConfig`` is a no-op if the root logger already has handlers,
+    so an embedding application's setup wins — including its ``httpx`` level.
+
+    The handler is bound to ``sys.__stderr__`` rather than the current
+    ``sys.stderr``: embedders such as ``click.testing.CliRunner`` temporarily
+    swap ``sys.stderr`` for a capture buffer and then discard it. Binding to
+    that buffer would leave the root logger writing later records into a dead
+    stream, losing them once the invocation returns.
+
+    Other entry points configure their own logging: ``gptme-dspy`` in its group
+    callback (``-v`` for DEBUG), ``gptme-eval-swebench`` at import of its CLI
+    module, while ``gptme-eval-trends`` and ``gptme-eval-tbench`` only write
+    user-facing output via ``print``/``click.echo``.
+    """
+    already_configured = bool(logging.getLogger().handlers)
+    logging.basicConfig(
+        level=logging.INFO,
+        # helpful in debugging: %(processName)s
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        stream=sys.__stderr__,
+    )
+    if not already_configured:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+    return not already_configured
+
+
+# Heavy dependencies are resolved on first call so that `gptme-eval --help`
+# does not load the model registry, config, eval runner/agents or the suites.
+# They stay module-level names because tests patch them on this module; type
+# checkers see the real signatures.
+if TYPE_CHECKING:
+    from ..config import get_config
+    from ..llm.models import get_model
+    from ..message import len_tokens
+    from .run import run_evals
+else:
+
+    def get_config(*args, **kwargs):
+        from ..config import get_config as _get_config
+
+        return _get_config(*args, **kwargs)
+
+    def get_model(*args, **kwargs):
+        from ..llm.models import get_model as _get_model
+
+        return _get_model(*args, **kwargs)
+
+    def len_tokens(*args, **kwargs):
+        from ..message import len_tokens as _len_tokens
+
+        return _len_tokens(*args, **kwargs)
+
+    def run_evals(*args, **kwargs):
+        from .run import run_evals as _run_evals
+
+        return _run_evals(*args, **kwargs)
 
 
 def in_docker() -> bool:
     """Check if currently running inside a Docker container."""
     try:
-        with open("/proc/1/cgroup") as f:
+        with open("/proc/1/cgroup", encoding="utf-8") as f:
             content = f.read()
             return "docker" in content or "containerd" in content
     except FileNotFoundError:
@@ -163,14 +234,22 @@ def docker_reexec(argv: list[str]) -> None:
         os.chmod(env_file_path, 0o600)
         env_file_args = ["--env-file", env_file_path]
 
+    # Resolve relative overrides against the caller's cwd, as write_results does.
+    # Mount the selected host directory at a stable path inside the container.
+    results_dir = Path(
+        os.environ.get("EVAL_RESULTS_DIR", str(Path(git_root) / "eval_results"))
+    ).resolve()
+
     # Construct docker run command
     docker_cmd = [
         "docker",
         "run",
         "--rm",
         *env_file_args,
+        "-e",
+        "EVAL_RESULTS_DIR=/app/eval_results",
         "-v",
-        f"{git_root}/eval_results:/app/eval_results",
+        f"{results_dir}:/app/eval_results",
         "-v",
         f"{git_root}:/app",
         "-w",
@@ -207,6 +286,8 @@ project_dir = Path(__file__).parent.parent.parent
 
 
 def sort_tests(test_names):
+    from .suites import tests_map  # deferred
+
     # sorts a list of test names by the order they appear in the default tests
     return sorted(
         test_names,
@@ -222,6 +303,8 @@ def resolve_eval_names(eval_names: list[str]) -> list[EvalSpec]:
 
     Raises ValueError if an eval name is not found.
     """
+    from .suites import suites, tests_map  # deferred
+
     evals: list[EvalSpec] = []
     for eval_name in eval_names:
         if eval_name == "all":
@@ -254,6 +337,8 @@ def resolve_eval_names(eval_names: list[str]) -> list[EvalSpec]:
 
 def print_available_tests():
     """Print available eval suites and their tests."""
+    from .suites import suites, tests_default_ids  # deferred
+
     default_names = set(tests_default_ids)
     total_tests = 0
 
@@ -284,6 +369,8 @@ def print_available_tests():
 
 def list_available_tests_json() -> dict:
     """Return available eval suites and tests as a JSON-serializable dict."""
+    from .suites import suites, tests_default_ids  # deferred
+
     default_names = set(tests_default_ids)
     suites_data = []
     total = 0
@@ -348,6 +435,8 @@ def print_model_results(model_results: dict[ModelConfig, list[EvalResult]]):
 
 
 def print_model_results_table(model_results: dict[ModelConfig, list[EvalResult]]):
+    from tabulate import tabulate  # deferred: only needed to print tables
+
     test_names = sort_tests(
         {result.name for results in model_results.values() for result in results}
     )
@@ -384,6 +473,8 @@ def print_model_results_table(model_results: dict[ModelConfig, list[EvalResult]]
 
 
 def aggregate_and_display_results(result_files: list[str]):
+    from tabulate import tabulate  # deferred: only needed to print tables
+
     all_results: dict[ModelConfig, dict[str, dict]] = {}
     for file in result_files:
         for config, model_results in read_results_from_csv(file).items():
@@ -465,7 +556,7 @@ def aggregate_and_display_results(result_files: list[str]):
 )
 @click.option(
     "--tool-format",
-    type=click.Choice(get_args(ToolFormat)),
+    type=click.Choice(TOOL_FORMATS),
     help="Tool format to use. Can also be specified per model with @format.",
 )
 @click.option(
@@ -539,6 +630,13 @@ def aggregate_and_display_results(result_files: list[str]):
     is_flag=True,
     help="Disable lesson auto-inclusion during eval runs (for no-context baselines).",
 )
+@click.option(
+    "--system",
+    "system_prompt",
+    default=None,
+    help="Base system prompt for gptme agents [full|full-noexamples|short|<custom>]. "
+    "Defaults to 'full'. Use a separate EVAL_RESULTS_DIR per value to compare arms.",
+)
 def main(
     eval_names_or_result_files: list[str],
     _model: list[str],
@@ -557,6 +655,7 @@ def main(
     trend_days: int = 90,
     adversarial: bool = False,
     no_lessons: bool = False,
+    system_prompt: str | None = None,
 ):
     """
     Run evals for gptme.
@@ -566,6 +665,8 @@ def main(
 
     Output from evals will be captured, unless a single eval is run, and saved to the results directory.
     """
+    cli_logging = configure_logging()
+
     if leaderboard:
         results_dir = Path(
             os.environ.get("EVAL_RESULTS_DIR", project_dir / "eval_results")
@@ -629,9 +730,6 @@ def main(
         docker_reexec(sys.argv)
         # docker_reexec will exit, so this line is never reached
 
-    # init
-    multiprocessing_logging.install_mp_handler()
-
     config = get_config()
 
     # Generate model+format combinations
@@ -639,10 +737,9 @@ def main(
     if config.get_env("OPENAI_API_KEY"):
         default_models.extend(
             [
-                "openai/gpt-4o@tool",
-                "openai/gpt-4o@markdown",
-                "openai/gpt-4o@xml",
-                "openai/gpt-4o-mini@tool",
+                "openai/gpt-6-luna@tool",
+                "openai/gpt-6-luna@markdown",
+                "openai/gpt-6-luna@xml",
             ]
         )
     if config.get_env("ANTHROPIC_API_KEY"):
@@ -663,7 +760,8 @@ def main(
             ]
         )
     if config.get_env("GEMINI_API_KEY"):
-        default_models.extend(["gemini/gemini-2.5-flash"])
+        # Resolve centrally, but persist the concrete version in eval results.
+        default_models.append(get_model("gemini").full)
 
     # Process model specifications into typed ModelConfig objects
     model_configs: list[ModelConfig] = []
@@ -677,7 +775,7 @@ def main(
 
         # No format specified (or @ was part of model name): use provided default or test all formats
         formats: list[ToolFormat] = (
-            [cast(ToolFormat, tool_format)]
+            [cast("ToolFormat", tool_format)]
             if tool_format
             else ["markdown", "xml", "tool"]
         )
@@ -816,21 +914,34 @@ def main(
             )
 
     if not evals_to_run:
+        from .suites import tests_default  # deferred
+
         evals_to_run = tests_default
 
     if not json_output:
         print("=== Running evals ===")
-    model_results = run_evals(
-        evals_to_run,
-        model_configs,
-        timeout,
-        parallel,
-        use_docker,
-        include_user_context=user_context,
-        adversarial=adversarial,
-        no_lessons=no_lessons,
-    )
-    if not json_output:
+    from .run import EvalInterrupted  # deferred
+
+    exit_code = 0
+    try:
+        with _multiprocessing_logging():
+            model_results = run_evals(
+                evals_to_run,
+                model_configs,
+                timeout,
+                parallel,
+                use_docker,
+                include_user_context=user_context,
+                adversarial=adversarial,
+                no_lessons=no_lessons,
+                system_prompt=system_prompt,
+                cli_logging=cli_logging,
+            )
+    except EvalInterrupted as e:
+        # Write the evals that finished; they were already paid for (#5902).
+        model_results, exit_code = e.results, 130
+        print("=== Interrupted: writing finished results ===", file=sys.stderr)
+    if not json_output and not exit_code:
         print("=== Finished ===")
 
     if json_output:
@@ -848,12 +959,51 @@ def main(
     # Write results to CSV (and JSON if flag set)
     write_results(model_results, write_json=json_output, json_data=json_data)
 
-    sys.exit(0)
+    sys.exit(exit_code)
+
+
+@contextmanager
+def _multiprocessing_logging() -> Generator[None, None, None]:
+    """Route root-logger output through multiprocess-safe handlers while evals run.
+
+    ``multiprocessing_logging.install_mp_handler()`` replaces every root handler
+    with a ``MultiProcessingHandler`` wrapper that, on emit, mutates the record in
+    place (clearing ``exc_info`` after caching ``exc_text``). Left installed, the
+    wrappers outlive the eval run: in a long-lived process (e.g. a pytest worker)
+    they keep wrapping whatever handlers were on the root logger at install time
+    and strip ``exc_info`` from every later record before other handlers see it.
+    Scope the wrappers to the eval run and restore the original handlers after.
+    """
+    import multiprocessing_logging  # deferred: only needed while evals run
+
+    root = logging.getLogger()
+    before = list(root.handlers)
+    multiprocessing_logging.install_mp_handler(root)
+    wrappers = [
+        h
+        for h in root.handlers
+        if isinstance(h, multiprocessing_logging.MultiProcessingHandler)
+        and h not in before
+    ]
+    try:
+        yield
+    finally:
+        # Restore the original handler list first so no new records are routed
+        # to the wrappers while we drain and halt their receive threads.
+        # Replace in-place so references held by e.g. pytest's LogCaptureFixture
+        # remain valid.
+        root.handlers[:] = before
+        # Now stop each wrapper's receive thread.  MultiProcessingHandler.close()
+        # would also close the wrapped handler which we don't own, so only
+        # signal the receive thread and wait for it to drain.
+        for wrapper in wrappers:
+            wrapper._is_closed = True
+            wrapper._receive_thread.join(5.0)
 
 
 def _read_case_results(cases_file: Path) -> Generator[CaseResult, None, None]:
     if cases_file.exists():
-        with open(cases_file, newline="") as csvfile:
+        with open(cases_file, encoding="utf-8", newline="") as csvfile:
             reader = csv.DictReader(csvfile)
             for row in reader:
                 yield CaseResult(
@@ -864,7 +1014,7 @@ def _read_case_results(cases_file: Path) -> Generator[CaseResult, None, None]:
 
 
 def _write_case_results(cases_file: Path, results: list[CaseResult]):
-    with open(cases_file, "w", newline="") as csvfile:
+    with open(cases_file, "w", encoding="utf-8", newline="") as csvfile:
         fieldnames = ["Case", "Passed", "Duration"]
         writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
         writer.writeheader()
@@ -879,7 +1029,8 @@ def _write_case_results(cases_file: Path, results: list[CaseResult]):
 
 def read_log_file(file_path: Path) -> str:
     if file_path.exists():
-        with open(file_path) as f:
+        # Logs written before the UTF-8 change hold locale-codec bytes.
+        with open(file_path, encoding="utf-8", errors="replace") as f:
             return f.read()
     return ""
 
@@ -887,7 +1038,7 @@ def read_log_file(file_path: Path) -> str:
 def read_results_from_csv(filename: str) -> dict[ModelConfig, list[EvalResult]]:
     model_results: dict[ModelConfig, list[EvalResult]] = defaultdict(list)
     results_dir = Path(filename).parent
-    with open(filename, newline="") as csvfile:
+    with open(filename, encoding="utf-8", errors="replace", newline="") as csvfile:
         reader = csv.DictReader(csvfile)
         for row in reader:
             model_name = row["Model"]
@@ -895,13 +1046,13 @@ def read_results_from_csv(filename: str) -> dict[ModelConfig, list[EvalResult]]:
 
             if tool_format:
                 # New format: separate columns
-                if tool_format not in get_args(ToolFormat):
+                if tool_format not in TOOL_FORMATS:
                     logger.warning(
                         f"Unknown tool format '{tool_format}' in CSV, skipping row"
                     )
                     continue
                 config = ModelConfig(
-                    model=model_name, tool_format=cast(ToolFormat, tool_format)
+                    model=model_name, tool_format=cast("ToolFormat", tool_format)
                 )
                 test_dir = results_dir / model_name / tool_format / row["Test"]
                 if not test_dir.exists():
@@ -917,10 +1068,25 @@ def read_results_from_csv(filename: str) -> dict[ModelConfig, list[EvalResult]]:
                 test_dir = results_dir / model_name / row["Test"]
 
             cost_usd_str = row.get("Cost USD", "")
+            csv_status = row.get("Status")
+            status: Status = "success" if row["Passed"] == "true" else "error"
+            if csv_status in get_args(Status):
+                status = cast(Status, csv_status)
+            cases_file = test_dir / "cases.csv"
+            cases = list(_read_case_results(cases_file))
+            if not cases:
+                # Without checker details, retain the CSV's aggregate outcome.
+                cases = [
+                    CaseResult(
+                        name="CSV aggregate",
+                        passed=row["Passed"] == "true",
+                        duration=0.0,
+                    )
+                ]
             result = EvalResult(
                 name=row["Test"],
-                status="success" if row["Passed"] == "true" else "error",
-                results=list(_read_case_results(test_dir / "cases.csv")),
+                status=status,
+                results=cases,
                 timings={
                     "gen": float(row["Generation Time"]),
                     "run": float(row["Run Time"]),
@@ -1055,7 +1221,7 @@ def write_results(
 
     csv_filename = results_dir / "eval_results.csv"
 
-    with open(csv_filename, "w", newline="") as csvfile:
+    with open(csv_filename, "w", encoding="utf-8", newline="") as csvfile:
         fieldnames = [
             "Model",
             "Tool Format",
@@ -1078,6 +1244,7 @@ def write_results(
             "Commit Hash",
             "Log Dir",
             "Workspace Dir",
+            "Status",
         ]
         writer = csv.DictWriter(csvfile, fieldnames=fieldnames, lineterminator="\n")
 
@@ -1105,7 +1272,7 @@ def write_results(
                 streams = ["gen_stdout", "gen_stderr", "run_stdout", "run_stderr"]
                 for stream in streams:
                     stream_file = test_dir / f"{stream}.txt"
-                    with open(stream_file, "w", newline="\n") as f:
+                    with open(stream_file, "w", encoding="utf-8", newline="\n") as f:
                         f.write(getattr(result, stream))
 
                 row = {
@@ -1113,6 +1280,7 @@ def write_results(
                     "Tool Format": config.tool_format,
                     "Test": result.name,
                     "Passed": "true" if passed else "false",
+                    "Status": result.status,
                     "Score": score,
                     "Tool Calls": result.tool_calls,
                     "Num Steps": result.num_steps,
@@ -1141,7 +1309,7 @@ def write_results(
         if json_data is None:
             json_data = results_to_json(model_results, commit_hash=commit_hash)
         json_filename = results_dir / "eval_results.json"
-        with open(json_filename, "w") as f:
+        with open(json_filename, "w", encoding="utf-8") as f:
             json.dump(json_data, f, indent=2)
         print(f"\nJSON results saved to {json_filename.resolve()}", file=_status_file)
 

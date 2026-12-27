@@ -15,11 +15,19 @@ from pathlib import Path
 from ..llm import _chat_complete, list_available_providers
 from ..message import Message
 from ..util.ask_execute import execute_with_confirmation
+from ..util.file_write import write_text_preserving_original
+from ..util.workspace import (
+    check_not_conversation_config,
+    current_workspace,
+    resolve_in_workspace,
+)
 from .base import (
     Parameter,
     ToolSpec,
     ToolUse,
+    file_newline,
     get_path,
+    read_text_lf,
 )
 
 # Prompt from Morph Fast Apply v2 documentation
@@ -66,13 +74,14 @@ def is_openrouter_available() -> bool:
 
 def preview_morph(content: str, path: Path | None) -> str | None:
     """Prepare preview content for morph operation."""
-    if not path or not path.exists():
-        return "File does not exist"
-
     try:
+        if not path or not path.exists():
+            return "File does not exist"
+        if not path.is_file():
+            return f"Cannot morph `{path}`: not a regular file"
+
         # Read original content
-        with open(path, encoding="utf-8") as f:
-            original_content = f.read()
+        original_content = read_text_lf(path)
 
         # Generate a diff between original and edited content
         diff_lines = list(
@@ -116,9 +125,10 @@ def execute_morph(
     # Resolve path and check for path traversal
     # (matches the same pattern used by save/patch/append tools)
     path_display = file_path
-    file_path = file_path.expanduser().resolve()
+    file_path = resolve_in_workspace(file_path)
+    check_not_conversation_config(file_path)
     if not path_display.is_absolute():
-        cwd = Path.cwd().resolve()
+        cwd = current_workspace()
         try:
             file_path.relative_to(cwd)
         except ValueError as err:
@@ -128,9 +138,14 @@ def execute_morph(
             ) from err
 
     try:
+        if file_path.exists() and not file_path.is_file():
+            yield Message(
+                "system", f"Cannot morph `{path_display}`: not a regular file"
+            )
+            return
+
         # Read the original file
-        with open(file_path, encoding="utf-8") as f:
-            original_content = f.read()
+        original_content = read_text_lf(file_path)
     except FileNotFoundError:
         yield Message("system", f"Error: File not found: {file_path}")
         return
@@ -146,17 +161,24 @@ def execute_morph(
 
     # Call Morph via OpenRouter
     try:
-        response, _metadata = _chat_complete(
+        response, metadata = _chat_complete(
             messages, "openrouter/morph/morph-v3-fast", tools=None
         )
     except Exception as e:
         yield Message("system", f"Error: failed Morph API call: {e}")
         return
 
-    edited_content = response.strip()
+    # A cut-off reply would otherwise replace the file with a truncated tail.
+    if metadata and metadata.get("incomplete"):
+        yield Message(
+            "system",
+            "Error: Morph response was cut off at the output token limit; "
+            "the edit was not applied. Retry with a smaller edit.",
+        )
+        return
 
-    # Check if Morph actually returned edited content
-    if not edited_content:
+    # Reject empty responses without stripping meaningful indentation or newlines.
+    if not response.strip():
         yield Message("system", "Error: Morph returned empty content")
         return
 
@@ -168,7 +190,7 @@ def execute_morph(
 
     # Use execute_with_confirmation with the edited content
     yield from execute_with_confirmation(
-        edited_content,
+        response,
         args,
         kwargs,
         execute_fn=execute_morph_with_verification,
@@ -180,6 +202,31 @@ def execute_morph(
     )
 
 
+def _normalize_response(response: str, source: str) -> str:
+    """Normalize provider line endings and retain trailing CRs on unchanged lines.
+
+    Normalize provider CRLF boundaries before aligning the lines. Recover
+    unchanged source lines verbatim, even when the provider omits the final LF.
+    """
+    normalized = response.replace("\r\n", "\n")
+    if "\r" not in source:
+        return normalized
+
+    source_lines = source.split("\n")
+    lines = normalized.split("\n")
+    matcher = difflib.SequenceMatcher(
+        None,
+        [line.rstrip("\r") for line in source_lines],
+        [line.rstrip("\r") for line in lines],
+        autojunk=False,
+    )
+    for source_start, response_start, size in matcher.get_matching_blocks():
+        lines[response_start : response_start + size] = source_lines[
+            source_start : source_start + size
+        ]
+    return "\n".join(lines)
+
+
 def execute_morph_impl(
     content: str,
     path: Path | None,
@@ -188,11 +235,15 @@ def execute_morph_impl(
     """Actual morph implementation - writes the edited content to file."""
     if not path:
         raise ValueError("Error: No file path provided")
-
     try:
+        # Confirmation may have left time for the source to become a FIFO or device.
+        # This admission check is not an atomic guarantee against later path swaps.
+        if path.exists() and not path.is_file():
+            yield Message("system", f"Cannot morph `{path}`: not a regular file")
+            return
+
         # Read current content to verify it hasn't changed
-        with open(path, encoding="utf-8") as f:
-            current_content = f.read()
+        current_content = read_text_lf(path)
 
         # Verify that the file hasn't changed since we generated the patch
         if current_content != expected_original_content:
@@ -204,8 +255,8 @@ def execute_morph_impl(
             )
             return
 
-        # Check if content actually changed
-        if content == current_content:
+        text = _normalize_response(content, current_content)
+        if text == current_content:
             yield Message(
                 "system", f"Warning: Morph edit resulted in no changes to `{path}`"
             )
@@ -215,16 +266,19 @@ def execute_morph_impl(
         diff_lines = list(
             difflib.unified_diff(
                 current_content.splitlines(),
-                content.splitlines(),
+                text.splitlines(),
                 fromfile=str(path),
                 tofile=str(path),
                 lineterm="",
             )
         )
 
-        # Write the edited content back to file
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
+        # Write the edited content back to file, keeping its line endings
+        newline = file_newline(path)
+        # Validate UTF-8 before touching the file, then replace it atomically so an
+        # encode error or a full disk cannot leave the target truncated.
+        text.encode("utf-8")
+        write_text_preserving_original(path, text, newline=newline)
 
         # Provide detailed success message with diff
         if diff_lines:
@@ -241,7 +295,7 @@ def execute_morph_impl(
 
     except FileNotFoundError:
         raise ValueError(
-            f"Morph failed: No such file or directory `{path}` (pwd: `{Path.cwd()}`)"
+            f"Morph failed: No such file or directory `{path}` (pwd: `{current_workspace()}`)"
         ) from None
     except PermissionError:
         raise ValueError(
@@ -259,6 +313,7 @@ tool = ToolSpec(
     execute=execute_morph,
     block_types=["morph"],
     available=is_openrouter_available,
+    available_hint="morph needs an OpenRouter API key (OPENROUTER_API_KEY)",
     parameters=[
         Parameter(
             name="path",

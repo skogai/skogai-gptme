@@ -44,12 +44,72 @@ reading. Many power users run with ``--no-confirm`` most of the time. That is a
 reasonable choice *when the rest of this page is in place*, and a risky one when
 it isn't.
 
+A subagent cannot ask you anything. When its parent session asks before running
+tools, the subagent runs only what would be approved without asking (read-only
+tools and allowlisted shell commands) and skips the rest, telling the model why.
+To let subagents edit files and run other commands, start gptme with
+``--no-confirm``, or approve everything in the parent session (answer ``a`` in
+the terminal, or choose "Accept for this session" in the web UI). Approving a
+single call, or the next few, does not carry over. A subagent of a terminal
+session can still read files outside the workspace. Where the web UI would ask
+you before such a read, whether by the ``read`` tool or by an allowlisted shell
+command such as ``cat ../secret.txt``, its subagents skip it.
+
 .. note::
 
-   gptme also has experimental autonomy presets (``--gear 0``–``4``, bundling tools,
-   profile, and confirmations) and an OS-level sandbox for the shell and Python
-   tools (``GPTME_SANDBOX``). Neither is widely used yet: expect rough edges, and
-   check that they behave as you expect before relying on them.
+   gptme has an OS-level sandbox for the shell and Python tools
+   (``GPTME_SANDBOX``). It is not widely used yet: expect rough edges, and check
+   that it behaves as you expect before relying on it. To restrict a session
+   instead, combine ``--tools`` with an :doc:`agent profile <profiles>`.
+
+Saved approvals
+~~~~~~~~~~~~~~~
+
+In the server and web UI, "Accept for this session" saves a per-conversation
+tool approval policy. The grant is stored outside the conversation log and
+config, so an accidental ``approval_policy = "session"`` edit in
+``config.toml`` cannot grant it. That is a guard against mistakes, and it is
+**not a security boundary** against a tool that deliberately acts as the same
+user. Such a tool can read the conversation nonce and forge the saved record,
+or rewrite the installed gptme code. To make consent resist a deliberately
+acting tool, run tools under a separate user or a filesystem sandbox or
+container; gptme does not do that by default, so normal CLI and unsandboxed
+server behavior keeps the server user's access to logs, config, server state,
+and installed code.
+
+``GPTME_SANDBOX`` does not close this either. The ``bwrap`` and ``firejail``
+backends confine only shell commands. With the default mounts, and while the
+logdir and gptme's state directory sit outside the workspace, those commands
+cannot see the nonce or the saved record; ``GPTME_SANDBOX_RO_HOME=1`` exposes
+both read-only. File tools such as ``save``, ``append``, ``patch``, and
+``read`` still run inside the gptme process with the server user's access and
+accept absolute paths by default, and so does the Python tool under those
+backends. The write tools and Python can forge the record; ``read`` can expose
+the nonce. The ``docker`` and ``wasmtime`` backends confine only Python and
+leave shell commands on the host.
+
+Automatic approvals in the server
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The server runs some tool calls without asking.
+``GPTME_TOOL_AUTO_APPROVE`` selects which:
+
+- ``read-only`` (default): ``read`` of files in the workspace, other tools
+  declared read-only, and allowlisted shell commands such as ``ls``, ``cat`` and
+  ``grep`` that name only paths in the workspace.
+- ``workspace-write``: also ``save``, ``append`` and ``patch`` of files in the
+  workspace, except hidden files, ``gptme.toml`` and agent instruction files.
+  Written files can be run later by hooks such as pre-commit without a prompt.
+- ``off``: ask about every call.
+
+Set it in the server's environment, or as ``TOOL_AUTO_APPROVE`` under ``[env]``
+in the user config. Project and conversation config cannot change it. Nothing is
+auto-approved when the workspace contains the home directory.
+
+Commands that run code (``pytest``, ``npm run build``) always ask, as does any
+call the guardrails (see ``gptme/hooks/guardrails.py``) would block. This reduces prompts and is
+not a sandbox: a recursive search such as ``grep -r`` can still print secrets
+stored in workspace files.
 
 What actually keeps you safe
 ----------------------------
@@ -63,7 +123,7 @@ Blast radius
 
 Your laptop is a high-stakes place for an unsupervised agent: it holds SSH keys,
 cloud credentials, password managers, logged-in browser sessions, and personal
-files. A dedicated environment, such as a container or VM holding only the
+files. A dedicated environment, such as a :doc:`container <docker>` or VM holding only the
 repositories, tools, and scoped credentials the agent needs, can be let loose far
 more safely. gptme's own autonomous agents, like `Bob <https://github.com/TimeToBuildBob>`__
 (an autonomous agent that helps develop gptme; see :doc:`agents`), run this way: in their own
@@ -91,8 +151,10 @@ resists it reliably.
 
 - The dangerous combination is **untrusted input + powerful tools + valuable
   credentials**. Remove at least one of them.
-- gptme screens tool output for common injection patterns and warns the model (on
-  by default; see ``GPTME_INJECTION_HYGIENE``). This helps, but it isn't a guarantee.
+- gptme screens tool output, and pages fetched for URLs in your prompt, for common
+  injection patterns and warns the model (on by default; see
+  ``GPTME_INJECTION_HYGIENE``). Fetched pages are also labeled as untrusted external
+  content. This helps, but it isn't a guarantee.
 - Review ``gptme.toml`` before working in an unfamiliar repository; see
   `Project Configuration Trust`_.
 
@@ -104,9 +166,13 @@ your model provider, and tools like the shell and browser can send it anywhere e
 
 - Keep production credentials out of reach of unattended sessions. Prefer scoped,
   fine-grained tokens and a dedicated account for agent work.
-- ``GPTME_GUARDRAILS=enforce`` blocks clearly destructive commands (``rm -rf /``,
-  ``curl … | bash``) and reads of common secret paths such as ``~/.ssh`` and
-  ``.env``. By default it only logs what it would block.
+- ``GPTME_GUARDRAILS=enforce`` blocks reads of common secret paths such as
+  ``~/.ssh`` and ``.env``, and commands that print credentials (``env``,
+  ``set -x``). By default gptme only warns about them: in the terminal, and in the
+  web UI and the browser extension on the card that asks you to approve the call.
+- Clearly destructive commands (``rm -rf /``, ``curl … | bash``) are refused by the
+  shell tool in every mode. Sent through tmux, watch or ipython, they are only
+  blocked with ``enforce``, and get a warning by default.
 - With a router such as OpenRouter, "your model provider" can be any of several
   third-party hosts, with different data policies, jurisdictions, and
   trustworthiness. Pin hosts you trust for sensitive work; see
@@ -180,10 +246,51 @@ carries the same risks.
    Similarly, ``base_prompt`` and ``prompt`` can instruct the model to take
    unwanted actions.
 
+gptme asks once per workspace to approve the shell commands in ``gptme.toml``
+(trust-on-first-use). Approval is keyed to the config text, not the files that
+text points at: a later edit of a ``context_cmd`` script, hook or MCP command,
+plugin directory, or ``repo: local`` pre-commit entry still runs under the stored
+approval until the config string itself changes. Review those files with the
+config.
+
+The same approval covers ``[lessons] dirs`` entries that lead outside the
+workspace, including through a symlink. Until then they are ignored; entries
+inside the workspace always load.
+
+To see which directories you approved, and to take an approval back:
+
+.. code-block:: bash
+
+    gptme-util trust list
+    gptme-util trust revoke path/to/project
+
+gptme then asks again the next time you start it there. A session that is already
+running keeps the settings it started with, such as environment variables, plugins
+and MCP servers. End it if you no longer trust the project.
+
+``[plugin.*]`` tables, ``base_prompt`` / ``prompt``, and
+``context.scout_model`` shape the model prompt rather than executing code, so
+they are not gated as shell commands. Review them with the rest of
+``gptme.toml``.
+
 Just as you wouldn't run ``make`` or ``npm install`` in a malicious repository
 without looking first, review ``gptme.toml`` before running ``gptme`` in a new
 repository. In automated environments, set ``--workspace`` explicitly to
 directories you control.
+
+Environment files
+~~~~~~~~~~~~~~~~~
+
+gptme does not load a ``.env`` file from the workspace or the working directory:
+such a file is repository content. It reads every existing ``.env`` from the
+gptme source checkout (when run from one), then ``~/.env``, then
+``~/.config/gptme/.env``. Earlier files win: ``python-dotenv`` does not override
+variables that are already set. Use those files, exported variables, or
+``[env]`` in ``gptme.toml`` (which needs approval) for keys. Workspace and cwd
+``.env`` files are never loaded.
+
+``GPTME_TRUST_PROJECT_SHELL`` is read only from the environment gptme was
+launched with.
 
 Tool-specific notes
 -------------------

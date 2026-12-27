@@ -1,6 +1,8 @@
 import {
   iframeSrcOrigin,
   isAllowedIframeSrc,
+  isAuthGatedPreviewSrc,
+  previewRoute,
   resolvePanelSrc,
   resolveSandbox,
   sandboxHasOpaqueOrigin,
@@ -23,6 +25,14 @@ describe('isAllowedIframeSrc', () => {
   it('rejects protocol-relative and backslash-prefixed values', () => {
     expect(isAllowedIframeSrc('//evil.example.com')).toBe(false);
     expect(isAllowedIframeSrc('/\\evil.example.com')).toBe(false);
+  });
+
+  it('rejects ASCII control characters that browsers strip before URL parsing', () => {
+    expect(isAllowedIframeSrc('/\t/evil.com/x')).toBe(false);
+    expect(isAllowedIframeSrc('/\n/evil.com/x')).toBe(false);
+    expect(isAllowedIframeSrc('/\r\\evil.com/x')).toBe(false);
+    expect(isAllowedIframeSrc('/preview/\x00app')).toBe(false);
+    expect(isAllowedIframeSrc('http://localhost:8080/\x7f')).toBe(false);
   });
 
   it('rejects arbitrary external origins', () => {
@@ -123,6 +133,12 @@ describe('resolvePanelSrc', () => {
     expect(resolvePanelSrc('/api/v1/instances/abc/..%2fadmin', api)).toBe('');
   });
 
+  it('refuses srcs that contain ASCII control characters', () => {
+    expect(resolvePanelSrc('/\t/evil.com/x', api)).toBe('');
+    expect(resolvePanelSrc('/\n/evil.com/x', api)).toBe('');
+    expect(resolvePanelSrc('/\r\\evil.com/x', api)).toBe('');
+  });
+
   it('produces a src that the allowlist then accepts', () => {
     const resolved = resolvePanelSrc('/preview/5173/', api);
     expect(isAllowedIframeSrc(resolved, urlOrigin(api))).toBe(true);
@@ -211,5 +227,59 @@ describe('sandboxHasOpaqueOrigin', () => {
     // allow-same-origin without allow-scripts survives resolveSandbox and
     // preserves the frame origin.
     expect(sandboxHasOpaqueOrigin(['allow-same-origin'])).toBe(false);
+  });
+});
+
+describe('isAuthGatedPreviewSrc', () => {
+  const base = 'https://fleet.gptme.ai/api/v1/instances/abc';
+  it('flags preview routes on a remote instance origin with bearer auth', () => {
+    expect(isAuthGatedPreviewSrc(`${base}/preview/5173/`, base, true)).toBe(true);
+    expect(isAuthGatedPreviewSrc(`${base}/preview/5173`, base, true)).toBe(true);
+  });
+  it('ignores srcs when the connection has no bearer auth', () => {
+    expect(isAuthGatedPreviewSrc(`${base}/preview/5173/`, base)).toBe(false);
+    expect(isAuthGatedPreviewSrc(`${base}/preview/5173/`, base, false)).toBe(false);
+  });
+  it('ignores loopback, non-preview, and foreign-origin srcs', () => {
+    const local = 'http://localhost:5700';
+    expect(isAuthGatedPreviewSrc(`${local}/preview/5173/`, local, true)).toBe(false);
+    expect(isAuthGatedPreviewSrc(`${base}/files/x`, base, true)).toBe(false);
+    expect(isAuthGatedPreviewSrc('https://other.example/preview/5173/', base, true)).toBe(false);
+    expect(isAuthGatedPreviewSrc(`${base}/preview/5173/`, undefined, true)).toBe(false);
+  });
+  it('only matches under the instance base path', () => {
+    expect(isAuthGatedPreviewSrc('https://fleet.gptme.ai/preview/5173/', base, true)).toBe(false);
+    expect(isAuthGatedPreviewSrc(`${base}/foo/preview/5173/`, base, true)).toBe(false);
+  });
+});
+
+describe('previewRoute', () => {
+  const base = 'http://127.0.0.1:5700/instances/a';
+
+  it('splits a preview URL of the connected server', () => {
+    expect(previewRoute(`${base}/preview/5173/docs/a.html?x=1`, `${base}/`)).toEqual({
+      base,
+      port: '5173',
+      rest: 'docs/a.html?x=1',
+    });
+    expect(previewRoute(`${base}/preview/5173`, base)).toEqual({ base, port: '5173', rest: '' });
+    expect(previewRoute(`${base}/preview/5173?a=1`, base)?.rest).toBe('?a=1');
+    const spelled = 'https://GPTme.example.com:443/';
+    expect(previewRoute(resolvePanelSrc('/preview/5173/', spelled), spelled)).toEqual({
+      base: 'https://gptme.example.com',
+      port: '5173',
+      rest: '',
+    });
+    expect(previewRoute('/preview/5173/')).toEqual({ base: '', port: '5173', rest: '' });
+  });
+
+  it.each([
+    'http://127.0.0.1:5700/preview/5173/',
+    'http://localhost:5173/',
+    `${base}/api/v2/conversations`,
+    `${base}/preview/x/`,
+    `${base}/preview/5173/~ticket/abc/`,
+  ])('leaves %s alone', (src) => {
+    expect(previewRoute(src, base)).toBeNull();
   });
 });

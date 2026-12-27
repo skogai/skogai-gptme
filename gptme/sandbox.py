@@ -44,7 +44,15 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .util.install import get_extras_install_command
+from .util.workspace import get_sandbox_root
+
 logger = logging.getLogger(__name__)
+
+# Largest timeout that still fits poll()'s signed 32-bit millisecond argument
+# used by subprocess.communicate(timeout=...).
+_MAX_TIMEOUT_SECONDS = 2_147_483
+_MAX_TIMEOUT_DIGITS = len(str(_MAX_TIMEOUT_SECONDS))
 
 # Environment variables that are safe to pass into the sandbox.
 # The API key vars are included so the agent can still call the LLM.
@@ -80,6 +88,7 @@ _DEFAULT_ENV_ALLOWLIST = frozenset(
         "GIT_COMMITTER_EMAIL",
         # gptme internal
         "GPTME_SHELL_TIMEOUT",
+        "GPTME_SHELL_FOREGROUND_TIMEOUT",
         "GPTME_SHELL_TRUNC_PRE_TOKENS",
         "GPTME_SHELL_TRUNC_POST_TOKENS",
     ]
@@ -113,18 +122,57 @@ class SandboxConfig:
     @classmethod
     def from_env(cls, workspace: Path | None = None) -> SandboxConfig:
         """Build a SandboxConfig from environment variables."""
-        backend = os.environ.get("GPTME_SANDBOX", "none").lower()
+        # Normalize like sandbox_enabled_from_env, so both agree on the value:
+        # " docker " means docker, and an empty value means no sandbox.
+        backend = os.environ.get("GPTME_SANDBOX", "none").strip().lower() or "none"
 
         allow_network = os.environ.get("GPTME_SANDBOX_NET", "0") == "1"
         ro_home = os.environ.get("GPTME_SANDBOX_RO_HOME", "0") == "1"
         docker_image = os.environ.get("GPTME_SANDBOX_DOCKER_IMAGE", "python:3.12-slim")
         # Only Docker and Wasmtime backends use a timeout. Do not let a stale or
         # malformed setting break shell or IPython execution.
-        timeout = (
-            int(os.environ.get("GPTME_SANDBOX_TIMEOUT", "30"))
-            if backend in ("docker", "wasmtime")
-            else 30
-        )
+        timeout = 30
+        if backend in ("docker", "wasmtime"):
+            raw_timeout = os.environ.get("GPTME_SANDBOX_TIMEOUT", "").strip()
+            if raw_timeout:
+                # int() raises ValueError for decimal strings longer than
+                # sys.get_int_max_str_digits() (4300 by default), which would
+                # misreport an unambiguously oversized value as malformed.
+                decimal_timeout = raw_timeout.removeprefix("+")
+                if decimal_timeout.isascii() and decimal_timeout.isdecimal():
+                    # Count significant digits, not padding; normalize before
+                    # int() as even leading zeros count toward its digit limit.
+                    decimal_timeout = decimal_timeout.lstrip("0") or "0"
+                else:
+                    decimal_timeout = raw_timeout
+                if (
+                    decimal_timeout.isascii()
+                    and decimal_timeout.isdecimal()
+                    and len(decimal_timeout) > _MAX_TIMEOUT_DIGITS
+                ):
+                    parsed = _MAX_TIMEOUT_SECONDS + 1
+                else:
+                    try:
+                        parsed = int(decimal_timeout)
+                    except ValueError:
+                        parsed = 0
+                # Non-positive values time out immediately; larger values would
+                # overflow poll()'s signed 32-bit millisecond timeout in
+                # communicate(), so clamp them to the largest poll-safe value.
+                if parsed > 0:
+                    timeout = min(parsed, _MAX_TIMEOUT_SECONDS)
+                    if timeout != parsed:
+                        logger.warning(
+                            "GPTME_SANDBOX_TIMEOUT value %r exceeds the maximum of "
+                            "%ds, clamping",
+                            raw_timeout,
+                            _MAX_TIMEOUT_SECONDS,
+                        )
+                else:
+                    logger.warning(
+                        "Invalid GPTME_SANDBOX_TIMEOUT value %r, using 30s",
+                        raw_timeout,
+                    )
         python_wasm_path = (
             Path(os.environ["GPTME_SANDBOX_PYTHON_WASM"])
             if "GPTME_SANDBOX_PYTHON_WASM" in os.environ
@@ -151,7 +199,8 @@ class SandboxConfig:
             return True, "no-op sandbox (passthrough)"
         if self.backend == "wasmtime":
             if importlib.util.find_spec("wasmtime") is None:
-                return False, "wasmtime not installed. Run: pip install wasmtime"
+                command = get_extras_install_command("sandbox")
+                return False, f"wasmtime not installed. Run: {command}"
             return True, "wasmtime Python bindings available"
         if self.backend == "docker":
             tool = "docker"
@@ -178,6 +227,59 @@ def wrap_shell_cmd(config: SandboxConfig, cmd: list[str]) -> list[str]:
     if config.backend == "bwrap":
         return _bwrap_cmd(config, cmd)
     return cmd
+
+
+def sandbox_enabled_from_env() -> bool:
+    """Whether ``GPTME_SANDBOX`` names an enabled backend.
+
+    Reads only that one variable: availability probes (``gptme --help``, the
+    tool listing) must not fail on unrelated settings, e.g. a malformed
+    ``GPTME_SANDBOX_TIMEOUT``.
+    """
+    return os.environ.get("GPTME_SANDBOX", "none").strip().lower() not in (
+        "",
+        "none",
+    )
+
+
+def sandbox_shell_cmd(
+    cmd: list[str], workspace: Path | None = None
+) -> tuple[list[str], dict[str, str] | None]:
+    """Apply GPTME_SANDBOX to a shell launch: return (argv, env) for Popen.
+
+    Every shell entry point (the persistent shell and background jobs) must
+    go through this so none of them escapes the configured sandbox.
+    Raises RuntimeError when the requested backend is unavailable.
+    ``env`` is None when the sandbox is off (inherit os.environ).
+
+    ``workspace`` defaults to :func:`gptme.util.workspace.get_sandbox_root` —
+    the session's initial workspace, *not* the caller's live cwd. Binding the
+    live cwd would let ``cd /home`` widen the bind to the host's real /home.
+    """
+    sandbox = SandboxConfig.from_env(
+        workspace=Path(workspace).resolve() if workspace else get_sandbox_root()
+    )
+    if sandbox.enabled:
+        available, msg = sandbox.check_available()
+        if not available:
+            raise RuntimeError(
+                f"GPTME_SANDBOX={sandbox.backend!r} was requested but the"
+                f" backend is not available: {msg}. Either install the"
+                f" sandbox tool or unset GPTME_SANDBOX."
+            )
+        if sandbox.backend in ("docker", "wasmtime"):
+            # These backends isolate the Python tool only; shell commands
+            # still run on the host, with just the environment scrubbed.
+            logger.warning(
+                "GPTME_SANDBOX=%s does not isolate shell commands: they run on"
+                " the host with a scrubbed environment. Use bwrap or firejail"
+                " to sandbox the shell.",
+                sandbox.backend,
+            )
+        else:
+            cmd = wrap_shell_cmd(sandbox, cmd)
+            logger.info("Sandboxed shell: %s", " ".join(cmd))
+    return cmd, build_env(sandbox)
 
 
 def _parse_size(value: str) -> int:
@@ -432,7 +534,7 @@ def sandbox_exec_python(
         )
 
     with tempfile.NamedTemporaryFile(
-        suffix=".py", mode="w", delete=False, prefix="gptme_sandbox_"
+        encoding="utf-8", suffix=".py", mode="w", delete=False, prefix="gptme_sandbox_"
     ) as f:
         f.write(code)
         script_path = Path(f.name)
@@ -589,7 +691,7 @@ def sandbox_exec_wasmtime(
         script_path = temp_path / "script.py"
         out_path = temp_path / "stdout"
         err_path = temp_path / "stderr"
-        script_path.write_text(code)
+        script_path.write_text(code, encoding="utf-8")
         out_path.touch()
         err_path.touch()
 
@@ -641,8 +743,8 @@ def sandbox_exec_wasmtime(
             finally:
                 timer.cancel()
 
-            stdout = out_path.read_text(errors="replace")
-            stderr = err_path.read_text(errors="replace")
+            stdout = out_path.read_text(errors="replace", encoding="utf-8")
+            stderr = err_path.read_text(errors="replace", encoding="utf-8")
             return stdout, stderr, returncode
 
         try:

@@ -3,17 +3,30 @@ Shared utilities for LLM implementations.
 """
 
 import base64
+import io
 import logging
+from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 
+from ..constants import IMAGE_EXTS
 from ..tools import ToolUse
-from ..tools.base import Parameter, ToolFormat
+from ..tools.base import (
+    Parameter,
+    ToolFormat,
+    bounded_parameter_enum,
+    find_json_end,
+    toolcall_re,
+    truncate_parameter_description,
+)
 from ..util.uri import is_uri
 
 
 def extract_tool_uses_from_assistant_message(
     message_content: str | list[dict[str, str]],
     tool_format_override: ToolFormat | None = None,
+    *,
+    tool_use_to_content: Callable[[ToolUse], dict] | None = None,
 ) -> tuple[list[dict], list[ToolUse]]:
     """Extract tool uses from assistant message content.
 
@@ -24,6 +37,8 @@ def extract_tool_uses_from_assistant_message(
     Args:
         message_content: The message content (string or list of content parts)
         tool_format_override: Override the global tool format for parsing
+        tool_use_to_content: If set, insert formatted tool blocks into
+            content_parts in their original order relative to text and images.
 
     Returns:
         tuple: (content_parts, tool_uses) where:
@@ -31,6 +46,7 @@ def extract_tool_uses_from_assistant_message(
             - tool_uses: List of extracted ToolUse objects with call_id
     """
     text = ""
+    carry = ""  # same-line text after a tool call, kept out of the parser
     content_parts = []
     tool_uses = []
 
@@ -42,6 +58,14 @@ def extract_tool_uses_from_assistant_message(
 
     for message_part in message_parts:
         if message_part["type"] != "text":
+            # Flush pending text before the non-text part so the original
+            # order is preserved: text that followed a tool call must come
+            # before an attached image, not after it.
+            pending = carry + text
+            if pending.strip():
+                content_parts.append({"type": "text", "text": pending})
+            carry = ""
+            text = ""
             content_parts.append(message_part)
             continue
 
@@ -75,18 +99,44 @@ def extract_tool_uses_from_assistant_message(
             # We only want to add a tool call if we have a call_id which
             # means it is a tool response
             if tooluse.call_id:
-                before_tool = text[: tooluse.start]
+                before_tool = carry + text[: tooluse.start]
 
                 if before_tool.strip():
                     content_parts.append({"type": "text", "text": before_tool})
 
                 tool_uses.append(tooluse)
+                if tool_use_to_content is not None:
+                    content_parts.append(tool_use_to_content(tooluse))
+                # Streamed text can follow the closing brace on the same
+                # line. Put back in the buffer it would start a line and
+                # could parse as another call, so carry it unparsed and
+                # prepend it to the next part: a separate part would be
+                # joined with blank lines by some providers.
+                carry = _text_after_tool_call(text, tooluse)
             else:
-                content_parts.append({"type": "text", "text": text})
+                content_parts.append({"type": "text", "text": carry + text})
+                carry = ""
             # The text is emptied to start over with the next lines if any.
             text = ""
 
+    # Keep text after the last tool call. A message without any tool call still
+    # returns no parts, so callers fall back to the raw content.
+    text = carry + text
+    if text.strip() and (content_parts or tool_uses):
+        content_parts.append({"type": "text", "text": text})
+
     return content_parts, tool_uses
+
+
+def _text_after_tool_call(text: str, tooluse: ToolUse) -> str:
+    """Return the text after a native tool call's JSON, or "" if unknown."""
+    if tooluse._format != "tool" or tooluse.start is None:
+        return ""
+    match = toolcall_re.match(text, tooluse.start)
+    if not match:
+        return ""
+    json_end = find_json_end(text, match.start(3))
+    return text[json_end:] if json_end is not None else ""
 
 
 def parameters2dict(parameters: list[Parameter]) -> dict[str, object]:
@@ -102,12 +152,20 @@ def parameters2dict(parameters: list[Parameter]) -> dict[str, object]:
         JSON Schema dictionary with type, properties, required, and additionalProperties
     """
     required = []
-    properties = {}
+    properties: dict[str, dict[str, object]] = {}
 
     for param in parameters:
         if param.required:
             required.append(param.name)
-        properties[param.name] = {"type": param.type, "description": param.description}
+        prop: dict[str, object] = {}
+        if param.type is not None:
+            prop["type"] = param.type
+        prop["description"] = truncate_parameter_description(
+            param.description, param.name
+        )
+        if (enum := bounded_parameter_enum(param.enum, param.name)) is not None:
+            prop["enum"] = enum
+        properties[param.name] = prop
 
     return {
         "type": "object",
@@ -115,6 +173,65 @@ def parameters2dict(parameters: list[Parameter]) -> dict[str, object]:
         "required": required,
         "additionalProperties": False,
     }
+
+
+# No current model sees more detail than this: Anthropic scales larger images
+# down to it (or to less, for older models).
+_SHRUNK_IMAGE_EDGE = 2576
+
+
+@lru_cache(maxsize=8)
+def _shrink_image(
+    path: Path, mtime_ns: int, size: int, max_bytes: int
+) -> tuple[bytes, str]:
+    """Return the image as a JPEG of at most ``max_bytes``, and its dimensions.
+
+    Cached because every request of a conversation sends its images again;
+    ``mtime_ns`` and ``size`` are only there to notice that the file changed.
+    """
+    from PIL import Image, ImageOps  # deferred: slow to import
+
+    with Image.open(path) as img:
+        # Lets a JPEG decode at a reduced size, which is much faster.
+        img.draft("RGB", (_SHRUNK_IMAGE_EDGE, _SHRUNK_IMAGE_EDGE))
+        # JPEG output drops the orientation metadata, so apply it first.
+        out = ImageOps.exif_transpose(img)
+        if out.mode.startswith("I"):
+            # 16-bit greyscale (scans): convert() would clip it to plain white.
+            out = out.point(lambda value: value * (1 / 256)).convert("L")
+        transparent = "A" in out.getbands() or "transparency" in out.info
+        # Before scaling: Pillow scales palette images coarsely.
+        out = out.convert("RGBA" if transparent else "RGB")
+
+    edge = _SHRUNK_IMAGE_EDGE
+    out.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+    if transparent:
+        rgba = out
+        out = Image.new("RGB", rgba.size, "white")
+        out.paste(rgba, mask=rgba.getchannel("A"))
+    while True:
+        out.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+        buffer = io.BytesIO()
+        out.save(buffer, "JPEG", quality=85)
+        if buffer.tell() <= max_bytes:
+            break
+        edge = max(out.size) * 3 // 4
+        if not edge:
+            raise ValueError(f"cannot shrink the image to {max_bytes} bytes")
+    return buffer.getvalue(), f"{out.width}x{out.height}"
+
+
+def _image_media_type(data: bytes) -> str | None:
+    """The type a picture really has, whatever its name says; None if it is none."""
+    if data.startswith(b"\x89PNG"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"GIF8"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def process_image_file(
@@ -128,7 +245,7 @@ def process_image_file(
 
     This shared utility handles the common image processing logic used by both
     Anthropic and OpenAI LLM implementations, including file validation,
-    base64 encoding, and size checking.
+    base64 encoding, and scaling down images above the size limit.
 
     Args:
         file_path: Path to the image file (or URI - URIs are skipped)
@@ -148,24 +265,18 @@ def process_image_file(
 
     logger = logging.getLogger(__name__)
 
-    ALLOWED_FILE_EXTS = ["jpg", "jpeg", "png", "gif", "webp"]
-
     f = Path(file_path)
     if expand_user:
         f = f.expanduser()
 
-    ext = f.suffix[1:]
-    if ext not in ALLOWED_FILE_EXTS:
+    ext = f.suffix[1:].lower()
+    if ext not in IMAGE_EXTS:
         logger.warning("Unsupported file type: %s", ext)
         return None
 
     if check_vision_support and not check_vision_support():
         logger.warning("Model does not support vision")
         return None
-
-    if ext == "jpg":
-        ext = "jpeg"
-    media_type = f"image/{ext}"
 
     content_parts.append(
         {
@@ -190,10 +301,41 @@ def process_image_file(
     # check that the file is not too large (check raw bytes before encoding)
     max_size_bytes = max_size_mb * 1_024 * 1_024
     if len(data_bytes) > max_size_bytes:
+        try:
+            data_bytes, dimensions = _shrink_image(
+                f.absolute(), f.stat().st_mtime_ns, len(data_bytes), max_size_bytes
+            )
+        except Exception as e:
+            logger.warning(
+                "%s was not sent: it is larger than %sMB and could not be scaled down (%s)",
+                f.name,
+                max_size_mb,
+                e,
+            )
+            content_parts.append(
+                {
+                    "type": "text",
+                    "text": f"Image size exceeds {max_size_mb}MB. Please upload a smaller image.",
+                }
+            )
+            return None
+        content_parts.append(
+            {"type": "text", "text": f"(re-encoded as a {dimensions} JPEG to fit)"}
+        )
+
+    # Providers refuse the whole request for an empty file or a web page saved as
+    # .png, and again on every later turn, because the file stays in the chat.
+    media_type = _image_media_type(data_bytes)
+    if media_type is None:
+        logger.warning(
+            "%s was not sent: it is empty or not really a PNG, JPEG, GIF or WebP picture",
+            f.name,
+        )
         content_parts.append(
             {
                 "type": "text",
-                "text": f"Image size exceeds {max_size_mb}MB. Please upload a smaller image.",
+                "text": f"{f.name} can't be shown: it is empty or, whatever its name says, "
+                "no PNG, JPEG, GIF or WebP picture. Convert other pictures to PNG or JPEG.",
             }
         )
         return None

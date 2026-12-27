@@ -47,7 +47,12 @@ def discover_provider_plugins() -> tuple[ProviderPlugin, ...]:
     if _initialized:
         return tuple(p.provider for p in get_all_plugins() if p.provider is not None)
 
-    # Fallback: registry not yet initialized, scan entry points directly
+    # Fallback: registry not yet initialized, scan entry points directly.
+    # The scan imports every provider package, so honour the off switch first.
+    from ..config import get_config
+
+    if get_config().plugins_disabled():
+        return ()
     return _discover_provider_plugins_raw()
 
 
@@ -63,10 +68,36 @@ def _discover_provider_plugins_raw() -> tuple[ProviderPlugin, ...]:
     """
     from importlib.metadata import entry_points  # fmt: skip
 
+    from ..plugins.security import scan_plugin_entry_point
     from .models.types import ProviderPlugin  # fmt: skip
 
     plugins: list[ProviderPlugin] = []
     for ep in entry_points(group="gptme.providers"):
+        # This path also runs before registry initialization. Scanning only the
+        # unified group lets a dual-registered distribution bypass its rejection.
+        try:
+            scan = scan_plugin_entry_point(ep)
+        except Exception as exc:
+            logger.warning(
+                "Skipping provider plugin %r: security scan failed: %s", ep.name, exc
+            )
+            continue
+        if scan is not None:
+            if scan.findings:
+                logger.warning(
+                    "Skipping provider plugin %r: security scan blocked import: %s",
+                    ep.name,
+                    ", ".join(finding.verdict() for finding in scan.findings),
+                )
+                continue
+            if not scan.entry_point_scanned:
+                logger.warning(
+                    "Skipping provider plugin %r: security scan could not verify "
+                    "the entry-point module (%s file(s) scanned)",
+                    ep.name,
+                    scan.scanned_files,
+                )
+                continue
         try:
             plugin = ep.load()
         except Exception as exc:
@@ -118,5 +149,12 @@ def is_plugin_provider(provider: str) -> bool:
 
 
 def get_plugin_api_keys() -> dict[str, str]:
-    """Return a mapping of ``{provider_name: api_key_env}`` for all plugin providers."""
-    return {p.name: p.api_key_env for p in discover_provider_plugins()}
+    """Return a mapping of ``{provider_name: api_key_env}`` for plugin providers that use a key.
+
+    Providers with ``api_key_env=None`` are omitted.
+    """
+    return {
+        p.name: p.api_key_env
+        for p in discover_provider_plugins()
+        if p.api_key_env is not None
+    }

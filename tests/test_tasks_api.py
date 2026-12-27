@@ -4,10 +4,12 @@ Tests the pure data logic (Task, status progression, save/load)
 and the Flask API endpoints for task management.
 """
 
+import errno
 import json
+import os
 from dataclasses import asdict
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -15,10 +17,12 @@ pytest.importorskip(
     "flask", reason="flask not installed, install server extras (-E server)"
 )
 
+from gptme.server.session_models import SessionManager
 from gptme.server.tasks_api import (
     Task,
     TaskStatus,
     _find_git_workspace,
+    _last_tool_in,
     determine_task_status,
     is_status_progression,
     list_tasks,
@@ -162,6 +166,29 @@ class TestDetermineTaskStatus:
         task = self._make_task()
         git_info = {"pr_status": "OPEN", "pr_merged": False}
         assert determine_task_status(task, git_info) == "pending"
+
+    @pytest.mark.parametrize("pr_status", ["MERGED", "CLOSED"])
+    def test_pr_closed_before_the_task_is_not_its_result(self, pr_status):
+        """A chosen checkout may sit on a branch whose PR is long over."""
+        task = self._make_task()
+        git_info = {"pr_status": pr_status, "pr_merged": pr_status == "MERGED"}
+        before = {**git_info, "pr_closed_at": "2020-01-01T00:00:00Z"}
+        after = {**git_info, "pr_closed_at": "2099-01-01T00:00:00Z"}
+        assert determine_task_status(task, before) == "pending"
+        assert determine_task_status(task, after) != "pending"
+
+    @pytest.mark.parametrize("pr_status", ["MERGED", "CLOSED"])
+    def test_task_stored_without_a_timezone(self, pr_status):
+        """Tasks made before created_at carried a timezone still get their PR result."""
+        task = self._make_task()
+        task.created_at = "2026-01-01T00:00:00.123456"
+        git_info = {"pr_status": pr_status, "pr_merged": pr_status == "MERGED"}
+        before = {**git_info, "pr_closed_at": "2020-01-01T00:00:00Z"}
+        after = {**git_info, "pr_closed_at": "2099-01-01T00:00:00Z"}
+        assert determine_task_status(task, before) == "pending"
+        assert determine_task_status(task, after) == (
+            "completed" if pr_status == "MERGED" else "failed"
+        )
 
     def test_has_commits_no_pr(self):
         task = self._make_task()
@@ -338,6 +365,44 @@ class TestTaskPersistence:
             assert loaded is not None
             assert loaded.content == "Updated"
             assert loaded.status == "active"
+
+    def test_save_fsyncs_file_before_rename_and_directory_after(self, tmp_path: Path):
+        """Data must be durable before os.replace, and the rename itself synced."""
+        events: list[str] = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+
+        def fake_fsync(fd: int) -> None:
+            events.append("fsync")
+            # The buffered JSON must already be visible to a second handle:
+            # without f.flush() this reads an empty file.
+            (tmp_file,) = tmp_path.glob(".tmp-*")
+            assert json.loads(tmp_file.read_text())["id"] == "fsync-test"
+            real_fsync(fd)
+
+        def fake_replace(src, dst) -> None:
+            events.append("replace")
+            real_replace(src, dst)
+
+        def fake_fsync_dir(directory: Path) -> None:
+            events.append(f"fsync_dir:{directory}")
+
+        task = Task(
+            id="fsync-test",
+            content="Durable",
+            created_at="2026-01-01T00:00:00Z",
+            status="pending",
+            target_type="stdout",
+        )
+        with (
+            patch("gptme.server.tasks_api.get_tasks_dir", return_value=tmp_path),
+            patch("gptme.server.tasks_api.os.fsync", fake_fsync),
+            patch("gptme.server.tasks_api.os.replace", fake_replace),
+            patch("gptme.server.tasks_api.fsync_directory", fake_fsync_dir),
+        ):
+            save_task(task)
+
+        assert events == ["fsync", "replace", f"fsync_dir:{tmp_path}"]
 
     def test_list_tasks_empty(self, tmp_path: Path):
         with patch("gptme.server.tasks_api.get_tasks_dir", return_value=tmp_path):
@@ -623,6 +688,159 @@ class TestTasksGetAPI:
         assert data["content"] == "Sample task for testing"
 
 
+class TestTaskActivity:
+    """The API says what a task's conversation is doing, next to its status."""
+
+    @pytest.fixture
+    def activity(self, client, sample_task: Task, tmp_path: Path, monkeypatch):
+        """Write the conversation's roles, return the activity both endpoints give."""
+        sample_task.conversation_ids = ["task-activity-0"]
+        save_task(sample_task)
+        monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
+        logdir = tmp_path / "logs" / "task-activity-0"
+
+        def get(*rows: str | dict) -> str | None:
+            if rows:
+                logdir.mkdir(parents=True, exist_ok=True)
+                (logdir / "conversation.jsonl").write_text(
+                    "".join(
+                        json.dumps(
+                            {
+                                "content": "text",
+                                "timestamp": "2026-12-26T06:00:00+00:00",
+                                **(row if isinstance(row, dict) else {"role": row}),
+                            }
+                        )
+                        + "\n"
+                        for row in rows
+                    )
+                )
+            (listed,) = client.get("/api/v2/tasks").get_json()["tasks"]
+            single = client.get(f"/api/v2/tasks/{sample_task.id}").get_json()
+            assert listed["activity"] == single["activity"]
+            return listed["activity"]
+
+        return get
+
+    @pytest.fixture
+    def session(self):
+        session = SessionManager.create_session("task-activity-0")
+        yield session
+        SessionManager.remove_session(session.id)
+
+    def test_from_the_last_message(self, activity):
+        assert activity("system", "user") == "unanswered"
+        assert activity("system", "user", "assistant") == "answered"
+        assert activity("system", "user", "assistant", "user") == "unanswered"
+        stopped = {"role": "assistant", "content": "I will [INTERRUPTED]"}
+        assert activity("user", stopped) == "unanswered"
+        assert activity("user", "assistant", "user", "system") == "unanswered"
+
+    @pytest.mark.parametrize(
+        ("content", "tool_format", "expected"),
+        [
+            # A tool ran, then the model failed or somebody pressed Stop
+            ("```shell\nls\n```", "markdown", "unanswered"),
+            ('@shell(call_1): {"command": "ls"}', "tool", "unanswered"),
+            ("<tool-use><shell>ls</shell></tool-use>", "xml", "unanswered"),
+            # The reply was the end, e.g. pre-commit failed after it
+            ("Done.", "markdown", "answered"),
+            ("Like this:\n```json\n{}\n```", "markdown", "answered"),
+            ("@complete(call_1): {}", "tool", "answered"),
+        ],
+    )
+    def test_a_system_message_after_the_reply(
+        self, activity, content, tool_format, expected
+    ):
+        reply = {
+            "role": "assistant",
+            "content": content,
+            "metadata": {"tool_format": tool_format},
+        }
+        assert activity("user", reply) == expected
+        assert activity("user", reply, "system") == expected
+        assert activity("user", reply, "system", "system") == expected
+
+    def test_the_conversation_decides_what_a_tool_is(self, activity, tmp_path):
+        reply = {"role": "assistant", "content": "```shell\nls\n```"}
+        assert activity("user", reply, "system") == "unanswered"
+        config = tmp_path / "logs" / "task-activity-0" / "config.toml"
+        config.write_text('[chat]\ntools = ["read"]\n')
+        assert activity("user", reply, "system") == "answered"
+        config.write_text('[chat]\ntools = ["complete"]\n')
+        reply["content"] = "```complete\n```"
+        assert activity("user", reply, "system") == "answered"
+
+    def test_polling_discovers_the_tools_once_per_reply(
+        self, activity, tmp_path, monkeypatch, caplog
+    ):
+        """The web UI polls: a reply that stays must not cost a discovery each time."""
+        import gptme.tools as tools_mod
+
+        discover, calls = tools_mod._discover_tools, []
+
+        def counted(modules: list[str]):
+            calls.append(modules)
+            return discover(modules)
+
+        monkeypatch.setattr(tools_mod, "_discover_tools", counted)
+        logdir = tmp_path / "logs" / "task-activity-0"
+        logdir.mkdir(parents=True)
+        (logdir / "config.toml").write_text('[chat]\ntools = ["shell", "gone-tool"]\n')
+
+        def discoveries(reply: str) -> tuple[int, int]:
+            calls.clear()
+            caplog.clear()
+            row = {"role": "assistant", "content": reply}
+            assert activity("user", row) == "unanswered"
+            assert activity("user", row) == "unanswered"
+            return len(calls), caplog.text.count("gone-tool")
+
+        _last_tool_in.cache_clear()
+        found, warned = discoveries("```shell\nls\n```")
+        assert found
+        assert warned == 1
+        # Kept for this reply, asked again for another one
+        assert discoveries("```shell\nls\n```") == (0, 0)
+        assert discoveries("```shell\npwd\n```") == (found, 1)
+
+    def test_a_conversation_that_fails_to_load_keeps_the_list(self, activity):
+        with patch(
+            "gptme.server.tasks_api.list_pending_events", side_effect=RuntimeError
+        ):
+            assert activity("user", "assistant") is None
+
+    def test_unknown_without_a_conversation(self, activity):
+        assert activity() is None
+
+    def test_working_and_waiting(self, activity, session):
+        roles = ("system", "user", "assistant")
+        session.generating = True
+        assert activity(*roles) == "working"
+        session.generating = False
+        tool = session.pending_tools["tool"] = MagicMock(auto_confirm=False)
+        assert activity(*roles) == "waiting"
+        tool.auto_confirm = True  # approved, about to run
+        assert activity(*roles) == "working"
+        session.pending_tools.clear()
+        session._executing_tools.add("tool")
+        assert activity(*roles) == "working"
+        # A form is asked by the tool that runs
+        with patch("gptme.server.tasks_api.list_pending_events", return_value=[{}]):
+            assert activity(*roles) == "waiting"
+
+    def test_an_approval_waits_across_a_restart(self, activity):
+        # What counts as saved: test_server_pending_approvals_restart.py
+        with patch("gptme.server.tasks_api.has_saved_approvals", return_value=True):
+            assert activity("system", "user", "assistant") == "waiting"
+
+    def test_is_not_saved(self, activity, sample_task: Task, tmp_path: Path):
+        assert activity("user", "assistant") == "answered"
+        saved = json.loads((tmp_path / f"{sample_task.id}.json").read_text())
+        assert saved["id"] == sample_task.id
+        assert "activity" not in saved
+
+
 class TestTasksUpdateAPI:
     """Tests for PUT /api/v2/tasks/<task_id>."""
 
@@ -887,6 +1105,88 @@ class TestTasksCreateAPI:
         assert len(set(ids)) == len(ids), f"Duplicate task IDs: {ids}"
 
 
+class TestTasksCreateWorkspace:
+    """The folder a new task works in (real conversation, no mocks of our own code)."""
+
+    @pytest.fixture(autouse=True)
+    def logs_dir(self, tmp_path: Path, monkeypatch) -> Path:
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        monkeypatch.setattr("gptme.server.tasks_api.get_logs_dir", lambda: logs)
+        monkeypatch.setattr("gptme.logmanager.manager.get_logs_dir", lambda: logs)
+        return logs
+
+    def test_shows_up_in_the_list_of_conversations(
+        self, app, client, logs_dir: Path, monkeypatch
+    ):
+        from gptme.server.api_v2 import v2_api
+
+        app.register_blueprint(v2_api)
+        monkeypatch.setattr(
+            "gptme.logmanager.conversations.get_logs_dir", lambda: logs_dir
+        )
+        # The server keeps this empty list for a while
+        assert client.get("/api/v2/conversations").json == []
+
+        resp = client.post("/api/v2/tasks", json={"content": "Add a page"})
+
+        assert resp.status_code == 201, resp.json
+        listed = client.get("/api/v2/conversations").json
+        assert [c["id"] for c in listed] == resp.json["conversation_ids"]
+
+    def test_works_in_the_chosen_folder(self, client, tmp_path: Path):
+        project = tmp_path / "my project"
+        project.mkdir()
+        resp = client.post(
+            "/api/v2/tasks", json={"content": "Add a page", "workspace": str(project)}
+        )
+        assert resp.status_code == 201, resp.json
+        assert resp.json["workspace"] == str(project.resolve())
+        # Neither an own folder next to it nor anything new inside it
+        assert not (tmp_path / resp.json["id"]).exists()
+        assert list(project.iterdir()) == []
+
+    def test_chosen_folder_is_used_instead_of_a_clone(self, client, tmp_path: Path):
+        project = tmp_path / "repo"
+        project.mkdir()
+        with patch("gptme.server.tasks_api.setup_task_workspace") as setup:
+            resp = client.post(
+                "/api/v2/tasks",
+                json={
+                    "content": "Fix it",
+                    "target_type": "pr",
+                    "target_repo": "owner/repo",
+                    "workspace": str(project),
+                },
+            )
+        assert resp.json["workspace"] == str(project.resolve())
+        setup.assert_not_called()
+
+    @pytest.mark.parametrize("workspace", [None, "", "."])
+    def test_own_folder_when_none_is_chosen(self, client, tmp_path: Path, workspace):
+        resp = client.post(
+            "/api/v2/tasks", json={"content": "Hello", "workspace": workspace}
+        )
+        assert resp.status_code == 201, resp.json
+        own = tmp_path / resp.json["id"] / "workspace"
+        assert resp.json["workspace"] == str(own.resolve())
+
+    @pytest.mark.parametrize(
+        "workspace",
+        [7, ["/tmp"], "some/folder", "/no/such/folder", __file__, "/a\0b", "/\ud800"],
+    )
+    def test_unusable_folder_is_refused(
+        self, client, tmp_path: Path, logs_dir: Path, workspace
+    ):
+        resp = client.post(
+            "/api/v2/tasks", json={"content": "Hello", "workspace": workspace}
+        )
+        assert resp.status_code == 400
+        assert "workspace" in resp.json["error"]
+        assert list(logs_dir.iterdir()) == []
+        assert list(tmp_path.glob("task-*")) == []
+
+
 class TestTasksInputValidation:
     """Tests for input validation on create and update endpoints."""
 
@@ -1083,3 +1383,63 @@ class TestTaskIdPathTraversal:
         resp = client.post("/api/v2/tasks/test%00malicious/unarchive")
         assert resp.status_code == 400
         assert resp.json == {"error": "Invalid task_id"}
+
+    @pytest.mark.parametrize("length", [129, 4090, 5000])
+    def test_api_overlong_task_id_is_400_not_500(self, client, length):
+        task_id = "a" * length
+        assert client.get(f"/api/v2/tasks/{task_id}").status_code == 400
+        resp = client.put(f"/api/v2/tasks/{task_id}", json={"content": "x"})
+        assert resp.status_code == 400
+        assert client.post(f"/api/v2/tasks/{task_id}/archive").status_code == 400
+        assert client.post(f"/api/v2/tasks/{task_id}/unarchive").status_code == 400
+
+
+class TestTaskSaveAtomicity:
+    """A failed save must not truncate or delete the previous task file."""
+
+    def _assert_existing_task_survives(self, client, task_id, task_file, previous):
+        # The update failed, but the previously saved task must still be there.
+        assert client.get(f"/api/v2/tasks/{task_id}").status_code == 200
+        ids = [t["id"] for t in client.get("/api/v2/tasks").get_json()["tasks"]]
+        assert task_id in ids
+        assert task_file.read_text() == previous
+
+    def test_failed_update_keeps_previous_task_enospc(
+        self, client, sample_task, tmp_path, monkeypatch
+    ):
+        task_file = tmp_path / f"{sample_task.id}.json"
+        previous = task_file.read_text()
+
+        def dump(obj, fp, *args, **kwargs):
+            fp.write('{\n  "id": ')  # partial output, then the disk fills
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with monkeypatch.context() as m:
+            m.setattr("gptme.server.tasks_api.json.dump", dump)
+            resp = client.put(
+                f"/api/v2/tasks/{sample_task.id}", json={"content": "edited"}
+            )
+
+        assert resp.status_code == 500
+        self._assert_existing_task_survives(client, sample_task.id, task_file, previous)
+        assert not list(tmp_path.glob(".tmp-*"))
+
+    def test_failed_update_keeps_previous_task_after_serialization_error(
+        self, client, sample_task, tmp_path, monkeypatch
+    ):
+        task_file = tmp_path / f"{sample_task.id}.json"
+        previous = task_file.read_text()
+
+        def dump(obj, fp, *args, **kwargs):
+            fp.write('{\n  "id": ')
+            raise RecursionError("simulated recursion error during serialization")
+
+        with monkeypatch.context() as m:
+            m.setattr("gptme.server.tasks_api.json.dump", dump)
+            resp = client.put(
+                f"/api/v2/tasks/{sample_task.id}", json={"metadata": {"nested": {}}}
+            )
+
+        assert resp.status_code == 500
+        self._assert_existing_task_survives(client, sample_task.id, task_file, previous)
+        assert not list(tmp_path.glob(".tmp-*"))

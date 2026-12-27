@@ -11,16 +11,19 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Volume2, Palette, Info, FileText, ExternalLink, Server, Rocket } from 'lucide-react';
+import { Volume2, Palette, Info, FileText, ExternalLink, Server, Rocket, Wifi } from 'lucide-react';
 import { useSettings } from '@/contexts/SettingsContext';
 import { useTheme } from 'next-themes';
 import { cn } from '@/lib/utils';
 import { ServerConfiguration } from '@/components/settings/ServerConfiguration';
 import { DeveloperDeploy } from '@/components/settings/DeveloperDeploy';
+import { LanAccessPanel } from '@/components/settings/LanAccessPanel';
 import { type SettingsCategory } from '@/stores/settingsModal';
 import { setupWizard$ } from '@/stores/setupWizard';
 import { getPrimaryClient } from '@/stores/serverClients';
 import { isSpeechSupported } from '@/utils/tts';
+import { isTauriEnvironment } from '@/utils/tauri';
+import type { WindowTitleMode } from '@/utils/title';
 
 export interface SettingsContentProps {
   activeCategory: SettingsCategory;
@@ -54,6 +57,16 @@ const categories = [
     icon: FileText,
     description: 'Message and code display options',
   },
+  ...(isTauriEnvironment()
+    ? [
+        {
+          id: 'networking' as const,
+          label: 'Networking',
+          icon: Wifi,
+          description: 'LAN access and QR sharing',
+        },
+      ]
+    : []),
   ...(import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEV_TOOLS === 'true'
     ? [
         {
@@ -256,8 +269,34 @@ export function SettingsContent({
               <p className="text-xs text-muted-foreground">
                 {settings.ttsProvider === 'server' &&
                   'Uses the connected gptme-server /api/v2/audio/speech endpoint (provider-backed, e.g. OpenRouter — higher quality). Requires OPENROUTER_API_KEY to be set on the server. For local TTS without an API key, use the gptme-tts server option instead.'}
-                {settings.ttsProvider === 'external' &&
-                  'Uses a standalone gptme-tts server for local TTS (no API key needed). Install with: pip install gptme-tts, then run: gptme-tts.'}
+                {settings.ttsProvider === 'external' && (
+                  <>
+                    Local TTS with no API key. Install uv, clone{' '}
+                    <a
+                      href="https://github.com/gptme/gptme-contrib"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline"
+                    >
+                      gptme-contrib
+                    </a>
+                    , then run from its directory:{' '}
+                    <code className="break-words rounded bg-muted px-1">
+                      uv run plugins/gptme-tts/tts_server.py --backend kokoro --cors-origin{' '}
+                      {window.location.origin}
+                    </code>
+                    . Set --cors-origin to the web UI&apos;s origin if it changes. See the{' '}
+                    <a
+                      href="https://gptme.org/docs/howto/tts-setup.html"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline"
+                    >
+                      setup guide
+                    </a>{' '}
+                    for full instructions.
+                  </>
+                )}
                 {settings.ttsProvider === 'browser' &&
                   "Uses the browser's built-in speech synthesis (always available, no setup required)."}
                 {settings.ttsProvider === 'auto' &&
@@ -273,13 +312,13 @@ export function SettingsContent({
                 <p className="text-xs text-muted-foreground">
                   HTTP base URL of a running{' '}
                   <code className="rounded bg-muted px-1">gptme-tts</code> server, e.g.{' '}
-                  <code className="rounded bg-muted px-1">http://localhost:5001</code>.
+                  <code className="rounded bg-muted px-1">http://localhost:8765</code>.
                   {settings.ttsProvider === 'auto' && ' Leave empty to skip this engine.'}
                 </p>
                 <Input
                   id="tts-server-url"
                   type="text"
-                  placeholder="http://localhost:5001"
+                  placeholder="http://localhost:8765"
                   value={settings.ttsServerUrl}
                   onChange={(e) => updateSettings({ ttsServerUrl: e.target.value.trim() })}
                 />
@@ -309,26 +348,6 @@ export function SettingsContent({
                   <SelectItem value="server">Server (OpenRouter / API)</SelectItem>
                 </SelectContent>
               </Select>
-            </div>
-
-            <Separator />
-
-            <div className="space-y-2">
-              <Label htmlFor="voice-server-url" className="text-sm">
-                Voice server URL
-              </Label>
-              <p className="text-xs text-muted-foreground">
-                WebSocket URL of a running gptme-voice-server instance, e.g.{' '}
-                <code className="rounded bg-muted px-1">ws://localhost:5700/voice</code>. Leave
-                empty to hide the voice button.
-              </p>
-              <Input
-                id="voice-server-url"
-                type="text"
-                placeholder="ws://localhost:5700/voice"
-                value={settings.voiceServerUrl}
-                onChange={(e) => updateSettings({ voiceServerUrl: e.target.value.trim() })}
-              />
             </div>
           </div>
         );
@@ -360,27 +379,48 @@ export function SettingsContent({
               />
             </div>
 
-            <Separator />
-
-            <div className="space-y-4">
-              <h4 className="text-sm font-medium">Tool Execution</h4>
-
-              <div className="flex items-center justify-between">
-                <div className="space-y-0.5">
-                  <Label htmlFor="no-confirm-toggle" className="text-sm">
-                    No-confirm mode
-                  </Label>
-                  <p className="text-xs text-muted-foreground">
-                    Auto-confirm all tool execution prompts without asking (equivalent to{' '}
-                    <code className="font-mono">--no-confirm</code> in the CLI)
-                  </p>
-                </div>
-                <Switch
-                  id="no-confirm-toggle"
-                  checked={settings.noConfirmMode}
-                  onCheckedChange={(checked) => updateSettings({ noConfirmMode: checked })}
-                />
+            <div className="flex items-center justify-between">
+              <div className="space-y-0.5">
+                <Label htmlFor="group-turns-toggle" className="text-sm">
+                  Group agent turns
+                </Label>
+                <p className="text-xs text-muted-foreground">
+                  Collapse consecutive tool steps into one expandable block per turn. Disable for a
+                  flat one-message-per-row view.
+                </p>
               </div>
+              <Switch
+                id="group-turns-toggle"
+                checked={settings.groupTurns ?? true}
+                onCheckedChange={(checked) => updateSettings({ groupTurns: checked })}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="window-title-mode" className="text-sm">
+                Window title
+              </Label>
+              <p className="text-xs text-muted-foreground">
+                What the window title shows about the open session. Activity trackers such as
+                ActivityWatch record window titles, so a session ID lets them attribute focused time
+                to a session; choose &quot;App name only&quot; to expose nothing.
+              </p>
+              <Select
+                value={settings.windowTitleMode ?? 'title'}
+                onValueChange={(value: WindowTitleMode) =>
+                  updateSettings({ windowTitleMode: value })
+                }
+              >
+                <SelectTrigger id="window-title-mode" className="w-full">
+                  <SelectValue placeholder="Select window title" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="app">App name only</SelectItem>
+                  <SelectItem value="title">Session title (default)</SelectItem>
+                  <SelectItem value="id">Session ID only (no title)</SelectItem>
+                  <SelectItem value="title-id">Session ID and title</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
 
             <Separator />
@@ -422,6 +462,21 @@ export function SettingsContent({
             </div>
           </div>
         );
+
+      case 'networking':
+        // Tauri-only panel; a direct /settings/networking visit in a plain
+        // browser must not render a dead panel that errors on Tauri IPC.
+        if (!isTauriEnvironment()) {
+          return (
+            <div className="space-y-2">
+              <h3 className="text-lg font-medium">Networking</h3>
+              <p className="text-sm text-muted-foreground">
+                LAN access settings are only available in the gptme desktop app.
+              </p>
+            </div>
+          );
+        }
+        return <LanAccessPanel />;
 
       case 'developer':
         return <DeveloperDeploy />;

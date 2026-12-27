@@ -1,9 +1,14 @@
+import contextlib
 import importlib
+import json
 import os
 import random
 import re
 import signal
+import subprocess
+import sys
 import tempfile
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -19,6 +24,7 @@ import gptme.cli.main as cli
 import gptme.constants
 import gptme.tools.browser
 from gptme.__version__ import __version__
+from gptme.cli import piped_input
 from gptme.cli.cmd_capabilities import capabilities
 from gptme.message import Message
 from gptme.tools import ToolUse
@@ -83,14 +89,34 @@ def _write_conversation(
     return conv_dir
 
 
+def test_help_examples_attach_what_they_name(runner: CliRunner):
+    """A bare path, or a URL without a scheme, reaches the model as plain text."""
+    result = runner.invoke(cli.main, ["--help"], terminal_width=200)
+    assert result.exit_code == 0
+    examples = re.findall(
+        r'^ +gptme .*"[^"]+" (\S*[./]\S*)', result.output, re.MULTILINE
+    )
+    assert len(examples) >= 3, result.output
+    assert all(e.startswith(("@", "https://")) for e in examples), examples
+
+
 def test_help(runner: CliRunner):
     result = runner.invoke(cli.main, ["--help"])
     assert result.exit_code == 0
+    assert "--context-budget" in result.output
     assert "gptme skills list" in result.output
     assert "gptme skills show NAME" in result.output
     assert "Available tools:" in result.output
     # plugin loading during help rendering should not leak status lines
     assert "Using plugins" not in result.output
+
+
+def test_context_budget_rejects_invalid_value_before_chat(runner: CliRunner):
+    result = runner.invoke(
+        cli.main, ["--context-budget", "1.5", "--non-interactive", "hi"]
+    )
+    assert result.exit_code == 2
+    assert "--context-budget must be a fraction" in result.output
 
 
 def test_discover_gptme_plugins_finds_external_binaries(
@@ -185,6 +211,46 @@ def test_version_verbose(runner: CliRunner):
     # --version --verbose shows the full human-readable info block
     assert "gptme" in result.output
     assert __version__ in result.output
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="cannot remove an active cwd")
+@pytest.mark.parametrize("extra_args", [(), ("--profile",)], ids=["plain", "profile"])
+def test_cli_reports_removed_cwd_with_explicit_workspace(
+    tmp_path: Path, extra_args: tuple[str, ...]
+) -> None:
+    script = textwrap.dedent(
+        """
+        import os
+        import sys
+        from pathlib import Path
+
+        from gptme.cli.main import main
+
+        root = Path(sys.argv[1]).resolve()
+        cwd = root / "gone"
+        cwd.mkdir()
+        os.chdir(cwd)
+        cwd.rmdir()
+        main([
+            "-n", "-m", "mock/echo", "-w", str(root), "--name", "removed-cwd",
+            "--tools", "complete", *sys.argv[2:], "hi",
+        ])
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), *extra_args],
+        env={**os.environ, "HOME": str(tmp_path)},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "Current working directory no longer exists" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert "Profiling enabled" not in result.stdout
 
 
 def test_show_prompt_stats_exits_before_chat(monkeypatch, tmp_path: Path, runner):
@@ -314,12 +380,13 @@ def test_no_workspace_and_context_mutually_exclusive(runner):
     assert "mutually exclusive" in result.output
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(os.name == "nt", reason="SIGALRM-based pipe guard is POSIX-only")
 def test_read_stdin_open_pipe_without_data_returns_empty(monkeypatch):
     """An idle pipe should not block forever waiting for stdin bytes."""
     read_fd, write_fd = os.pipe()
     read_file = os.fdopen(read_fd)
-    monkeypatch.setattr(cli.sys, "stdin", read_file)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
 
     def _timeout(_signum, _frame):
         raise TimeoutError("stdin read blocked on an idle pipe")
@@ -327,7 +394,7 @@ def test_read_stdin_open_pipe_without_data_returns_empty(monkeypatch):
     previous_handler = signal.signal(signal.SIGALRM, _timeout)
     signal.setitimer(signal.ITIMER_REAL, 1.5)
     try:
-        assert cli._read_stdin() == ""
+        assert piped_input.read_stdin() == ""
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous_handler)
@@ -341,10 +408,10 @@ def test_read_stdin_pipe_with_data_reads_all(monkeypatch):
     os.write(write_fd, b"hello from pipe")
     os.close(write_fd)
     read_file = os.fdopen(read_fd)
-    monkeypatch.setattr(cli.sys, "stdin", read_file)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
 
     try:
-        assert cli._read_stdin() == "hello from pipe"
+        assert piped_input.read_stdin() == "hello from pipe"
     finally:
         read_file.close()
 
@@ -353,7 +420,7 @@ def test_read_stdin_waits_briefly_for_slow_pipe_writer(monkeypatch):
     """A slightly slow producer should still count as piped stdin."""
     read_fd, write_fd = os.pipe()
     read_file = os.fdopen(read_fd)
-    monkeypatch.setattr(cli.sys, "stdin", read_file)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
 
     def _writer():
         time.sleep(0.2)
@@ -363,7 +430,7 @@ def test_read_stdin_waits_briefly_for_slow_pipe_writer(monkeypatch):
     writer = threading.Thread(target=_writer)
     writer.start()
     try:
-        assert cli._read_stdin() == "hello after delay"
+        assert piped_input.read_stdin() == "hello after delay"
     finally:
         writer.join()
         read_file.close()
@@ -374,12 +441,12 @@ def test_read_stdin_does_not_truncate_chunks_separated_by_subtimeout(monkeypatch
 
     Regression test for the Greptile-flagged concern: the previous 50ms inner
     sub-timeout could silently drop chunks from pipelines that write in bursts
-    with inter-chunk gaps slightly above 50ms. The new sub-timeout (100ms via
-    `_STDIN_PIPE_INTER_CHUNK_TIMEOUT`) bridges typical small producer gaps.
+    with inter-chunk gaps slightly above 50ms. `read_stdin` now reads until
+    EOF, so producer gaps of any length are bridged.
     """
     read_fd, write_fd = os.pipe()
     read_file = os.fdopen(read_fd)
-    monkeypatch.setattr(cli.sys, "stdin", read_file)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
 
     chunks = [b"first ", b"second ", b"third"]
 
@@ -392,10 +459,377 @@ def test_read_stdin_does_not_truncate_chunks_separated_by_subtimeout(monkeypatch
     writer = threading.Thread(target=_writer)
     writer.start()
     try:
-        assert cli._read_stdin() == "first second third"
+        assert piped_input.read_stdin() == "first second third"
     finally:
         writer.join()
         read_file.close()
+
+
+def test_read_stdin_preserves_multibyte_across_chunk_boundary(monkeypatch):
+    """Multibyte UTF-8 characters straddling 4096-byte read boundaries must not corrupt."""
+    # Place a 4-byte emoji at byte 4095 (split 1+3 across the first 4096-byte boundary)
+    # and a 3-byte CJK character at byte 8190 (split 2+1 across the second boundary).
+    first_segment = "a" * 4095 + "🚀"
+    assert len(first_segment.encode("utf-8")) == 4099
+    second_segment = "b" * (8190 - 4099) + "中" + "tail"
+    payload = first_segment + second_segment
+    payload_bytes = payload.encode("utf-8")
+
+    read_fd, write_fd = os.pipe()
+    read_file = os.fdopen(read_fd)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
+
+    def _writer():
+        view = memoryview(payload_bytes)
+        offset = 0
+        while offset < len(view):
+            offset += os.write(write_fd, view[offset:])
+        os.close(write_fd)
+
+    writer = threading.Thread(target=_writer)
+    writer.start()
+    try:
+        result = piped_input.read_stdin()
+        assert result == payload
+        assert "\ufffd" not in result
+    finally:
+        writer.join()
+        read_file.close()
+
+
+def test_read_stdin_reads_until_eof_across_long_pause(monkeypatch):
+    """A producer pausing longer than 100ms (or grace period) must not lose later input."""
+    monkeypatch.setattr(piped_input, "_STDIN_PIPE_GRACE_PERIOD", 0.2)
+    read_fd, write_fd = os.pipe()
+    read_file = os.fdopen(read_fd)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
+
+    os.write(write_fd, b"part1\n")
+
+    def _writer():
+        time.sleep(0.3)
+        os.write(write_fd, b"part2\n")
+        os.close(write_fd)
+
+    writer = threading.Thread(target=_writer)
+    writer.start()
+    try:
+        assert piped_input.read_stdin() == "part1\npart2\n"
+    finally:
+        writer.join()
+        read_file.close()
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "set_blocking"), reason="os.set_blocking is POSIX-only"
+)
+def test_read_stdin_nonblocking_pipe_preserves_delayed_chunks(monkeypatch):
+    """Non-blocking stdin hitting EAGAIN between chunks must wait and keep decoder state."""
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    read_file = os.fdopen(read_fd)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
+
+    emoji_bytes = "🚀".encode()
+    os.write(write_fd, b"part1\n" + emoji_bytes[:2])
+
+    def _writer():
+        time.sleep(0.04)
+        os.write(write_fd, emoji_bytes[2:] + b"part2\n")
+        os.close(write_fd)
+
+    writer = threading.Thread(target=_writer)
+    writer.start()
+    try:
+        result = piped_input.read_stdin()
+        assert result == "part1\n🚀part2\n"
+        assert "\ufffd" not in result
+    finally:
+        writer.join()
+        read_file.close()
+
+
+def test_read_stdin_select_fallback_idle_pipe_returns_empty(monkeypatch):
+    """When select() is unsupported on pipes (e.g. Windows), an idle pipe must still time out."""
+    monkeypatch.setattr(piped_input, "_STDIN_PIPE_GRACE_PERIOD", 0.05)
+
+    def _unsupported_select(*_args, **_kwargs):
+        raise OSError("select on pipe not supported")
+
+    monkeypatch.setattr(piped_input.select, "select", _unsupported_select)
+
+    read_fd, write_fd = os.pipe()
+    read_file = os.fdopen(read_fd)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
+
+    watchdog_fired = False
+    write_closed = False
+    close_lock = threading.Lock()
+
+    def _close_write_end():
+        nonlocal write_closed
+        with close_lock:
+            if not write_closed:
+                write_closed = True
+                os.close(write_fd)
+
+    def _watchdog():
+        nonlocal watchdog_fired
+        watchdog_fired = True
+        _close_write_end()
+
+    timer = threading.Timer(0.5, _watchdog)
+    timer.start()
+    start = time.monotonic()
+    try:
+        result = piped_input.read_stdin()
+        elapsed = time.monotonic() - start
+        assert not watchdog_fired, "stdin read blocked past watchdog on idle pipe"
+        assert result == ""
+        assert elapsed < 0.4
+    finally:
+        timer.cancel()
+        _close_write_end()
+        read_file.close()
+
+
+def test_read_stdin_select_fallback_reads_piped_data(monkeypatch):
+    """When select() is unsupported on pipes, real piped input is still read until EOF."""
+    monkeypatch.setattr(piped_input, "_STDIN_PIPE_GRACE_PERIOD", 0.2)
+
+    def _unsupported_select(*_args, **_kwargs):
+        raise OSError("select on pipe not supported")
+
+    monkeypatch.setattr(piped_input.select, "select", _unsupported_select)
+
+    read_fd, write_fd = os.pipe()
+    read_file = os.fdopen(read_fd)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
+
+    emoji_bytes = "🚀".encode()
+    os.write(write_fd, b"hello " + emoji_bytes[:2])
+
+    def _writer():
+        time.sleep(0.03)
+        os.write(write_fd, emoji_bytes[2:] + b" world\n")
+        os.close(write_fd)
+
+    writer = threading.Thread(target=_writer)
+    writer.start()
+    try:
+        result = piped_input.read_stdin()
+        assert result == "hello 🚀 world\n"
+        assert "\ufffd" not in result
+    finally:
+        writer.join()
+        read_file.close()
+
+
+def test_read_stdin_select_fallback_timeout_does_not_swallow_late_input(monkeypatch):
+    """After a select-fallback timeout on an idle pipe, late bytes must stay readable."""
+    monkeypatch.setattr(piped_input, "_STDIN_PIPE_GRACE_PERIOD", 0.05)
+
+    def _unsupported_select(*_args, **_kwargs):
+        raise OSError("select on pipe not supported")
+
+    monkeypatch.setattr(piped_input.select, "select", _unsupported_select)
+
+    read_fd, write_fd = os.pipe()
+    read_file = os.fdopen(read_fd)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
+
+    write_closed = False
+    try:
+        assert piped_input.read_stdin() == ""
+        if hasattr(os, "get_blocking"):
+            assert os.get_blocking(read_fd) is True
+
+        os.write(write_fd, b"late input\n")
+        os.close(write_fd)
+        write_closed = True
+
+        # Give any lingering reader thread a chance to consume the late bytes.
+        time.sleep(0.02)
+        assert piped_input.sys.stdin.read() == "late input\n"
+    finally:
+        if not write_closed:
+            os.close(write_fd)
+        read_file.close()
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "set_blocking"), reason="os.set_blocking is POSIX-only"
+)
+def test_read_stdin_select_fallback_nonblocking_pipe_preserves_chunks(monkeypatch):
+    """Select fallback on an already non-blocking pipe preserves mode and decoder state."""
+    monkeypatch.setattr(piped_input, "_STDIN_PIPE_GRACE_PERIOD", 0.2)
+
+    def _unsupported_select(*_args, **_kwargs):
+        raise OSError("select on pipe not supported")
+
+    monkeypatch.setattr(piped_input.select, "select", _unsupported_select)
+
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    read_file = os.fdopen(read_fd)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
+
+    emoji_bytes = "🚀".encode()
+
+    def _writer():
+        time.sleep(0.02)
+        os.write(write_fd, b"hello " + emoji_bytes[:2])
+        time.sleep(0.03)
+        os.write(write_fd, emoji_bytes[2:] + b" world\n")
+        os.close(write_fd)
+
+    writer = threading.Thread(target=_writer)
+    writer.start()
+    try:
+        result = piped_input.read_stdin()
+        assert result == "hello 🚀 world\n"
+        assert "\ufffd" not in result
+        assert os.get_blocking(read_fd) is False
+    finally:
+        writer.join()
+        read_file.close()
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "set_blocking"), reason="os.set_blocking is POSIX-only"
+)
+def test_read_stdin_nonblocking_spurious_select_readability_respects_grace_period(
+    monkeypatch,
+):
+    """Spurious select readiness on an idle non-blocking pipe must still time out."""
+    monkeypatch.setattr(piped_input, "_STDIN_PIPE_GRACE_PERIOD", 0.05)
+
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    read_file = os.fdopen(read_fd)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
+
+    calls = 0
+
+    def _spurious_select(rlist, _wlist, _xlist, _timeout=None):
+        nonlocal calls
+        calls += 1
+        return (rlist, [], []) if calls == 1 else ([], [], [])
+
+    monkeypatch.setattr(piped_input.select, "select", _spurious_select)
+
+    try:
+        assert piped_input.read_stdin() == ""
+        assert calls >= 2
+
+        # If data arrives during the remaining grace period after a spurious wakeup,
+        # _wait_for_fd_readable returns True and the loop retries to read it.
+        calls = 0
+
+        def _spurious_then_ready_select(rlist, _wlist, _xlist, _timeout=None):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                os.write(write_fd, b"arrived\n")
+                os.close(write_fd)
+            return (rlist, [], [])
+
+        monkeypatch.setattr(piped_input.select, "select", _spurious_then_ready_select)
+        assert piped_input.read_stdin() == "arrived\n"
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(write_fd)
+        read_file.close()
+
+
+def test_read_stdin_error_and_timeout_propagation(monkeypatch):
+    """OSErrors return cleanly while TimeoutError (e.g. SIGALRM) propagates."""
+    read_fd, write_fd = os.pipe()
+    read_file = os.fdopen(read_fd)
+    monkeypatch.setattr(piped_input.sys, "stdin", read_file)
+
+    try:
+        # 1. TimeoutError from select() in read_stdin and _wait_for_fd_readable propagates
+        def _timeout_select(*_args, **_kwargs):
+            raise TimeoutError("alarm")
+
+        monkeypatch.setattr(piped_input.select, "select", _timeout_select)
+        with pytest.raises(TimeoutError):
+            piped_input.read_stdin()
+        with pytest.raises(TimeoutError):
+            piped_input._wait_for_fd_readable(read_fd, 0.05)
+
+        # 2. TimeoutError during select-fallback read propagates
+        def _unsupported_select(*_args, **_kwargs):
+            raise OSError("select unsupported")
+
+        def _timeout_read(*_args, **_kwargs):
+            raise TimeoutError("alarm")
+
+        monkeypatch.setattr(piped_input.select, "select", _unsupported_select)
+        monkeypatch.setattr(piped_input.os, "read", _timeout_read)
+        with pytest.raises(TimeoutError):
+            piped_input.read_stdin()
+
+        # 3. OSError during select-fallback probe returns empty cleanly
+        def _failing_read(*_args, **_kwargs):
+            raise OSError("bad read")
+
+        monkeypatch.setattr(piped_input.os, "read", _failing_read)
+        assert piped_input.read_stdin() == ""
+
+        # 4. Mid-stream OSError returns decoded prefix; mid-stream TimeoutError propagates
+        monkeypatch.setattr(
+            piped_input.select, "select", lambda rlist, _w, _x, _t=None: (rlist, [], [])
+        )
+        chunks_or_errors: list[bytes | Exception] = [b"partial ", OSError("read error")]
+
+        def _seq_read(*_args, **_kwargs):
+            item = chunks_or_errors.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        monkeypatch.setattr(piped_input.os, "read", _seq_read)
+        assert piped_input.read_stdin() == "partial "
+
+        chunks_or_errors[:] = [b"partial ", TimeoutError("alarm")]
+        with pytest.raises(TimeoutError):
+            piped_input.read_stdin()
+    finally:
+        os.close(write_fd)
+        read_file.close()
+
+
+def test_read_stdin_says_when_it_keeps_waiting(monkeypatch, capsys):
+    """A writer that pauses for long is waited for, visibly; a quick one is silent."""
+    monkeypatch.setattr(piped_input, "_NOTICE_AFTER", 0.05)
+
+    def read(pause: float) -> tuple[str, str]:
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, b"part1\n")
+
+        def _writer():
+            time.sleep(pause)
+            os.write(write_fd, b"part2\n")
+            os.close(write_fd)
+
+        writer = threading.Thread(target=_writer)
+        with os.fdopen(read_fd) as read_file:
+            monkeypatch.setattr(piped_input.sys, "stdin", read_file)
+            writer.start()
+            try:
+                return piped_input.read_stdin(), capsys.readouterr().err
+            finally:
+                writer.join()
+
+    text, err = read(pause=0.3)
+    assert text == "part1\npart2\n"
+    assert err.count("Still reading piped input") == 1
+
+    text, err = read(pause=0)
+    assert text == "part1\npart2\n"
+    assert err == ""
 
 
 @pytest.mark.parametrize("bad_name", ["../bad-name", ".", "..", "foo/bar", "foo\\bar"])
@@ -565,6 +999,24 @@ def test_model_rejects_unknown_provider_before_context_cmd(
     assert result.exit_code == 2, result.output
     assert "Unknown provider: badprovider" in result.output
     assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("provider", ["local", "azure"])
+def test_provider_without_default_model_asks_for_one(
+    monkeypatch, tmp_path: Path, runner: CliRunner, provider: str
+):
+    """A bare provider name that has no default model ended in a traceback."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(
+        "gptme.prompts.get_prompt",
+        lambda **kwargs: pytest.fail("get_prompt was called before model validation"),
+    )
+    monkeypatch.setattr("gptme.telemetry.init_telemetry", lambda **kwargs: None)
+
+    result = runner.invoke(cli.main, ["-m", provider, "--non-interactive", "hello"])
+
+    assert result.exit_code == 2, result.output
+    assert f"gptme -m {provider}/your-model-name" in " ".join(result.output.split())
 
 
 def test_model_rejects_unknown_bare_name_before_context_cmd(
@@ -846,6 +1298,91 @@ def test_get_logdir_resume_named_conversation_skips_conversation_scan(
     assert cli.get_logdir_resume(conv_id) == conv_dir
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [b"not json\n", b"\xff\n", b"[]\n", b'{"role":"system"}\n'],
+)
+def test_resume_turn_scan_skips_invalid_or_non_turn_rows(
+    tmp_path: Path, prefix: bytes
+) -> None:
+    log_file = tmp_path / "conversation.jsonl"
+    content = prefix + b'{"role":"user","content":"hello"}\n'
+    log_file.write_bytes(content)
+
+    assert cli._has_conversation_turn(log_file)
+    assert log_file.read_bytes() == content
+
+
+@pytest.mark.parametrize("path_kind", ["missing", "directory"])
+def test_resume_turn_scan_handles_unreadable_log(
+    tmp_path: Path, path_kind: str
+) -> None:
+    log_file = tmp_path / "conversation.jsonl"
+    if path_kind == "directory":
+        log_file.mkdir()
+
+    assert not cli._has_conversation_turn(log_file)
+    assert log_file.is_dir() if path_kind == "directory" else not log_file.exists()
+
+
+@pytest.mark.parametrize("workspace_scoped", [False, True])
+def test_get_logdir_resume_skips_startup_stubs(
+    tmp_path: Path, runid: int, workspace_scoped: bool
+) -> None:
+    workspace = tmp_path / "workspace"
+    real = _write_conversation(f"resume-real-{runid}", workspace=workspace)
+    stub = _write_conversation(f"resume-stub-{runid}", workspace=workspace)
+    stub_file = stub / "conversation.jsonl"
+    stub_file.write_text(
+        json.dumps({"role": "system", "content": "You are an assistant."})
+        + "\n"
+        + json.dumps({"role": "system", "content": "error: missing API key"})
+        + "\n"
+    )
+    os.utime(real / "conversation.jsonl", (1, 1))
+    os.utime(stub_file, (2, 2))
+    before = stub_file.read_bytes()
+
+    assert (
+        cli.get_logdir_resume(workspace=workspace if workspace_scoped else None) == real
+    )
+    # Keep diagnostic evidence and explicit recovery of failed startups.
+    assert cli.get_logdir_resume(stub.name) == stub
+    assert stub_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_get_logdir_resume_keeps_turn_before_large_system_message(
+    runid: int, role: str
+) -> None:
+    real = _write_conversation(f"resume-large-{runid}")
+    log_file = real / "conversation.jsonl"
+    log_file.write_text(
+        json.dumps({"role": role, "content": ""})
+        + "\n"
+        + json.dumps({"role": "system", "content": "context " * 2000})
+        + "\n"
+    )
+
+    assert cli.get_logdir_resume() == real
+
+
+@pytest.mark.parametrize("workspace_scoped", [False, True])
+def test_get_logdir_resume_only_startup_stubs_errors(
+    tmp_path: Path, runid: int, workspace_scoped: bool
+) -> None:
+    workspace = tmp_path / "workspace"
+    stub = _write_conversation(f"resume-only-stub-{runid}", workspace=workspace)
+    (stub / "conversation.jsonl").write_text(
+        json.dumps({"role": "system", "content": 'Quoted roles: "user", "assistant"'})
+        + "\n"
+    )
+
+    with pytest.raises(ValueError, match="No previous conversations to resume"):
+        cli.get_logdir_resume(workspace=workspace if workspace_scoped else None)
+    assert cli.get_logdir_resume(stub.name) == stub
+
+
 def test_get_logdir_resume_random_filters_by_workspace(tmp_path: Path, runid: int):
     workspace_a = tmp_path / "workspace-a"
     workspace_b = tmp_path / "workspace-b"
@@ -1114,37 +1651,6 @@ def test_missing_explicit_path_prompt_with_other_prompt_is_usage_error(
     assert "Traceback" not in result.output
 
 
-@pytest.mark.parametrize("flag", ["--architect-model", "--editor-model"])
-def test_architect_model_unqualified_is_usage_error(
-    flag: str, runner: CliRunner, runid: int
-):
-    # A malformed architect/editor model name (no provider prefix) should be
-    # reported as a clean usage error, not a raw ValueError traceback from
-    # llm_reply mid-planning. The other model is given a valid value so the
-    # failure is unambiguously the unqualified one being validated.
-    other = "--editor-model" if flag == "--architect-model" else "--architect-model"
-
-    result = runner.invoke(
-        cli.main,
-        [
-            "--non-interactive",
-            "--name",
-            f"test-architect-model-{runid}-{flag.strip('-')}",
-            "--architect",
-            flag,
-            "bad-no-provider",
-            other,
-            "anthropic/claude-sonnet-4-5",
-            "hello",
-        ],
-    )
-
-    assert result.exit_code == 2
-    assert "Traceback" not in result.output
-    assert flag in result.output
-    assert "provider prefix" in result.output
-
-
 def test_empty_model_is_usage_error(runner: CliRunner, runid: int):
     # --model "" should be caught at parse time by the click callback,
     # producing a clean BadParameter error (not a late ValueError).
@@ -1285,6 +1791,61 @@ def test_format_resume_hint_shell_quotes_space_containing_name():
     assert cli._format_resume_hint("foo bar") == "gptme --name 'foo bar'"
 
 
+def test_format_fatal_error_drops_keyerror_quotes():
+    msg = "Environment variable ANTHROPIC_API_KEY not set"
+    assert str(KeyError(msg)) != msg  # the quoting being worked around
+    assert cli._format_fatal_error(KeyError(msg)) == msg
+    assert cli._format_fatal_error(RuntimeError(msg)) == msg
+    assert cli._format_fatal_error(KeyError(1, 2)) == str(KeyError(1, 2))
+
+
+def test_fatal_keyerror_output_strips_repr_quotes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, runner: CliRunner
+) -> None:
+    """KeyError from chat() must reach the user without repr-style single quotes."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    # GPTME_LOGS_HOME takes precedence over XDG_DATA_HOME, so an inherited value
+    # would send the conversation log outside tmp_path and fail the lookup below
+    # even when quote stripping works.
+    monkeypatch.delenv("GPTME_LOGS_HOME", raising=False)
+    monkeypatch.setattr("gptme.telemetry.init_telemetry", lambda **kwargs: None)
+
+    msg = "Environment variable ANTHROPIC_API_KEY not set"
+    calls: list[tuple[Any, ...]] = []
+
+    def _raise_keyerror(*args: Any, **kwargs: Any):
+        calls.append(args)
+        raise KeyError(msg)
+
+    monkeypatch.setattr(importlib.import_module("gptme.chat"), "chat", _raise_keyerror)
+
+    result = runner.invoke(cli.main, ["--non-interactive", "hello"])
+
+    # The stub must actually be reached; otherwise an unrelated early KeyError
+    # carrying the same message would satisfy every assertion below vacuously.
+    assert calls, "stubbed gptme.chat.chat was never called"
+    assert result.exit_code != 0
+    # The plain message must appear; repr-style quotes must not (stdout path)
+    assert msg in result.output
+    assert f"'{msg}'" not in result.output
+
+    # The conversation.jsonl error event must also strip repr-style quotes
+    jsonl_files = list((tmp_path / "data").glob("**/conversation.jsonl"))
+    assert jsonl_files, "conversation.jsonl not written by non-interactive error path"
+    events = [
+        json.loads(line)
+        for line in jsonl_files[0].read_text().splitlines()
+        if line.strip()
+    ]
+    error_events = [e for e in events if e.get("metadata", {}).get("error")]
+    assert error_events, "No error event written to conversation.jsonl"
+    assert msg in error_events[0]["content"]
+    assert f"'{msg}'" not in error_events[0]["content"]
+
+
 def test_command_exit(args: list[str], runner: CliRunner):
     args.append("/exit")
     result = runner.invoke(cli.main, args)
@@ -1315,7 +1876,7 @@ def test_command_context(args: list[str], runner: CliRunner):
     result = runner.invoke(cli.main, args)
     assert "/context" in result.output
     assert "Token Usage by Role:" in result.output
-    assert "Total Context:" in result.output
+    assert "Retained log estimate:" in result.output
     assert result.exit_code == 0
 
 
@@ -1359,7 +1920,10 @@ def test_command_summarize(args: list[str], runner: CliRunner, monkeypatch):
     from gptme.llm import init_anthropic
 
     config = get_config()
-    init_anthropic(config)
+    try:
+        init_anthropic(config)
+    except KeyError as e:
+        pytest.skip(f"Anthropic API key not available: {e}")
     args.append("/summarize")
     print(f"running: gptme {' '.join(args)}")
     result = runner.invoke(cli.main, args)
@@ -1405,7 +1969,7 @@ def test_fileblock(args: list[str], runner: CliRunner):
     assert result.exit_code == 0
 
     # read the file
-    with open("hello.py") as f:
+    with open("hello.py", encoding="utf-8") as f:
         content = f.read()
     assert content == "print('hello')\n"
 
@@ -1418,7 +1982,7 @@ def test_fileblock(args: list[str], runner: CliRunner):
     assert result.exit_code == 0
 
     # read the file
-    with open("hello.py") as f:
+    with open("hello.py", encoding="utf-8") as f:
         content = f.read()
     assert content == "print('hello')\nprint('world')\n"
 
@@ -1440,11 +2004,12 @@ def test_fileblock(args: list[str], runner: CliRunner):
     assert result.exit_code == 0
 
     # read the file
-    with open("hello/hello.py") as f:
+    with open("hello/hello.py", encoding="utf-8") as f:
         content = f.read()
     assert content == 'print("hello world")\n'
 
 
+@pytest.mark.slow
 @pytest.mark.timeout(30)
 def test_shell(args: list[str], runner: CliRunner):
     args.append("/shell echo 'yes'")
@@ -1461,7 +2026,7 @@ def test_shell_file(args: list[str], runner: CliRunner):
     # make sure we don't accidentally expand the filename and include it in the shell command
     # create new file with contents
     tmp_path = tempfile.mktemp()
-    with open(tmp_path, "w") as f:
+    with open(tmp_path, "w", encoding="utf-8") as f:
         f.write("yes")
     args.append(f"/shell cat {tmp_path}")
     result = runner.invoke(cli.main, args)
@@ -1630,6 +2195,92 @@ def test_cli_lone_separator_prepends_to_piped_stdin(
     content = received_prompts[0].content
     assert content.startswith("-\n\n")
     assert "hello" in content
+
+
+@pytest.mark.parametrize("name", ["Screenshot 2026-12-25 at 10.11.12.png", "my dir"])
+def test_attached_name_with_spaces_stays_whole(tmp_path, monkeypatch, name) -> None:
+    """The shell passes such a name as one argument; it must still be attached."""
+    from gptme.util.context import _find_potential_paths
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / name
+    path.mkdir() if name == "my dir" else path.write_bytes(b"x")
+
+    for arg in (f"@{name}", f"@{path}"):
+        [prompt] = cli._group_prompt_args(("what is this?", arg))
+        assert _find_potential_paths(prompt, auto_include=False) == [arg[1:]]
+
+
+@pytest.mark.parametrize(
+    "arg",
+    ["@notes.txt", "@bob look at this", "`@my notes.txt`", "my notes.txt", "@~x y"],
+)
+def test_other_arguments_are_not_quoted(tmp_path, monkeypatch, arg) -> None:
+    monkeypatch.chdir(tmp_path)
+    for name in ("notes.txt", "my notes.txt"):
+        (tmp_path / name).write_text("x")
+
+    assert cli._group_prompt_args((arg,)) == [arg]
+
+
+def test_attached_name_with_spaces_is_looked_up_in_the_workspace(
+    tmp_path, monkeypatch, runner: CliRunner
+) -> None:
+    """With -w, the name is relative to the workspace, not to where gptme started."""
+    workspace = tmp_path / "proj"
+    workspace.mkdir()
+    (workspace / "my notes.txt").write_text("x")
+    Path("only here.txt").write_text(
+        "x", encoding="utf-8"
+    )  # the runner starts in its own directory
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    prompts: list[str] = []
+
+    def fake_chat(prompt_msgs, *args, **kwargs):
+        prompts.extend(msg.content for msg in prompt_msgs)
+
+    monkeypatch.setattr("gptme.prompts.get_prompt", lambda **kwargs: [])
+    monkeypatch.setattr(importlib.import_module("gptme.chat"), "chat", fake_chat)
+    monkeypatch.setattr("gptme.telemetry.init_telemetry", lambda **kwargs: None)
+    args = ["--non-interactive", "-w", str(workspace), "hi"]
+    result = runner.invoke(cli.main, [*args, "@my notes.txt", "@only here.txt"])
+
+    assert result.exit_code == 0, result.output
+    assert prompts == ["hi\n\n`@my notes.txt`\n\n@only here.txt"]
+
+
+def test_attached_name_with_spaces_uses_the_saved_workspace_on_resume(
+    tmp_path, monkeypatch, runner: CliRunner
+) -> None:
+    """Continuing a named conversation from another folder looks in its workspace.
+
+    The runner starts in its own directory, which is not the workspace.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "my notes.txt").write_text("x")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.delenv("GPTME_LOGS_HOME", raising=False)
+    prompts: list[str] = []
+
+    def fake_chat(prompt_msgs, *args, **kwargs):
+        prompts.extend(msg.content for msg in prompt_msgs)
+
+    monkeypatch.setattr("gptme.prompts.get_prompt", lambda **kwargs: [])
+    monkeypatch.setattr(importlib.import_module("gptme.chat"), "chat", fake_chat)
+    monkeypatch.setattr("gptme.telemetry.init_telemetry", lambda **kwargs: None)
+    args = ["--non-interactive", "--name", "reop"]
+    first = runner.invoke(cli.main, [*args, "-w", str(workspace), "hi"])
+    assert first.exit_code == 0, first.output
+    prompts.clear()
+    result = runner.invoke(cli.main, [*args, "@my notes.txt"])
+
+    assert result.exit_code == 0, result.output
+    assert prompts == ["`@my notes.txt`"]
 
 
 def test_group_prompt_args_joins_non_separator_arguments() -> None:
@@ -1910,6 +2561,198 @@ def test_tools_unknown_hint_fails_cli_validation(runner: CliRunner):
     assert "invalid choice: hint:red-only" in result.output
 
 
+@pytest.mark.parametrize("pattern", ["p*", "?ead", "[ps]ave"])
+def test_tools_glob_matching_a_tool_is_valid_cli_choice(
+    runner: CliRunner, pattern: str
+):
+    """Documented fnmatch globs in --tools pass like TOOL_ALLOWLIST (#5192)."""
+    result = runner.invoke(cli.main, ["-t", pattern, "--version"])
+
+    assert result.exit_code == 0, result.output
+    assert __version__ in result.output
+
+
+@pytest.mark.parametrize("pattern", ["zz*", "n*", "read-*"])
+def test_tools_glob_matching_no_tool_fails_cli_validation(
+    runner: CliRunner, pattern: str
+):
+    """A glob that matches no tool, or only `none`/a preset, is still a typo."""
+    result = runner.invoke(cli.main, ["-t", pattern, "--version"])
+
+    assert result.exit_code != 0
+    assert f"invalid choice: {pattern}" in result.output
+
+
+@pytest.mark.parametrize(
+    ("tool_args", "tool_env", "expected"),
+    [
+        pytest.param(
+            ["--tools", "read,hashline_edit"],
+            None,
+            ["read", "hashline_edit"],
+            id="explicit",
+        ),
+        pytest.param(
+            ["--tools", "+hashline_edit,read"],
+            None,
+            # `read` is a default tool, so the additive entry is already present.
+            ["hashline_edit"],
+            id="additive",
+        ),
+        pytest.param(
+            [],
+            "hashline_edit,read",
+            ["hashline_edit", "read"],
+            id="environment",
+        ),
+        pytest.param(
+            [],
+            "hashline_*,read,hashline_edit",
+            ["hashline_edit", "read"],
+            id="environment-glob",
+        ),
+        pytest.param(
+            ["--tools", "hashline_*,read"],
+            None,
+            ["hashline_edit", "read"],
+            id="cli-glob",
+        ),
+        pytest.param(["--tools", "hashline_edit"], None, None, id="missing-companion"),
+        pytest.param(["--tools", "read"], None, ["read"], id="read-alone"),
+    ],
+)
+def test_startup_allowlist_with_tool_companions(
+    runner: CliRunner,
+    args: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tool_args: list[str],
+    tool_env: str | None,
+    expected: list[str] | None,
+) -> None:
+    from gptme.config.chat import ChatConfig
+    from gptme.tools import clear_tools, get_tools
+
+    monkeypatch.delenv("GPTME_TOOL_ALLOWLIST", raising=False)
+    if tool_env is None:
+        monkeypatch.delenv("TOOL_ALLOWLIST", raising=False)
+    else:
+        monkeypatch.setenv("TOOL_ALLOWLIST", tool_env)
+
+    loaded: set[str] = set()
+
+    def capture_tools(*_: object, **__: object) -> None:
+        loaded.update(tool.name for tool in get_tools())
+
+    monkeypatch.setattr(importlib.import_module("gptme.chat"), "chat", capture_tools)
+    # The autouse fixture initializes the default tools. Start with a fresh CLI registry.
+    clear_tools()
+    result = runner.invoke(
+        cli.main,
+        [
+            *args,
+            "-n",
+            "--model",
+            "local/test",
+            "--system",
+            "short",
+            *tool_args,
+            "hello",
+        ],
+    )
+
+    if expected is None:
+        assert result.exit_code == 2, result.output
+        assert (
+            "Tool 'hashline_edit' requires 'read', which is not permitted by the tool allowlist"
+            in result.output
+        )
+        assert not loaded
+        return
+
+    assert result.exit_code == 0, result.output
+    saved = ChatConfig.from_logdir(cli.get_logs_dir() / args[-1]).tools
+    assert saved is not None
+    # Non-interactive completion is loaded for this run but not persisted.
+    assert "complete" not in saved
+    if tool_args and tool_args[-1].startswith("+"):
+        assert saved[-len(expected) :] == expected
+        assert "shell" in loaded
+    else:
+        assert saved == expected
+    assert loaded == {*saved, "complete"}
+
+
+def test_startup_additive_entrypoint_tool(
+    runner: CliRunner, args: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gptme.plugins.plugin import GptmePlugin
+    from gptme.plugins.registry import clear_registry
+    from gptme.tools import clear_tools, get_tools
+    from gptme.tools.base import ToolSpec
+
+    plugin = GptmePlugin(
+        name="startup_plugin",
+        tools=[ToolSpec(name="startup_entrypoint_tool", desc="works")],
+    )
+    entrypoint = SimpleNamespace(
+        name=plugin.name, module=plugin.name, load=lambda: plugin
+    )
+    loaded: set[str] = set()
+
+    def capture_tools(*_: object, **__: object) -> None:
+        loaded.update(tool.name for tool in get_tools())
+
+    monkeypatch.setattr(importlib.import_module("gptme.chat"), "chat", capture_tools)
+    monkeypatch.setattr(
+        "gptme.plugins.entrypoints.entry_points", lambda **_: [entrypoint]
+    )
+    clear_registry()
+    clear_tools()
+    try:
+        result = runner.invoke(
+            cli.main,
+            [
+                *args,
+                "-n",
+                "--model",
+                "local/test",
+                "--system",
+                "short",
+                "--tools",
+                "+startup_entrypoint_tool",
+                "hello",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert "startup_entrypoint_tool" in loaded
+        assert "shell" in loaded
+    finally:
+        clear_registry()
+        clear_tools()
+
+
+def test_missing_environment_tool_file_precedes_named_tool_discovery(
+    runner: CliRunner, args: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gptme.config import cli_setup
+
+    tool_file = "./definitely-missing-custom-tool.py"
+    monkeypatch.delenv("GPTME_TOOL_ALLOWLIST", raising=False)
+    monkeypatch.setenv("TOOL_ALLOWLIST", f"{tool_file},unknown_tool_name")
+
+    def unexpected_discovery(*_: object, **__: object) -> None:
+        pytest.fail("Named tool discovery ran before file validation")
+
+    monkeypatch.setattr(cli_setup, "get_toolchain", unexpected_discovery)
+    monkeypatch.setattr(cli_setup, "get_available_tools", unexpected_discovery)
+    result = runner.invoke(
+        cli.main, [*args, "-n", "--model", "local/test", "--system", "short", "hello"]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert f"Tool file does not exist: {tool_file}" in result.output
+
+
 @pytest.mark.parametrize(
     "tool_spec",
     [
@@ -1991,6 +2834,41 @@ def test_click_exception_inside_chat_exits_2(
     assert "Fatal error occurred" not in result.output
 
 
+@pytest.mark.parametrize("sibling_exists", [True, False])
+def test_util_mirror_prefers_same_env_gptme_util(
+    runner, monkeypatch, tmp_path, sibling_exists
+):
+    """`gptme chats ...` runs the gptme-util beside this interpreter.
+
+    Regression: a PATH lookup picked ``~/.local/bin/gptme-util`` from an older
+    install ahead of the venv's own, so ``gptme chats peers`` reported
+    "No such command" from the venv's gptme.
+    """
+    bindir = tmp_path / "venv-bin"
+    bindir.mkdir()
+    sibling = bindir / "gptme-util"
+    if sibling_exists:
+        sibling.write_text("#!/bin/sh\n")
+        sibling.chmod(0o755)
+    on_path = str(tmp_path / "other" / "gptme-util")
+    monkeypatch.setattr("gptme.cli.main._env_bin_dir", lambda: bindir)
+    monkeypatch.setattr(
+        "gptme.cli.main.shutil.which",
+        lambda x: on_path if x == "gptme-util" else None,
+    )
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        "gptme.cli.main.subprocess.call",
+        lambda args, **kwargs: _record_subprocess_call(args, calls),
+    )
+
+    result = runner.invoke(cli.main, ["chats", "peers"])
+
+    assert result.exit_code == 0, result.output
+    expected = str(sibling) if sibling_exists else on_path
+    assert calls == [[expected, "chats", "peers"]]
+
+
 @pytest.mark.slow
 class TestPluginDiscovery:
     """Tests for gptme-<cmd> PATH-based plugin dispatch."""
@@ -2014,6 +2892,37 @@ class TestPluginDiscovery:
         assert result.exit_code == 0
         assert subprocess_calls == [[fake_bin, "list"]]
 
+    def test_plugin_args_are_opaque_to_main_options(
+        self, runner, monkeypatch, tmp_path
+    ):
+        """Options after `gptme <cmd>` reach gptme-<cmd>, even ones main() knows.
+
+        Regression: `gptme service init --name ada --model m` had --name and
+        --model consumed by gptme's own options, so gptme-service saw only
+        `init` and failed with "Missing option '--name'".
+        """
+        fake_bin = str(tmp_path / "gptme-service")
+
+        subprocess_calls: list[list[str]] = []
+        monkeypatch.setattr(
+            "gptme.cli.main.shutil.which",
+            lambda x: fake_bin if x == "gptme-service" else None,
+        )
+        monkeypatch.setattr(
+            "gptme.cli.main.subprocess.call",
+            lambda args: _record_subprocess_call(args, subprocess_calls),
+        )
+
+        result = runner.invoke(
+            cli.main,
+            ["service", "init", "--name", "ada", "--model", "m", "--help"],
+        )
+
+        assert result.exit_code == 0
+        assert subprocess_calls == [
+            [fake_bin, "init", "--name", "ada", "--model", "m", "--help"]
+        ]
+
     def test_no_dispatch_when_binary_missing(self, runner, monkeypatch, tmp_path):
         """gptme <cmd> falls through to chat when gptme-<cmd> is not in PATH."""
         subprocess_calls: list = []
@@ -2034,6 +2943,31 @@ class TestPluginDiscovery:
         runner.invoke(cli.main, ["sessions"])
 
         assert subprocess_calls == []
+
+    @pytest.mark.parametrize("plugin_installed", [False, True])
+    def test_search_help_keeps_top_level_option_semantics(
+        self, runner, monkeypatch, plugin_installed
+    ):
+        """Installing gptme-search must not turn --help into a search query."""
+        search_calls: list = []
+        monkeypatch.setattr(
+            "gptme.cli.main.shutil.which",
+            lambda x: (
+                "/fake/gptme-search"
+                if plugin_installed and x == "gptme-search"
+                else None
+            ),
+        )
+        monkeypatch.setattr(
+            "gptme.tools.chats.search_chats",
+            lambda *args, **kwargs: search_calls.append((args, kwargs)),
+        )
+
+        result = runner.invoke(cli.main, ["search", "--help"])
+
+        assert result.exit_code == 0
+        assert "Usage:" in result.output
+        assert search_calls == []
 
     def test_search_alias_takes_precedence(self, runner, monkeypatch):
         """Built-in `search` alias is not intercepted by plugin dispatch."""
@@ -2164,3 +3098,216 @@ def test_resume_selection_loads_complete_history(
     assert seen == [(expected_dir, histories[expected_dir], expected_prompts)]
     for path, before in snapshots.items():
         assert (path / "conversation.jsonl").read_bytes() == before
+
+
+def test_noninteractive_does_not_seed_prompt_history(monkeypatch, tmp_path: Path):
+    """--non-interactive must not create a prompt_toolkit session (it warns on non-TTY)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    calls: list[str] = []
+    monkeypatch.setattr("gptme.util.prompt.add_history", calls.append)
+    monkeypatch.setattr(
+        importlib.import_module("gptme.chat"), "chat", lambda *a, **k: None
+    )
+
+    result = CliRunner().invoke(
+        cli.main, ["--non-interactive", "--name", "no-history", "hello"]
+    )
+    assert result.exit_code == 0, result.output
+    assert calls == [], result.output
+
+
+# ── resume profile resolution ───────────────────────────────────────────
+
+
+def test_resolve_resume_profile_returns_none_without_persisted_name():
+    assert cli._resolve_resume_profile(None) is None
+    assert cli._resolve_resume_profile("") is None
+
+
+def test_resolve_resume_profile_resolves_known_profile():
+    profile = cli._resolve_resume_profile("explorer")
+    assert profile is not None
+    assert profile.name == "explorer"
+
+
+def test_resolve_resume_profile_unknown_name_resumes_without_profile(caplog):
+    """A removed/renamed profile must not block the resume."""
+    with caplog.at_level("WARNING"):
+        assert cli._resolve_resume_profile("definitely-missing-profile") is None
+    assert "no longer available" in caplog.text
+
+
+def _chats_functions_seen_by_chat(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> set[str]:
+    from gptme.tools import get_tools
+
+    seen: dict[str, set[str]] = {}
+    monkeypatch.setattr("gptme.telemetry.init_telemetry", lambda **kwargs: None)
+
+    def fake_chat(*a: Any, **k: Any) -> None:
+        chats = next(t for t in get_tools() if t.name == "chats")
+        seen["functions"] = {f.fn.__name__ for f in chats.functions or []}
+
+    monkeypatch.setattr(importlib.import_module("gptme.chat"), "chat", fake_chat)
+    result = runner.invoke(cli.main, args, catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    return seen["functions"]
+
+
+def test_read_only_agent_profile_cannot_message_peers(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--agent-profile explorer must not expose send_peer_message to the model."""
+    functions = _chats_functions_seen_by_chat(
+        runner,
+        monkeypatch,
+        [
+            "--name",
+            "readonly-profile-peers",
+            "--workspace",
+            str(tmp_path),
+            "--agent-profile",
+            "explorer",
+            "--non-interactive",
+            "hello",
+        ],
+    )
+    assert "send_peer_message" not in functions
+    assert "list_peers" in functions
+
+
+def test_resumed_read_only_profile_cannot_message_peers(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A persisted read-only profile restricts tools on resume without the flag."""
+    workspace = tmp_path / "workspace"
+    conv = _write_conversation("resume-readonly-peers", workspace=workspace)
+    with (conv / "config.toml").open("a") as f:
+        f.write('agent_profile = "explorer"\n')
+    functions = _chats_functions_seen_by_chat(
+        runner,
+        monkeypatch,
+        [
+            "--resume",
+            "--name",
+            conv.name,
+            "--workspace",
+            str(workspace),
+            "--non-interactive",
+        ],
+    )
+    assert "send_peer_message" not in functions
+
+
+def test_resume_reapplies_agent_profile(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Resuming with an explicit profile must re-apply it, not just persist the name.
+
+    ``initial_msgs`` is discarded for a non-empty log, so the profile message has
+    to reach chat() through the resume-only channel to change the effective prompt.
+    """
+    workspace = tmp_path / "workspace"
+    conv = _write_conversation("resume-profile-target", workspace=workspace)
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr("gptme.telemetry.init_telemetry", lambda **kwargs: None)
+
+    def fake_chat(
+        prompt_msgs: list[Message],
+        initial_msgs: list[Message],
+        logdir: Path,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        seen["initial_msgs"] = list(initial_msgs)
+        seen["resume_msgs"] = kwargs.get("resume_msgs")
+
+    monkeypatch.setattr(importlib.import_module("gptme.chat"), "chat", fake_chat)
+    result = runner.invoke(
+        cli.main,
+        [
+            "--resume",
+            "--name",
+            conv.name,
+            "--workspace",
+            str(workspace),
+            "--agent-profile",
+            "explorer",
+            "--non-interactive",
+        ],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    assert seen["initial_msgs"] == []
+    assert seen["resume_msgs"] is not None
+    assert seen["resume_msgs"][0].content.startswith("# Agent Profile: explorer")
+
+
+def test_stop_on_answer_requires_non_interactive(runner: CliRunner) -> None:
+    result = runner.invoke(
+        cli.main,
+        ["--stop-on-answer", "hello"],
+        input="context",
+        env={"PYTEST_CURRENT_TEST": None},
+    )
+    assert result.exit_code == 2
+    assert "--stop-on-answer requires --non-interactive" in result.output
+
+
+def test_stop_on_answer_env_allows_version(runner: CliRunner) -> None:
+    result = runner.invoke(cli.main, ["--version"], env={"GPTME_STOP_ON_ANSWER": "1"})
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_stop_on_answer_auto_noninteractive(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, explicit: bool
+) -> None:
+    seen = []
+
+    def fake_chat(*args: Any, **kwargs: Any) -> None:
+        seen.append(kwargs["stop_on_answer"])
+
+    monkeypatch.setattr(importlib.import_module("gptme.chat"), "chat", fake_chat)
+    monkeypatch.setattr("gptme.telemetry.init_telemetry", lambda **kwargs: None)
+    result = runner.invoke(
+        cli.main,
+        [*(["--stop-on-answer"] if explicit else []), "hello"],
+        env={"PYTEST_CURRENT_TEST": None, "GPTME_STOP_ON_ANSWER": "1"},
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    assert seen == [explicit]
+
+
+LONG_COMPONENTS = [
+    pytest.param("a" * 256, id="ascii-256"),
+    pytest.param("é" * 128, id="utf8-256-bytes"),
+]
+
+
+@pytest.mark.parametrize("component", LONG_COMPONENTS)
+def test_workspace_over_long_component_is_usage_error(tmp_path: Path, component: str):
+    """A >255-byte path component must fail like any missing directory (exit 2,
+    no OSError traceback from Path.exists)."""
+    result = CliRunner().invoke(
+        cli.main, ["-n", "-w", str(tmp_path / component), "hi"], catch_exceptions=True
+    )
+    assert result.exit_code == 2, result.output
+    assert not isinstance(result.exception, OSError)
+    assert "does not exist" in result.output
+
+
+@pytest.mark.parametrize("component", LONG_COMPONENTS)
+def test_capabilities_workspace_missing_or_over_long_is_usage_error(
+    tmp_path: Path, component: str
+):
+    for ws in (tmp_path / component, tmp_path / "missing"):
+        result = CliRunner().invoke(capabilities, ["--workspace", str(ws)])
+        assert result.exit_code == 2, result.output
+        assert not isinstance(result.exception, OSError)
+        assert "does not exist" in result.output

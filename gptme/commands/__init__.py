@@ -12,11 +12,6 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# IMPORTANT: Import llm first to resolve the config<->llm circular dependency
-# The original commands.py did this implicitly via `from . import llm`
-# This triggers config to fully load before chat.py tries to import from it
-from .. import llm as _llm  # noqa: F401
-
 # Import command modules to register their commands
 from . import (  # noqa: F401
     account,
@@ -37,6 +32,7 @@ from .base import (
     CommandHandler,
     OriginalCommandHandler,
     _command_completers,
+    _command_plugin_owners,
     _command_registry,
     command,
     execute_cmd,
@@ -63,6 +59,7 @@ from .meta import (
     _gen_help,
     action_descriptions,
 )
+from .resume_prompt import append_cli_resume_prompt, is_resume_only_prompt
 
 # Re-export completers from session
 from .session import (
@@ -75,10 +72,11 @@ from .session import (
 
 def init_commands() -> None:
     """Initialize plugin commands via the unified registry."""
-    from ..plugins.registry import get_all_plugins
+    from ..plugins.registry import get_active_plugins
 
-    for plugin in get_all_plugins():
+    for plugin in get_active_plugins():
         if plugin.register_commands:
+            before = dict(_command_registry)
             try:
                 plugin.register_commands()
                 logger.debug("Registered commands from plugin: %s", plugin.name)
@@ -86,6 +84,14 @@ def init_commands() -> None:
                 logger.warning(
                     "Failed to register commands for plugin %r: %s", plugin.name, e
                 )
+            # Attribute what was registered even if the plugin raised part-way,
+            # so a half-registered command cannot stay enabled in every session.
+            for cmd_name, handler in _command_registry.items():
+                if before.get(cmd_name) is not handler:
+                    _command_plugin_owners[cmd_name] = (
+                        plugin.name,
+                        plugin._folder_path,
+                    )
 
 
 __all__ = [
@@ -111,6 +117,7 @@ __all__ = [
     "_gen_help",
     "_replay_tool",
     "action_descriptions",
+    "append_cli_resume_prompt",
     "command",
     "COMMANDS",
     "execute_cmd",
@@ -120,6 +127,14 @@ __all__ = [
     "get_user_commands",
     "handle_cmd",
     "init_commands",
+    "is_resume_only_prompt",
     "register_command",
     "unregister_command",
 ]
+
+
+# Lesson and skills commands live in gptme.lessons; register them with the other
+# built-ins here rather than as a side effect of importing gptme.lessons.
+from ..lessons.commands import register_lesson_commands
+
+register_lesson_commands()

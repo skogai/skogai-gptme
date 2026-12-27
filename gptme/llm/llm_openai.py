@@ -1,47 +1,96 @@
 from __future__ import annotations
 
+import copy
 import importlib
 import json
 import logging
+import math
 import os
 import re
-from collections.abc import Generator, Iterable
+import time
+from collections.abc import Generator, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from functools import lru_cache, wraps
-from typing import TYPE_CHECKING, Any, cast
+from itertools import takewhile
+from threading import Lock
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import requests
 
 from ..config import Config, get_config
 from ..constants import OPENAI_VERBOSITY, TEMPERATURE, TOP_P
-from ..message import Message, MessageMetadata, UsageData, msgs2dicts
+from ..message import (
+    DegenerationData,
+    Message,
+    MessageMetadata,
+    UsageData,
+    msgs2dicts,
+)
 from ..telemetry import _calculate_llm_cost, record_llm_request
-from .constants import _MIN_RESPONSE_TOKENS, OPENROUTER_APP_HEADERS
+from ..tools.base import truncate_tool_description
+from ..tools.native_names import canonical_tool_name, native_tool_name
+from ._degeneration import (
+    _DEGEN_WITHHOLD_MAX,
+    _ENV_DEGEN_RETRY,
+    DegenerationDetected,
+    _degeneration_retry_enabled,
+    _degeneration_threshold,
+    _RepetitionDetector,
+)
+from .constants import (
+    _MIN_RESPONSE_TOKENS,
+    OPENROUTER_APP_HEADERS,
+    parse_api_timeout,
+)
 from .models import (
+    OPENAI_COMPAT_PROVIDERS,
     CustomProvider,
     ModelMeta,
+    PriceTier,
     Provider,
     infer_supports_mid_system,
     is_custom_provider,
 )
+from .models.effort import is_kimi_k3, kimi_k3_effort_levels
 from .openai_responses import (
     ContentPart,
     MessageContent,
     MessageDict,
+    ResponsesStreamError,
     ToolCall,
     ToolCallFunction,
     _content_to_responses_input,  # noqa: F401
     _extract_usage_token_counts,
+    _keep_calls_outside_fences,
     _messages_dicts_to_responses_input,
     _obj_get,
+    _ResponseFunctionCall,
     _stream_responses_events,
     _tool_spec_to_responses_tool,
+    served_model_from,
 )
+from .provider_plugins import is_plugin_provider
+from .request_cancel import RequestAborted, owned_provider_client, request_aborted
+from .request_limits import (
+    bounded_attempts,
+    bounded_client,
+    request_budget_exhausted,
+    reserve_request,
+    strict_request_bounds_active,
+)
+from .responses_phase import ResponsesPhaseCapture, replay_responses_output
 from .retry_abort import backoff_wait, current_generation
 from .retry_policy import (
     DEFAULT_BASE_DELAY,
     SDK_MAX_RETRIES,
     get_max_retries,
+    is_quota_exhausted,
+    outlasts_retries,
     retry_delay_for_error,
+)
+from .subagent_deadline import (
+    remaining_subagent_timeout,
+    subagent_request_timeout,
 )
 from .utils import (
     apply_cache_control,
@@ -68,6 +117,21 @@ class _UnsetTimeout:
 _UNSET_TIMEOUT = _UnsetTimeout()
 
 
+def settle_httpx2_import() -> None:
+    """Wait for any in-flight ``httpx2`` import before the OpenAI SDK reads it.
+
+    openai's ``_loaded_httpx2()`` takes ``sys.modules["httpx2"]`` without
+    waiting. While another thread (the Anthropic SDK, auto-naming) is still
+    importing httpx2, the SDK sees a partially initialized module and raises
+    ``AttributeError: ... has no attribute 'Client'``. A real import blocks on
+    the module lock until initialization finishes.
+    """
+    try:
+        import httpx2  # noqa: F401
+    except ImportError:
+        pass
+
+
 class _LazyClient:
     """Records client parameters; constructs the real SDK client on first use.
 
@@ -84,6 +148,7 @@ class _LazyClient:
 
     def _materialize(self) -> Any:
         if self._client is None:
+            settle_httpx2_import()
             import openai
 
             kwargs = dict(self._kwargs)
@@ -105,6 +170,9 @@ def _lazy_client_factory(cls_name: str):
 
     return factory
 
+
+# Explicit endpoint for openai/ so the SDK never falls back to OPENAI_BASE_URL.
+OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 
 # Dictionary to store clients for each provider (includes custom providers)
 clients: dict[Provider, OpenAI] = {}
@@ -221,29 +289,78 @@ def _make_resolved_model(model: str, openrouter_provider: str) -> str | None:
     return resolved
 
 
+def _openrouter_provider_from(obj: Any) -> str | None:
+    """Return the serving provider OpenRouter reports in a response body.
+
+    OpenRouter includes a top-level ``provider`` field (e.g. ``"Together"``) in
+    chat completion responses and in every streaming chunk. The
+    ``x-openrouter-provider`` response header carries the same information, but
+    OpenAI-compatible proxies in front of OpenRouter often forward only the body,
+    so this is the fallback when the header is absent. The OpenAI SDK keeps
+    unknown response fields in ``model_extra``.
+    """
+    extra = getattr(obj, "model_extra", None)
+    value = extra.get("provider") if isinstance(extra, dict) else None
+    if value is None:
+        value = getattr(obj, "provider", None)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _reported_cost(usage: Any) -> float | None:
+    """Return the provider-billed USD cost in ``usage.cost``, if valid.
+
+    With BYOK, OpenRouter's ``cost`` is only its own fee; the upstream spend
+    is billed elsewhere, so the catalog estimate is the better figure.
+    """
+    if _obj_get(usage, "is_byok", False) is True:
+        return None
+    value = _obj_get(usage, "cost", None)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
+
+
 def _record_usage(
     usage,
     model: str,
     resolved_model: str | None = None,
     reasoning_effort: str | None = None,
+    served_model: str | None = None,
+    success: bool = True,
 ) -> MessageMetadata | None:
     """Record usage metrics as telemetry and return MessageMetadata.
+
+    ``success`` is False for a response that ended incomplete (e.g. hit the
+    output token limit): its usage and cost still count, but it is not
+    recorded as a completed generation.
 
     ``reasoning_effort`` is the effective level applied to the request (from
     ``GPTME_THINKING_EFFORT``); it is stamped on the metadata so session logs
     record how much reasoning was requested, not just how many tokens came back.
+
+    ``served_model`` is the model id exactly as the provider reported it in its
+    response (``response.model`` / ``chunk.model``); stamped whenever non-empty,
+    even when it equals the requested model.
     """
     if not usage:
-        if resolved_model or reasoning_effort:
+        if resolved_model or reasoning_effort or served_model:
             bare: MessageMetadata = {"model": model}
             if resolved_model:
                 bare["resolved_model"] = resolved_model
+            if served_model:
+                bare["served_model"] = served_model
             if reasoning_effort:
                 bare["reasoning_effort"] = reasoning_effort
             return bare
         return None
 
-    counts = _extract_usage_token_counts(usage)
+    counts = _extract_usage_token_counts(
+        usage, hides_reasoning=model.startswith("gemini/")
+    )
     input_tokens = counts.input_tokens
     output_tokens = counts.output_tokens
     cache_read_tokens = counts.cache_read_tokens
@@ -264,29 +381,43 @@ def _record_usage(
             provider = parts[1]
     elif detect.startswith("anthropic/"):
         provider = "anthropic"
+    elif "/" in model and (
+        is_custom_provider(prefix := model.split("/", 1)[0])
+        or is_plugin_provider(prefix)
+    ):
+        provider = prefix
+
+    # OpenRouter returns the billed amount when usage accounting is requested.
+    # Prefer it over a catalog estimate, which cannot see the serving host's
+    # rate. Other providers report no cost, and a proxy (gptme/...) may bill
+    # differently from its upstream, so only trust a direct OpenRouter route.
+    reported_cost = _reported_cost(usage) if model.startswith("openrouter/") else None
 
     # Record the LLM request with token usage
     record_llm_request(
         provider=provider,
         model=model,
-        success=True,
+        success=success,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cache_creation_tokens=cache_creation_tokens,
         cache_read_tokens=cache_read_tokens,
         total_tokens=total_tokens,
+        cost=reported_cost,
     )
 
     # Calculate cost for metadata
-
-    cost = _calculate_llm_cost(
-        provider=provider,
-        model=model,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cache_creation_tokens=cache_creation_tokens,
-        cache_read_tokens=cache_read_tokens,
-    )
+    if reported_cost is not None:
+        cost = reported_cost
+    else:
+        cost = _calculate_llm_cost(
+            provider=provider,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            cache_read_tokens=cache_read_tokens,
+        )
 
     # Build nested usage data
     usage_data: UsageData = {}
@@ -305,16 +436,90 @@ def _record_usage(
     metadata: MessageMetadata = {"model": model}
     if resolved_model:
         metadata["resolved_model"] = resolved_model
+    if served_model:
+        metadata["served_model"] = served_model
     if reasoning_effort:
         metadata["reasoning_effort"] = reasoning_effort
     if usage_data:
         metadata["usage"] = usage_data
-    if cost > 0:
+    if reported_cost is not None:
+        # A reported zero is a known free request, not a missing price.
+        metadata["cost"] = reported_cost
+        metadata["cost_source"] = "provider"
+    elif cost > 0:
         metadata["cost"] = cost
     return metadata
 
 
-ALLOWED_FILE_EXTS = ["jpg", "jpeg", "png", "gif", "webp"]
+# Models whose cut prompts were reported already, so that it is said once.
+_cut_prompt_reported: set[str] = set()
+# The most tokens each model's server has read at once.
+_most_tokens_read: dict[str, int] = {}
+
+
+def _warn_if_prompt_was_cut(
+    usage: Any,
+    provider: Provider,
+    model: str,
+    messages: list[Message],
+    tools_dict: Any,
+) -> None:
+    """Say so when a local server read less than gptme's own instructions.
+
+    Ollama cuts a prompt that exceeds its context window from the start, where the
+    instructions are, and answers what is left without an error. Its default window is
+    4096 tokens below 24 GB of VRAM; gptme's first message takes about 11000.
+
+    llama.cpp drops the tool descriptions, also without an error, when the model's chat
+    template has no place for them.
+    """
+    if provider != "local" and not is_custom_provider(provider):
+        return
+    read = _obj_get(usage, "prompt_tokens", None)
+    if not isinstance(read, int) or read <= 0 or model in _cut_prompt_reported:
+        return
+    from ..util.tokens import len_tokens  # fmt: skip
+
+    # Only what gptme wrote: the system messages before the conversation and the tool
+    # descriptions. Later system messages are tool output, in any language, and the
+    # server may count that very differently.
+    leading = list(takewhile(lambda m: m.role == "system", messages))
+    instructions = len_tokens(leading, model)
+    tools = 0
+    if tools_dict:
+        tools = len_tokens(json.dumps(tools_dict, ensure_ascii=False), model)
+        instructions += tools
+    # Ollama counts the whole prompt on every turn, but a server may leave out what it
+    # had cached. If it read enough before, its window is large enough.
+    most_read = max(read, _most_tokens_read.get(model, 0))
+    _most_tokens_read[model] = most_read
+    # The server counts with its own tokenizer, so leave some room.
+    if most_read >= 0.7 * instructions:
+        return
+    _cut_prompt_reported.add(model)
+    sent = instructions + len_tokens(messages[len(leading) :], model)
+    # A window of that size looks the same: Ollama reads 2050 tokens at 4096.
+    without_tools = sent - tools
+    if tools and 0.8 * without_tools <= read <= 1.2 * without_tools:
+        logger.warning(
+            "The model server read only %s of about %s tokens, so expect odd answers. "
+            "Either its context window is too small and it cut off the start, where "
+            "gptme's instructions are: give the model 32768 tokens or more (Ollama's "
+            "default is 4096, see https://docs.ollama.com/context-length). Or the "
+            "model's chat template has no place for tools: if a larger window changes "
+            "nothing, start gptme with --tool-format markdown.",
+            f"{read:,}",
+            f"{round(sent, -2):,}",
+        )
+        return
+    logger.warning(
+        "The model server read only %s of about %s tokens. It cut off the start, "
+        "where gptme's instructions are, so expect odd answers. Give the model a "
+        "context window of 32768 tokens or more. Ollama's default is 4096, see "
+        "https://docs.ollama.com/context-length",
+        f"{read:,}",
+        f"{round(sent, -2):,}",
+    )
 
 
 def _make_response_format(output_schema):
@@ -367,6 +572,13 @@ def _should_use_responses_api(
 
 _VALID_VERBOSITY = {"low", "medium", "high"}
 _verbosity_warned = False  # warn at most once per process lifetime
+# Azure calls GPT-3.5 `gpt-35-turbo`; it is not a future GPT-35 model.
+_GPT5_PLUS_RE = re.compile(r"^gpt-(?!35-turbo(?:-|$))(?:[5-9]|\d\d)")
+
+
+def _supports_verbosity(model_meta: ModelMeta) -> bool:
+    """Return True if the model belongs to the GPT-5+ family supporting `verbosity`."""
+    return bool(_GPT5_PLUS_RE.match(model_meta.model))
 
 
 def _make_responses_text_config(
@@ -382,7 +594,7 @@ def _make_responses_text_config(
             "strict": True,
         }
 
-    if OPENAI_VERBOSITY and model_meta.model.startswith("gpt-5"):
+    if OPENAI_VERBOSITY and _supports_verbosity(model_meta):
         global _verbosity_warned
         if OPENAI_VERBOSITY not in _VALID_VERBOSITY:
             if not _verbosity_warned:
@@ -406,9 +618,60 @@ def _prepare_messages_for_responses_api(
     from .models import get_model  # fmt: skip
 
     model_meta = get_model(model)
-    messages_dicts: Iterable[dict[str, Any]] = _process_msgs(
-        msgs2dicts(messages), model_meta
-    )
+    # Keep Responses metadata out of msgs2dicts/Chat Completions. Validate while
+    # the original content is available, before file/tool transforms alter it.
+    dicts = msgs2dicts(messages)
+    for msg, message in zip(messages, dicts):
+        captured = (msg.metadata or {}).get("responses_output")
+        # Capture is text-only and cannot authorize bypassing file processing.
+        if msg.role == "assistant" and captured and not (msg.files or msg.file_hashes):
+            replay = replay_responses_output(msg.content, captured)
+            if replay is not None:
+                message["responses_items"] = replay
+    if not tools:
+        # Without tools, _handle_tools never turns ``@tool(call_id): ...`` text
+        # into function_call items, so a result keyed by call_id would be
+        # dropped as an orphan. Send unmatched results as labelled ``user``
+        # text instead: a ``system`` message becomes ``developer`` input or,
+        # at the start of a chunk, top-level ``instructions`` — which would
+        # give tool output (possibly echoing untrusted files) instruction
+        # priority over the request. A result that still pairs with a
+        # replayed native ``function_call`` keeps its native form. Count
+        # pending calls rather than collecting IDs, so a duplicate result for
+        # one call cannot hide the second result from the summary.
+        pending_calls: dict[str, int] = {}
+        for message in dicts:
+            if message["role"] == "assistant":
+                # Tool results follow the turn that issued the calls, so calls
+                # left pending from an earlier turn must not consume them: a
+                # reused call_id would otherwise pair a result with the wrong
+                # turn's call.
+                pending_calls.clear()
+                for item in message.get("responses_items", []):
+                    if item.get("type") == "function_call":
+                        replayed_id = item.get("call_id")
+                        if replayed_id:
+                            pending_calls[replayed_id] = (
+                                pending_calls.get(replayed_id, 0) + 1
+                            )
+                continue
+            result_call_id = message.get("call_id")
+            if message["role"] != "system" or not result_call_id:
+                continue
+            if pending_calls.get(result_call_id, 0):
+                pending_calls[result_call_id] -= 1
+                continue
+            message.pop("call_id")
+            message["role"] = "user"
+            content = message.get("content")
+            if isinstance(content, list):
+                message["content"] = [
+                    {"type": "text", "text": "Tool result:"},
+                    *content,
+                ]
+            else:
+                message["content"] = f"Tool result:\n{content or ''}"
+    messages_dicts: Iterable[dict[str, Any]] = _process_msgs(dicts, model_meta)
 
     if tools:
         messages_dicts = _merge_tool_results_with_same_call_id(
@@ -468,12 +731,7 @@ def _init_openai_client(
 
     if timeout is None:
         timeout_str = config.get_env("LLM_API_TIMEOUT")
-        try:
-            timeout = float(timeout_str) if timeout_str else _UNSET_TIMEOUT
-        except ValueError as parse_err:
-            raise ValueError(
-                f"Invalid LLM_API_TIMEOUT value: {timeout_str!r}. Must be a valid number."
-            ) from parse_err
+        timeout = parse_api_timeout(timeout_str, _UNSET_TIMEOUT)
 
     if provider == "azure":
         azure_endpoint = base_url or config.get_env_required("AZURE_OPENAI_ENDPOINT")
@@ -529,9 +787,11 @@ def init(provider: Provider, config: Config):
     proxy_key = config.get_env("LLM_PROXY_API_KEY")
     proxy_url = config.get_env("LLM_PROXY_URL")
 
-    # Set the proxy URL to the unified messages endpoint if not already set
-    if proxy_url and not proxy_url.endswith("/messages"):
-        proxy_url = proxy_url + "/messages"
+    # Set the proxy URL to the unified messages endpoint if not already set.
+    if proxy_url:
+        proxy_url = proxy_url.rstrip("/")
+        if not proxy_url.endswith("/messages"):
+            proxy_url += "/messages"
 
     # Get configurable API timeout (default: client's own default of 10 minutes)
     # If not set explicitly via LLM_API_TIMEOUT, we use NOT_GIVEN to let the
@@ -539,17 +799,19 @@ def init(provider: Provider, config: Config):
 
     timeout_str = config.get_env("LLM_API_TIMEOUT")
     timeout: float | _UnsetTimeout
-    try:
-        timeout = float(timeout_str) if timeout_str else _UNSET_TIMEOUT
-    except ValueError as parse_err:
-        raise ValueError(
-            f"Invalid LLM_API_TIMEOUT value: {timeout_str!r}. Must be a valid number."
-        ) from parse_err
+    timeout = parse_api_timeout(timeout_str, _UNSET_TIMEOUT)
 
     if provider == "openai":
         api_key = proxy_key or _get_provider_api_key(config, provider, "OPENAI_API_KEY")
+        # Pass the base URL explicitly: with base_url=None the OpenAI SDK reads
+        # OPENAI_BASE_URL from the process env, which would send the OpenAI key
+        # to the local/ server that variable names (#5179). LLM_PROXY_URL is
+        # the supported way to reroute openai/ traffic.
         _init_openai_client(
-            provider, api_key=api_key, base_url=proxy_url or None, timeout=timeout
+            provider,
+            api_key=api_key,
+            base_url=proxy_url or OPENAI_DEFAULT_BASE_URL,
+            timeout=timeout,
         )
     elif provider == "azure":
         api_key = config.get_env_required("AZURE_OPENAI_API_KEY")
@@ -567,6 +829,14 @@ def init(provider: Provider, config: Config):
             base_url=proxy_url or "https://openrouter.ai/api/v1",
             timeout=timeout,
         )
+    elif provider == "opencode-go":
+        api_key = _get_provider_api_key(config, provider, "OPENCODE_API_KEY")
+        _init_openai_client(
+            provider,
+            api_key=api_key,
+            base_url="https://opencode.ai/inference/go/openai/v1",
+            timeout=timeout,
+        )
     elif provider == "requesty":
         api_key = proxy_key or _get_provider_api_key(
             config, provider, "REQUESTY_API_KEY"
@@ -578,10 +848,23 @@ def init(provider: Provider, config: Config):
             timeout=timeout,
         )
     elif provider == "gptme":
-        from .llm_gptme import get_api_key, get_base_url
+        from .llm_gptme import get_api_key, get_base_url, is_gptme_proxy_url
 
-        api_key = proxy_key or get_api_key(config)
-        base_url = proxy_url or get_base_url(config)
+        instance_id = (config.get_env("GPTME_INSTANCE_ID") or "").strip()
+        if proxy_url and (proxy_key or is_gptme_proxy_url(proxy_url, instance_id)):
+            base_url = proxy_url
+            api_key = proxy_key or get_api_key(config)
+        else:
+            # LLM_PROXY_URL is process-wide and may name a proxy for another
+            # provider. Without its own key, keep the gptme.ai credential off
+            # it and talk to gptme.ai directly (#6006).
+            if proxy_url:
+                logger.debug(
+                    "LLM_PROXY_URL is not the gptme.ai proxy and LLM_PROXY_API_KEY "
+                    "is unset; sending gptme models to gptme.ai directly"
+                )
+            base_url = get_base_url(config)
+            api_key = get_api_key(config)
         _init_openai_client(
             provider, api_key=api_key, base_url=base_url, timeout=timeout
         )
@@ -675,11 +958,20 @@ def init(provider: Provider, config: Config):
 
             plugin = get_provider_plugin(str(provider))
             if plugin:
-                api_key = config.get_env(plugin.api_key_env) or ""
-                if not api_key:
-                    raise KeyError(
-                        f"Missing environment variable {plugin.api_key_env} "
-                        f"required by provider plugin {plugin.name!r}"
+                if plugin.api_key_env:
+                    api_key = config.get_env(plugin.api_key_env) or ""
+                    if not api_key:
+                        raise KeyError(
+                            f"Missing environment variable {plugin.api_key_env} "
+                            f"required by provider plugin {plugin.name!r}"
+                        )
+                else:
+                    # Provider uses no API key (e.g. per-request payment)
+                    api_key = "no-key"
+                if not plugin.base_url:
+                    raise ValueError(
+                        f"Provider plugin {plugin.name!r} has no base_url; "
+                        "requests would silently go to the default OpenAI endpoint"
                     )
                 _init_openai_client(
                     provider,
@@ -718,12 +1010,15 @@ def _prep_o1(msgs: Iterable[Message]) -> Generator[Message, None, None]:
         yield msg
 
 
-def _fold_mid_system(msgs: list[Message]) -> Generator[Message, None, None]:
+def _fold_mid_system(
+    msgs: list[Message], fold_tool_results: bool = False
+) -> Generator[Message, None, None]:
     """Fold non-leading system messages into user messages for models/servers
     that reject system messages anywhere except the first position.
 
     The first system message is kept as-is; every subsequent system message
-    (without a call_id — those are tool results handled separately) is wrapped
+    (without a call_id — those are tool results handled separately, unless
+    ``fold_tool_results`` says that no tools are sent) is wrapped
     in ``<system>…</system>`` and re-emitted as a user message, exactly like
     ``_prep_o1`` does.  This handles Qwen3.5 and any other chat template that
     raises ``System message must be at the beginning`` on non-leading system
@@ -734,7 +1029,7 @@ def _fold_mid_system(msgs: list[Message]) -> Generator[Message, None, None]:
     """
     leading_system_seen = False
     for msg in msgs:
-        if msg.role == "system" and msg.call_id is None:
+        if msg.role == "system" and (msg.call_id is None or fold_tool_results):
             if not leading_system_seen:
                 # Keep the very first system message in place
                 leading_system_seen = True
@@ -742,7 +1037,9 @@ def _fold_mid_system(msgs: list[Message]) -> Generator[Message, None, None]:
             else:
                 # Fold subsequent system messages into user-role wrapper
                 yield msg.replace(
-                    role="user", content=f"<system>\n{msg.content}\n</system>"
+                    role="user",
+                    content=f"<system>\n{msg.content}\n</system>",
+                    call_id=None,
                 )
         else:
             if msg.role != "system":
@@ -785,7 +1082,8 @@ def _is_proxy(client: OpenAI) -> bool:
     if not proxy_url:
         return False
     # Apply the same /messages normalization that init() applies before building the client,
-    # so the comparison never fails due to a missing suffix.
+    # so the comparison never fails due to a missing suffix or trailing slash.
+    proxy_url = proxy_url.rstrip("/")
     if not proxy_url.endswith("/messages"):
         proxy_url = proxy_url + "/messages"
     # Normalize URLs for comparison (remove trailing slashes)
@@ -799,16 +1097,33 @@ def _handle_openai_transient_error(
 
     Retries on:
     - 5xx server errors (500-599): Internal errors, bad gateway, service unavailable, etc.
-    - 429 rate limit errors: Should back off and retry
+    - 429 rate limit errors other than exhausted billing quota
     - Connection errors: Network issues, timeouts
     - httpx transport/protocol errors: Incomplete reads, server disconnects mid-stream
     """
-    from openai import APIConnectionError, APIStatusError, RateLimitError  # fmt: skip
+    # A thread-mode cancel must not be classified as a transient connection
+    # error. The SDK, this backoff, and recovery would otherwise send it again.
+    if isinstance(e, RequestAborted):
+        raise e
+    if request_aborted():
+        raise RequestAborted("Subagent cancelled during provider request") from e
+
+    from openai import (
+        APIConnectionError,
+        APIError,
+        APIStatusError,
+        RateLimitError,
+    )
 
     try:
         httpx = importlib.import_module("httpx")
     except ImportError:
         httpx = None
+    # openai 3 streams over httpx2, so mid-stream transport errors are httpx2's.
+    try:
+        httpx2 = importlib.import_module("httpx2")
+    except ImportError:
+        httpx2 = None
 
     # Allow tests to override max_retries via environment variable
     # This breaks out of the retry loop early to prevent test timeouts
@@ -827,21 +1142,41 @@ def _handle_openai_transient_error(
             )
             raise e
 
+    from .recovery import is_deterministic_request_error
+
+    # Malformed URL / illegal header: every retry fails the same way.
+    if is_deterministic_request_error(e):
+        raise e
+
     # Check if this is a transient error we should retry
     should_retry = False
 
-    if isinstance(e, RateLimitError):
-        # 429 rate limit - should back off and retry
-        should_retry = True
+    if isinstance(e, ResponsesStreamError):
+        # Explicit failures keep their provider code so permanent errors do not
+        # inherit the blanket retry policy for malformed/disconnected streams.
+        should_retry = e.code in {
+            "rate_limit_exceeded",
+            "server_is_overloaded",
+            "service_unavailable_error",
+        }
+    elif isinstance(e, RateLimitError):
+        should_retry = not is_quota_exhausted(e)
     elif isinstance(e, APIConnectionError):
         # Connection errors are transient
         should_retry = True
     elif httpx is not None and isinstance(e, httpx.NetworkError | httpx.ProtocolError):
         # httpx transport/protocol errors (server disconnects mid-stream, incomplete reads)
         should_retry = True
+    elif httpx2 is not None and isinstance(
+        e, httpx2.NetworkError | httpx2.ProtocolError | httpx2.TimeoutException
+    ):
+        # openai 3 streams over httpx2. Stalled streams surface as raw
+        # TimeoutExceptions (the SDK doesn't wrap body-iteration errors), and
+        # they were retried before they stopped being converted to httpx errors.
+        should_retry = True
     elif isinstance(e, APIStatusError):
         # Retry on all 5xx server errors (transient)
-        if 500 <= e.status_code < 600:
+        if 500 <= e.status_code < 600 or e.status_code in (408, 409):
             should_retry = True
         else:
             # Check for known transient issues in error message, body, or string repr
@@ -884,8 +1219,8 @@ def _handle_openai_transient_error(
                     logger.warning(
                         "OpenAI/OpenRouter 402 insufficient credits — the request "
                         "reservation exceeds available key budget. Lower the "
-                        "reservation by setting --max-tokens (or GPTME_MAX_TOKENS) "
-                        "to a value such as 16000, or top up / switch the key. "
+                        "reservation by setting --max-tokens (or GPTME_MAX_TOKENS), "
+                        "or top up / switch the key. "
                         "Detail: %s",
                         combined_error[:500],
                     )
@@ -905,26 +1240,152 @@ def _handle_openai_transient_error(
                     # or gateway (e.g. the gptme.ai LLM gateway). Non-transient:
                     # the account/key needs a top-up or switch, retrying will not
                     # help. See: https://github.com/gptme/gptme-cloud/issues/61
+                    from .recovery import restore_provider_reason  # fmt: skip
+
+                    restore_provider_reason(e)  # str(e) can be just the code
                     logger.warning(
                         "402 payment required — the provider or gateway reports "
                         "the account is out of credits. Top up or switch the API "
                         "key / account; gptme will not retry. Detail: %s",
-                        combined_error[:500],
+                        str(e)[:500],
                     )
+            elif e.status_code == 400 and (
+                "does not support tools" in combined_error  # Ollama
+                or "tool choice requires" in combined_error  # vLLM
+            ):
+                logger.warning(
+                    "The server does not accept native tool calls for this model. "
+                    "Start gptme with --tool-format markdown to use tools without them."
+                )
+    elif isinstance(e, APIError):
+        # Plain APIError: the OpenAI SDK raises this (not APIStatusError) when
+        # an OpenAI-compatible provider sends an error inside an HTTP-200
+        # stream body ({"error": {...}}), e.g. OpenRouter proxying an upstream
+        # "Overloaded". The identical error delivered as an HTTP status is
+        # retried above, so apply the same keyword check here. Only reached
+        # while no content has been yielded (the generator retry wrapper
+        # enforces that invariant before calling this handler).
+        error_texts = []
+        if hasattr(e, "message"):
+            error_texts.append(str(e.message))
+        if hasattr(e, "body") and e.body:
+            if isinstance(e.body, dict):
+                error_texts.append(str(e.body.get("error", "")))
+                error_texts.append(str(e.body.get("message", "")))
+            error_texts.append(str(e.body))
+        error_texts.append(str(e))
+
+        combined_error = " ".join(error_texts).lower()
+        if any(
+            keyword in combined_error
+            for keyword in (
+                "overload",
+                "internal",
+                "timeout",
+                "rate limit",
+                "server_error",
+            )
+        ):
+            should_retry = True
 
     # Re-raise if not transient or max retries reached
-    if not should_retry or attempt == max_retries - 1:
+    if (
+        not should_retry
+        or attempt == max_retries - 1
+        or outlasts_retries(e, max_retries - 1 - attempt)
+    ):
         raise e
 
     delay = retry_delay_for_error(e, attempt, base_delay)
+    # A thread-mode subagent must not sleep past its deadline.
+    try:
+        left = remaining_subagent_timeout()
+    except TimeoutError:
+        raise e from None
+    if left is not None and delay >= left:
+        raise e
     status_code = getattr(e, "status_code", "unknown")
     logger.warning(
         f"OpenAI API transient error (status {status_code}), "
         f"retrying in {delay}s (attempt {attempt + 1}/{max_retries})"
     )
-    if backoff_wait(delay, generation):
+    # Imported here: recovery imports the adapters' shared helpers.
+    from .recovery import notify_retry, retry_wait_aborted
+
+    notify_retry(attempt + 1, max_retries, e, delay)
+    if backoff_wait(delay, generation, retry_wait_aborted):
+        if request_aborted():
+            raise RequestAborted("Subagent cancelled during provider retry") from e
         logger.warning("Retry backoff aborted, re-raising original error")
         raise e
+
+
+# OpenRouter 402 body for a key that cannot cover the reservation:
+# "... You requested up to 65536 tokens, but can only afford 21845. ..."
+_AFFORDABLE_RE = re.compile(r"can only afford (\d+)")
+# Below this, a retry would only produce a reply that is cut off again.
+_MIN_AFFORDABLE_MAX_TOKENS = 1024
+
+
+def affordable_max_tokens(e: Exception, current: int | None) -> int | None:
+    """Return the affordable output size from an OpenRouter 402, if retrying helps.
+
+    OpenRouter reserves credits for the full ``max_tokens``. A partially spent
+    key rejects the request and names the size it can afford. Returns that
+    size when it is usable and smaller than ``current``; otherwise ``None``.
+    """
+    from openai import APIStatusError
+
+    if not isinstance(e, APIStatusError) or e.status_code != 402:
+        return None
+    match = _AFFORDABLE_RE.search(f"{e.body} {e}")
+    if not match:
+        return None
+    affordable = int(match.group(1))
+    if affordable < _MIN_AFFORDABLE_MAX_TOKENS:
+        return None
+    if current is not None and affordable >= current:
+        return None
+    return affordable
+
+
+def _retry_at_affordable_size(
+    e: Exception, kwargs: dict[str, Any], already_retried: bool
+) -> bool:
+    """Lower ``kwargs["max_tokens"]`` to the affordable size; True to retry.
+
+    The resend is a real provider request, so it counts against the reply's
+    recovery budget and any strict ``request_limits`` allowance, like other
+    corrected resends. When neither has a request left, the original 402 and
+    its diagnostic are raised instead of a budget-exceeded error. A bound
+    generation gate (Stop) aborts the resend by raising.
+
+    An explicit size (``--max-tokens`` or ``GPTME_MAX_TOKENS``, flagged as
+    ``max_tokens_explicit``) is not lowered: the 402 and its diagnostic
+    surface instead (gptme/gptme#6423).
+    """
+    from .recovery import check_generation_gate, recovery_request_available
+
+    if already_retried or "max_tokens" not in kwargs:
+        return False
+    if kwargs.get("max_tokens_explicit"):
+        return False
+    if request_budget_exhausted() or not recovery_request_available():
+        return False
+    affordable = affordable_max_tokens(e, kwargs["max_tokens"])
+    if affordable is None:
+        return False
+    # A Stop that landed while the first request was pending must not start
+    # another provider request (raises to abort, like the backoff waits).
+    check_generation_gate()
+    logger.warning(
+        "Key cannot afford max_tokens=%s; retrying once with max_tokens=%d. "
+        "Set GPTME_MAX_TOKENS to choose the size.",
+        kwargs["max_tokens"],
+        affordable,
+    )
+    kwargs["max_tokens"] = affordable
+    return True
 
 
 def retry_on_openai_error(
@@ -938,18 +1399,44 @@ def retry_on_openai_error(
     def decorator(func):
         @wraps(func)
         def wrapper(*args, **kwargs):
-            attempts = max_retries if max_retries is not None else get_max_retries()
+            from .recovery import recovery_active
+
+            attempts = (
+                1
+                if recovery_active()
+                else bounded_attempts(
+                    max_retries if max_retries is not None else get_max_retries()
+                )
+            )
             # Capture the retry generation once per call: if test teardown
             # interrupts pending retries after this point, every backoff wait
             # for this call aborts immediately (even attempts started later).
             generation = current_generation()
-            for attempt in range(attempts):
+            # The affordable-size retry is a corrected request, not a transient
+            # retry, so it does not use up an attempt.
+            attempt = 0
+            affordable_retried = False
+            while attempt < attempts:
+                # A thread-mode cancel must not start another request after the
+                # in-flight one was aborted, including during retry backoff.
+                if request_aborted():
+                    raise RequestAborted("Subagent cancelled before provider request")
                 try:
                     return func(*args, **kwargs)
+                except RequestAborted:
+                    raise
                 except Exception as e:
+                    if request_aborted():
+                        raise RequestAborted(
+                            "Subagent cancelled during provider request"
+                        ) from e
+                    if _retry_at_affordable_size(e, kwargs, affordable_retried):
+                        affordable_retried = True
+                        continue
                     _handle_openai_transient_error(
                         e, attempt, attempts, base_delay, generation=generation
                     )
+                    attempt += 1
             # _handle_openai_transient_error raises on last attempt,
             # but guard against silent None return if logic changes
             raise RuntimeError("retry exhausted without raising")  # pragma: no cover
@@ -973,10 +1460,19 @@ def retry_generator_on_openai_error(
     def decorator(func):
         @wraps(func)
         def wrapper(*args, **kwargs):
-            attempts = max_retries if max_retries is not None else get_max_retries()
+            from .recovery import recovery_active
+
+            attempts = (
+                1
+                if recovery_active()
+                else (max_retries if max_retries is not None else get_max_retries())
+            )
             # Capture the retry generation once per call (see retry_abort.py).
             generation = current_generation()
-            for attempt in range(attempts):
+            # See retry_on_openai_error: the affordable-size retry is free.
+            attempt = 0
+            affordable_retried = False
+            while attempt < attempts:
                 has_yielded = False
                 try:
                     gen = func(*args, **kwargs)
@@ -994,9 +1490,13 @@ def retry_generator_on_openai_error(
                     if has_yielded:
                         # Can't retry after streaming has started - would cause duplicates
                         raise
+                    if _retry_at_affordable_size(e, kwargs, affordable_retried):
+                        affordable_retried = True
+                        continue
                     _handle_openai_transient_error(
                         e, attempt, attempts, base_delay, generation=generation
                     )
+                    attempt += 1
             # _handle_openai_transient_error raises on last attempt,
             # but guard against silent None return if logic changes
             raise RuntimeError("retry exhausted without raising")  # pragma: no cover
@@ -1016,7 +1516,7 @@ def _maybe_apply_verbosity(body: dict[str, Any], model_meta: ModelMeta) -> None:
     global _verbosity_warned
     if not OPENAI_VERBOSITY:
         return
-    if not model_meta.model.startswith("gpt-5"):
+    if not _supports_verbosity(model_meta):
         return
     if OPENAI_VERBOSITY not in _VALID_VERBOSITY:
         if not _verbosity_warned:
@@ -1074,6 +1574,46 @@ def _max_tokens_param_name(provider: Provider, api_model: str) -> str:
     return "max_tokens"
 
 
+def _sdk_client(client: Any) -> Any:
+    """The real SDK client, materializing a lazy proxy without copying it."""
+    if isinstance(client, _LazyClient):
+        return client._materialize()
+    return client
+
+
+@contextmanager
+def _cancellable_caller(send_client: Any, shared_client: Any) -> Iterator[Any]:
+    """Yield the client for one non-streaming send.
+
+    ``http_client`` is the shared provider client's HTTP client. The helper
+    owns the replace-or-keep decision: an SDK default wrapper is rebuilt in
+    that SDK's client class, and a user-supplied client is not replaced.
+    Timeout and redirects come from the client that will send, so a bounded
+    deadline and redirect policy are kept. SDK retries are pinned off on the
+    private send so a socket abort is not replayed inside the SDK.
+    """
+    sdk = _sdk_client(send_client)
+    http = getattr(sdk, "_client", None)
+    follow = getattr(http, "follow_redirects", True)
+    follow_redirects = follow if isinstance(follow, bool) else True
+    timeout = getattr(sdk, "timeout", None)
+    if (
+        timeout is None
+        or isinstance(timeout, bool)
+        or type(timeout).__name__ == "NotGiven"
+    ):
+        timeout = None
+    with owned_provider_client(
+        timeout,
+        follow_redirects=follow_redirects,
+        http_client=getattr(_sdk_client(shared_client), "_client", None),
+    ) as owned:
+        if owned is None:
+            yield sdk
+            return
+        yield sdk.with_options(http_client=owned, max_retries=SDK_MAX_RETRIES)
+
+
 @retry_on_openai_error()
 def chat(
     messages: list[Message],
@@ -1083,9 +1623,12 @@ def chat(
     max_tokens: int | None = None,
     temperature: float | None = None,
     top_p: float | None = None,
+    *,
+    max_tokens_explicit: bool = False,
 ) -> tuple[str, MessageMetadata | None]:
     # This will generate code and such, so we need appropriate temperature and top_p params
     # top_p controls diversity, temperature controls randomness
+    # max_tokens_explicit is read from kwargs by _retry_at_affordable_size.
 
     from . import _get_base_model, get_provider_from_model  # fmt: skip
     from .models import get_model  # fmt: skip
@@ -1109,7 +1652,7 @@ def chat(
         text_config = _make_responses_text_config(output_schema, model_meta)
 
         response_kwargs: dict[str, Any] = {
-            "model": api_model.split("@")[0],
+            "model": _request_model(provider, model_meta, api_model),
             "input": input_items,
             "store": False,
         }
@@ -1131,34 +1674,90 @@ def chat(
             if top_p_value is not None:
                 response_kwargs["top_p"] = top_p_value
 
-        response = client.responses.create(**response_kwargs)
-        metadata = _record_usage(
-            response.usage, model, reasoning_effort=reasoning_effort
-        )
+        with bounded_client(client, str(provider)) as send_client:
+            from .recovery import reserve_recovery_request
 
-        result: list[str] = []
-        for item in response.output:
+            reserve_request(send_client, str(provider), response_kwargs)
+            reserve_recovery_request()
+            with _cancellable_caller(send_client, client) as caller:
+                response = caller.responses.create(
+                    **response_kwargs, **_subagent_timeout_kwargs(send_client)
+                )
+        # Match the streaming path: an incomplete response (e.g. it hit the
+        # output token limit) still counts usage but is not a success.
+        incomplete = _obj_get(response, "status", None) == "incomplete"
+        details = _obj_get(response, "incomplete_details", None)
+        if incomplete:
+            logger.warning(
+                "Responses API response ended incomplete (reason=%s); "
+                "output may be truncated",
+                _obj_get(details, "reason", None) or "unknown",
+            )
+        metadata = _record_usage(
+            response.usage,
+            model,
+            reasoning_effort=reasoning_effort,
+            served_model=served_model_from(response),
+            success=not incomplete,
+        )
+        if incomplete:
+            metadata = metadata or {"model": model}
+            metadata["incomplete"] = True
+
+        output_chunks: list[tuple[str, bool]] = []
+        phases = ResponsesPhaseCapture()
+        preserve_items = any(
+            _obj_get(item, "type") == "message"
+            and isinstance(_obj_get(item, "phase"), str)
+            for item in response.output
+        )
+        for index, item in enumerate(response.output):
+            phases.output_item(index, item)
             item_type = _obj_get(item, "type")
             if item_type == "reasoning":
                 if reasoning_text := _extract_responses_reasoning(item):
                     logger.debug("Reasoning content: %s", reasoning_text)
-                    result.append(f"<think>\n{reasoning_text}\n</think>")
+                    output_chunks.append(
+                        (f"<think>\n{reasoning_text}\n</think>", False)
+                    )
             elif item_type == "function_call":
-                name = _obj_get(item, "name", "").strip()
-                call_id = _obj_get(item, "call_id", "").strip()
-                arguments = _obj_get(item, "arguments", "")
-                result.append(f"@{name}({call_id}): {arguments}")
+                call = _ResponseFunctionCall(
+                    item_id=(_obj_get(item, "id") or "").strip()
+                )
+                call.snapshot(item)
+                call.name = call.name.strip()
+                call.call_id = call.call_id.strip()
+                if chunk := call.chunk():
+                    # Non-streaming output joins all chunks with a newline below.
+                    output_chunks.append((chunk.removeprefix("\n"), True))
             elif item_type == "message":
+                parts: list[str] = []
                 for part in _obj_get(item, "content", []) or []:
                     part_type = _obj_get(part, "type")
                     if part_type == "output_text":
-                        result.append(_obj_get(part, "text", ""))
+                        parts.append(_obj_get(part, "text", ""))
                     elif part_type == "refusal":
-                        result.append(_obj_get(part, "refusal", ""))
+                        parts.append(_obj_get(part, "refusal", ""))
+                # Preserve intra-message content boundaries without inventing a
+                # newline between parts. Legacy unphased output is unchanged.
+                if parts:
+                    output_chunks.extend(
+                        (part, False)
+                        for part in (["".join(parts)] if preserve_items else parts)
+                    )
 
-        if not result:
+        if not output_chunks:
+            if incomplete and _obj_get(details, "reason", None) == "max_output_tokens":
+                # A reasoning model spent the whole budget on thinking.
+                raise EmptyResponseError("length")
             raise ValueError("Responses API returned no usable output items")
-        return "\n".join(part for part in result if part), metadata
+        separator = "\n"
+        content = separator.join(
+            _keep_calls_outside_fences(
+                [(text, call) for text, call in output_chunks if text], separator
+            )
+        )
+        return content, phases.metadata(metadata, content, prose_separator=separator)
 
     from openai.types.chat import ChatCompletionMessageToolCall  # fmt: skip
 
@@ -1182,25 +1781,53 @@ def chat(
         optional_kwargs[_max_tokens_param_name(provider, api_model)] = max_tokens
 
     def _chat_create(relaxed_privacy: bool = False) -> Any:
-        return client.chat.completions.with_raw_response.create(
-            model=api_model.split("@")[0],
-            messages=cast(list, messages_dicts),
-            extra_headers=extra_headers(provider),
-            extra_body=extra_body(
-                provider,
-                model_meta,
-                max_tokens=max_tokens,
-                relaxed_privacy=relaxed_privacy,
-            ),
-            **optional_kwargs,
-        )
+        with bounded_client(client, str(provider)) as send_client:
+            reserve_request(
+                send_client,
+                str(provider),
+                {"messages": messages_dicts},
+                relaxed_parameters=relaxed_privacy,
+            )
+            from .recovery import reserve_recovery_request
 
+            reserve_recovery_request()
+            with _cancellable_caller(send_client, client) as caller:
+                return caller.chat.completions.with_raw_response.create(
+                    model=_request_model(provider, model_meta, api_model),
+                    messages=cast(list, messages_dicts),
+                    extra_headers=extra_headers(provider, caller),
+                    extra_body=extra_body(
+                        provider,
+                        model_meta,
+                        max_tokens=max_tokens,
+                        relaxed_privacy=relaxed_privacy,
+                    ),
+                    **_subagent_timeout_kwargs(send_client),
+                    **optional_kwargs,
+                )
+
+    # Strict request bounds reject relaxed routing, so the memo must not apply
+    # to them: a bounded selector call may still succeed strict even when a
+    # larger tool call recently needed relaxed routing.
+    _start_relaxed = (
+        _uses_openrouter_backend(provider, model_meta)
+        and not strict_request_bounds_active()
+        and _openrouter_relaxed_remembered(f"{provider}:{model_meta.model}")
+    )
+    _used_relaxed_fallback = False
     try:
-        raw_response = _chat_create()
+        raw_response = _chat_create(relaxed_privacy=_start_relaxed)
+    except RequestAborted:
+        raise
     except Exception as _e:
-        if _uses_openrouter_backend(
-            provider, model_meta
-        ) and _is_openrouter_no_endpoints_error(_e):
+        if request_aborted():
+            raise RequestAborted("Subagent cancelled during provider request") from _e
+        if (
+            not _start_relaxed
+            and not strict_request_bounds_active()
+            and _uses_openrouter_backend(provider, model_meta)
+            and _is_openrouter_no_endpoints_error(_e)
+        ):
             _dc_configured = get_config().get_env("OPENROUTER_DATA_COLLECTION", "deny")
             logger.warning(
                 "OpenRouter: no endpoints matched the strict constraints "
@@ -1212,11 +1839,15 @@ def chat(
                 model_meta.model,
             )
             raw_response = _chat_create(relaxed_privacy=True)
+            _used_relaxed_fallback = True
         else:
             raise
     response = raw_response.parse()
+    if _used_relaxed_fallback:
+        _remember_openrouter_relaxed(f"{provider}:{model_meta.model}")
     _or_provider = (
         raw_response.headers.get("x-openrouter-provider")
+        or _openrouter_provider_from(response)
         if _uses_openrouter_backend(provider, model_meta)
         else None
     )
@@ -1226,32 +1857,81 @@ def chat(
         model,
         resolved_model=_resolved,
         reasoning_effort=reasoning_effort,
+        served_model=served_model_from(response),
     )
+    _warn_if_prompt_was_cut(response.usage, provider, model, messages, tools_dict)
     if not response.choices:
         raise ValueError("OpenAI API returned empty choices list")
     choice = response.choices[0]
+    if choice.finish_reason in _CUTOFF_FINISH_REASONS:
+        logger.warning(
+            "OpenAI chat response ended with finish_reason=%s; output may be truncated",
+            choice.finish_reason,
+        )
+        metadata = metadata or {"model": model}
+        metadata["incomplete"] = True
     result = []
-    if choice.finish_reason == "tool_calls":
-        for tool_call in choice.message.tool_calls or []:
-            assert isinstance(tool_call, ChatCompletionMessageToolCall)
-            result.append(
-                f"@{tool_call.function.name.strip()}({tool_call.id.strip()}): {tool_call.function.arguments}"
-            )
-    else:
-        if reasoning_content := (
-            getattr(choice.message, "reasoning_content", None)
-            or getattr(choice.message, "reasoning", None)
-        ):
-            logger.debug("Reasoning content: %s", reasoning_content)
-            result.append(f"<think>\n{reasoning_content}\n</think>\n")
-        if choice.message.content:
-            result.append(choice.message.content)
+    # Don't gate on finish_reason: some OpenAI-compatible backends return tool
+    # calls with finish_reason="stop", and a "tool_calls" response can carry
+    # assistant text. Keep both, matching the streaming path.
+    if reasoning_content := (
+        getattr(choice.message, "reasoning_content", None)
+        or getattr(choice.message, "reasoning", None)
+    ):
+        logger.debug("Reasoning content: %s", reasoning_content)
+        result.append(f"<think>\n{reasoning_content}\n</think>\n")
+    if choice.message.content:
+        result.append(choice.message.content)
+    refusal = getattr(choice.message, "refusal", None)
+    if isinstance(refusal, str) and refusal:
+        result.append(refusal)
+    thought_signatures: dict[str, str] = {}
+    for tool_call in choice.message.tool_calls or []:
+        assert isinstance(tool_call, ChatCompletionMessageToolCall)
+        result.append(
+            f"@{canonical_tool_name(tool_call.function.name.strip())}({tool_call.id.strip()}): {tool_call.function.arguments}"
+        )
+        if signature := _gemini_thought_signature(tool_call):
+            thought_signatures[tool_call.id.strip()] = signature
+    if thought_signatures:
+        metadata = metadata or {"model": model}
+        metadata["thought_signatures"] = thought_signatures
 
     if not result:
-        raise ValueError(
-            f"LLM returned empty response (finish_reason={choice.finish_reason})"
-        )
+        raise EmptyResponseError(choice.finish_reason)
     return "\n".join(result), metadata
+
+
+class EmptyResponseError(ValueError):
+    """The provider returned no content, reasoning or tool calls.
+
+    ``finish_reason == "length"`` usually means a reasoning model spent the whole
+    ``max_tokens`` budget on thinking before writing an answer.
+    """
+
+    def __init__(self, finish_reason: str | None) -> None:
+        self.finish_reason = finish_reason
+        super().__init__(f"LLM returned empty response (finish_reason={finish_reason})")
+
+
+def _gemini_thought_signature(tool_call: Any) -> str | None:
+    """Return the opaque thought signature Gemini attaches to a tool call.
+
+    Gemini's OpenAI-compatible API sends it as
+    ``extra_content.google.thought_signature`` and requires it back on the
+    same call in the next request.
+    """
+    extra = getattr(tool_call, "extra_content", None)
+    google = extra.get("google") if isinstance(extra, dict) else None
+    signature = google.get("thought_signature") if isinstance(google, dict) else None
+    return signature if isinstance(signature, str) and signature else None
+
+
+def _request_model(provider: Provider, model_meta: ModelMeta, api_model: str) -> str:
+    """Model id to send: ``@provider`` is an OpenRouter suffix, elsewhere ``@`` is part of the id."""
+    if _uses_openrouter_backend(provider, model_meta):
+        return api_model.split("@")[0]
+    return api_model
 
 
 def _uses_openrouter_backend(provider: Provider, model_meta: ModelMeta) -> bool:
@@ -1261,19 +1941,68 @@ def _uses_openrouter_backend(provider: Provider, model_meta: ModelMeta) -> bool:
     )
 
 
-def extra_headers(provider: Provider) -> dict[str, str]:
-    """Return extra headers for the OpenAI API based on the model."""
+def extra_headers(provider: Provider, client: Any = None) -> dict[str, str]:
+    """Return extra headers for the OpenAI API based on the model.
+
+    ``client`` is the client the request goes out on. When it points at the
+    gptme.ai proxy, the conversation/instance identity headers are added.
+    """
+    from .llm_gptme import gptme_proxy_headers
+
     headers: dict[str, str] = {}
+    if client is not None:
+        headers |= gptme_proxy_headers(getattr(client, "base_url", None))
     if provider == "openrouter":
         # Shows in rankings on openrouter.ai
         headers |= OPENROUTER_APP_HEADERS
+    elif provider == "opencode-go":
+        from uuid import NAMESPACE_URL, uuid5
+
+        from .. import __version__
+        from ..hooks.server_confirm import current_conversation_id
+        from ..telemetry import get_conversation_context
+
+        # Compute per request, not on the cached client: server clients serve
+        # multiple conversations. Hash identifiers to avoid disclosing log paths.
+        conversation = current_conversation_id.get() or get_conversation_context()[0]
+        session = (
+            str(uuid5(NAMESPACE_URL, f"gptme:opencode-go:{conversation}"))
+            if conversation
+            else _opencode_go_fallback_session()
+        )
+        headers |= {
+            "User-Agent": f"gptme/{__version__}",
+            "x-opencode-session": session,
+        }
     return headers
+
+
+@lru_cache(maxsize=1)
+def _opencode_go_fallback_session() -> str:
+    """Process-stable identity for one-shot callers without conversation context."""
+    from uuid import uuid4
+
+    return str(uuid4())
 
 
 ENV_THINKING_EFFORT = "GPTME_THINKING_EFFORT"
 _OPENROUTER_REASONING_DEFAULT = 20000
-_VALID_QUANTIZATIONS = {"fp16", "bf16", "fp8", "int8", "int4", "unknown"}
-_KIMI_K3_REASONING_EFFORTS = {"low", "high", "max"}
+# Matches the values OpenRouter's provider routing accepts.
+# See: https://openrouter.ai/docs/features/provider-routing#quantization
+_VALID_QUANTIZATIONS = {
+    "int4",
+    "int8",
+    "fp4",
+    "mxfp4",
+    "nvfp4",
+    "fp6",
+    "fp8",
+    "mxfp8",
+    "fp16",
+    "bf16",
+    "fp32",
+    "unknown",
+}
 # OpenAI ``reasoning_effort`` (Chat Completions) / ``reasoning.effort``
 # (Responses API). Mirrors the openai SDK's ``ReasoningEffort`` literal; which
 # subset a given model accepts is enforced server-side (``none`` needs
@@ -1289,7 +2018,15 @@ _OPENAI_REASONING_EFFORTS = {
 }
 # OpenRouter unified ``reasoning.effort`` levels, translated per upstream.
 # See: https://openrouter.ai/docs/use-cases/reasoning-tokens
-_OPENROUTER_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh"}
+_OPENROUTER_REASONING_EFFORTS = {
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+}
 
 
 def _resolve_reasoning_effort(provider: Provider, model_meta: ModelMeta) -> str | None:
@@ -1303,11 +2040,21 @@ def _resolve_reasoning_effort(provider: Provider, model_meta: ModelMeta) -> str 
     Raises ``ValueError`` when the level is not one the provider accepts.
     """
     effort = get_config().get_env(ENV_THINKING_EFFORT)
+    minimax_flash = (
+        provider == "openrouter"
+        and model_meta.model.split("@", 1)[0] == "minimax/minimax-m3.1-flash:free"
+    )
     if effort is None:
-        return None
+        # Flash uses adaptive thinking rather than a fixed reasoning-token budget.
+        return "max" if minimax_flash else None
     effort = effort.strip().lower()
-    if provider == "moonshot" and model_meta.model == "kimi-k3":
-        valid_set, label = _KIMI_K3_REASONING_EFFORTS, "Kimi K3"
+    if minimax_flash:
+        valid_set, label = (
+            {"low", "medium", "high", "xhigh", "max"},
+            "MiniMax-M3.1-Flash",
+        )
+    elif is_kimi_k3(model_meta):
+        valid_set, label = set(kimi_k3_effort_levels(model_meta)), "Kimi K3"
     elif not model_meta.supports_reasoning:
         return None
     elif provider == "openai":
@@ -1322,6 +2069,45 @@ def _resolve_reasoning_effort(provider: Provider, model_meta: ModelMeta) -> str 
             f"Invalid {label} reasoning effort: {effort!r}. Must be one of: {valid}."
         )
     return effort
+
+
+# How long a model stays on relaxed OpenRouter routing after strict routing
+# found no endpoint. Bounded so a transient routing outage does not drop the
+# require_parameters guard for the rest of a long-lived process.
+_OPENROUTER_RELAXED_TTL_S = 600.0
+_openrouter_relaxed_until: dict[str, float] = {}
+_openrouter_relaxed_lock = Lock()
+
+
+def _openrouter_relaxed_remembered(key: str) -> bool:
+    """Return True if strict routing recently found no endpoint for ``key``.
+
+    ``key`` is ``"{provider}:{model}"``: a proxy's allowlist (e.g. gptme.ai)
+    must not relax routing for the same model on direct OpenRouter.
+
+    Without this, every request to such a model pays one failed strict
+    attempt before the relaxed retry succeeds (~3 s per turn observed on
+    gptme.ai for Sonnet 5.5 under its provider allowlist).
+    """
+    with _openrouter_relaxed_lock:
+        until = _openrouter_relaxed_until.get(key)
+        if until is None:
+            return False
+        if time.monotonic() >= until:
+            _openrouter_relaxed_until.pop(key, None)
+            return False
+        return True
+
+
+def _remember_openrouter_relaxed(key: str) -> None:
+    with _openrouter_relaxed_lock:
+        now = time.monotonic()
+        # Drop expired entries so one-off model ids cannot accumulate forever.
+        for stale in [
+            k for k, until in _openrouter_relaxed_until.items() if now >= until
+        ]:
+            del _openrouter_relaxed_until[stale]
+        _openrouter_relaxed_until[key] = now + _OPENROUTER_RELAXED_TTL_S
 
 
 def _is_openrouter_no_endpoints_error(e: Exception) -> bool:
@@ -1354,6 +2140,7 @@ def extra_body(
     model_meta: ModelMeta,
     max_tokens: int | None = None,
     relaxed_privacy: bool = False,
+    provider_ignore: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return extra body for the OpenAI API based on the model.
 
@@ -1466,8 +2253,25 @@ def extra_body(
                     )
                 provider_prefs["quantizations"] = parsed
 
+        # Degeneration guard: exclude a previously-degenerate subprovider.
+        if provider_ignore:
+            provider_prefs["ignore"] = [p.lower() for p in provider_ignore]
+
         body["provider"] = provider_prefs
     return body
+
+
+# Chat Completions finish reasons that mean the provider cut the reply off.
+_CUTOFF_FINISH_REASONS = frozenset({"length", "content_filter"})
+
+
+def _subagent_timeout_kwargs(client: Any) -> dict[str, Any]:
+    """Return a request timeout only when a subagent deadline is active."""
+    if remaining_subagent_timeout() is None:
+        return {}
+    timeout = subagent_request_timeout(client.timeout)
+    assert timeout is not None
+    return {"timeout": timeout}
 
 
 def _stream_responses(
@@ -1506,7 +2310,7 @@ def _stream_responses(
     text_config = _make_responses_text_config(output_schema, model_meta)
 
     kwargs: dict[str, Any] = {
-        "model": api_model.split("@")[0],
+        "model": _request_model(provider, model_meta, api_model),
         "input": input_items,
         "store": False,
         "stream": True,
@@ -1531,26 +2335,183 @@ def _stream_responses(
             kwargs["top_p"] = top_p_value
 
     captured_metadata: MessageMetadata | None = None
+    served_model: str | None = None
+
+    def _capture_model(served: str) -> None:
+        # Last non-empty wins; fires before usage on response.completed.
+        nonlocal served_model
+        served_model = served
+
+    incomplete = False
+
+    def _capture_incomplete() -> None:
+        # Fires before usage on response.incomplete.
+        nonlocal incomplete
+        incomplete = True
 
     def _capture_usage(usage: Any) -> None:
         nonlocal captured_metadata
         captured_metadata = _record_usage(
-            usage, model, reasoning_effort=reasoning_effort
+            usage,
+            model,
+            reasoning_effort=reasoning_effort,
+            served_model=served_model,
+            success=not incomplete,
         )
 
-    stream = client.responses.create(**kwargs)
-    yield from _stream_responses_events(stream, usage_callback=_capture_usage)
+    from .recovery import reserve_recovery_request  # fmt: skip
 
-    if captured_metadata is None and reasoning_effort is not None:
-        # No usage event arrived; still record what was requested.
+    phases = ResponsesPhaseCapture()
+    output: list[str] = []
+    with bounded_client(client, str(provider)) as send_client:
+        reserve_recovery_request()
+        stream = send_client.responses.create(
+            **kwargs, **_subagent_timeout_kwargs(send_client)
+        )
+        try:
+            for chunk in _stream_responses_events(
+                phases.events(
+                    _guarded_stream_iter(stream, model=model, provider=provider)
+                ),
+                usage_callback=_capture_usage,
+                model_callback=_capture_model,
+                incomplete_callback=_capture_incomplete,
+            ):
+                output.append(chunk)
+                yield chunk
+        finally:
+            close = getattr(stream, "close", None)
+            if close is not None:
+                close()
+
+    if captured_metadata is None and (
+        reasoning_effort is not None or served_model is not None
+    ):
+        # No usage event arrived; still record what was requested/served.
         captured_metadata = _record_usage(
-            None, model, reasoning_effort=reasoning_effort
+            None,
+            model,
+            reasoning_effort=reasoning_effort,
+            served_model=served_model,
         )
-    return captured_metadata
+    if incomplete:
+        captured_metadata = cast(
+            MessageMetadata,
+            {**(captured_metadata or {"model": model}), "incomplete": True},
+        )
+    return phases.metadata(captured_metadata, "".join(output))
+
+
+def _reraise_openai_stream_iteration_error(
+    exc: BaseException, *, model: str, provider: Provider
+) -> NoReturn:
+    """Re-raise a chat-stream iterator crash so retry and recovery can see it.
+
+    The openai SDK raises ``IndexError`` (and similar) inside ``Stream.__next__``
+    when a provider sends a malformed SSE chunk. That is not an
+    ``openai.APIError``, so wrapping it as ``ValueError`` would skip
+    ``_handle_openai_transient_error`` and ``is_provider_error()`` — the
+    session still dies opaque. Preserve real SDK and httpx/httpx2 errors; convert
+    the rest to ``httpx.RemoteProtocolError``.
+    """
+    from openai import OpenAIError  # fmt: skip
+
+    httpx = importlib.import_module("httpx")
+    httpx2 = importlib.import_module("httpx2")
+    if isinstance(exc, OpenAIError | httpx.HTTPError | httpx2.HTTPError):
+        raise exc
+    raise httpx.RemoteProtocolError(
+        f"OpenAI stream iteration failed while parsing a chunk from "
+        f"{model} (provider={provider}): {exc!r}"
+    ) from exc
+
+
+def _guarded_stream_iter(
+    source: Iterable[Any], *, model: str, provider: Provider
+) -> Generator[Any, None, None]:
+    """Advance a provider SDK stream, converting parser crashes on ``next()``.
+
+    Only the advance is guarded, never the consumer body, so genuine bugs in
+    gptme's own processing stay visible. Shared by the Chat Completions and
+    Responses API streams so a malformed SSE event is retryable and classifiable
+    on both paths.
+
+    ``iter(source)`` is unguarded on purpose: ``openai.Stream.__iter__`` only
+    constructs a generator. Chunk parsing runs in ``Stream.__next__`` /
+    ``__stream__``, which is the ``next(iterator)`` call below.
+    """
+    # Parsing crashes on next(), not on constructing the iterator.
+    iterator = iter(source)
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            return
+        except Exception as exc:
+            _reraise_openai_stream_iteration_error(exc, model=model, provider=provider)
+        # Yield is outside the try: a consumer .throw() / yield-from throw-in
+        # at this point must stay the original exception, not a protocol error.
+        yield item
 
 
 @retry_generator_on_openai_error()
 def stream(
+    messages: list[Message],
+    model: str,
+    tools: list[ToolSpec] | None,
+    output_schema=None,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    *,
+    max_tokens_explicit: bool = False,
+) -> Generator[str, None, MessageMetadata | None]:
+    # max_tokens_explicit is read from kwargs by _retry_at_affordable_size.
+    from . import get_provider_from_model  # fmt: skip
+
+    provider = get_provider_from_model(model)
+    with bounded_client(get_client(provider), str(provider)) as client:
+        return (
+            yield from _stream_with_client(
+                client,
+                messages,
+                model,
+                tools,
+                output_schema,
+                max_tokens,
+                temperature,
+                top_p,
+            )
+        )
+
+
+def _is_malformed_finish(native_finish: str) -> bool:
+    """True for provider finish reasons that mean the output was unparseable."""
+    return native_finish.upper().startswith("MALFORMED")
+
+
+def _should_retry_malformed(
+    native_finish: str | None,
+    attempt_output: list[bool],
+    tools_dict: list[Any] | None,
+    optional_kwargs: dict[str, Any],
+) -> bool:
+    """Retry an empty, malformed tool-calling response with a forced tool call.
+
+    Only when nothing was emitted (the retry replaces the response, it does
+    not append to it) and only once (``tool_choice`` not already set).
+    """
+    return (
+        native_finish is not None
+        and _is_malformed_finish(native_finish)
+        and not attempt_output
+        and bool(tools_dict)
+        and "tool_choice" not in optional_kwargs
+    )
+
+
+def _stream_with_client(
+    client: Any,
     messages: list[Message],
     model: str,
     tools: list[ToolSpec] | None,
@@ -1566,7 +2527,6 @@ def stream(
     captured_metadata: MessageMetadata | None = None
 
     provider = get_provider_from_model(model)
-    client = get_client(provider)
     is_proxy = _is_proxy(client)
 
     base_model = _get_base_model(model)
@@ -1592,9 +2552,6 @@ def stream(
 
     messages_dicts, tools_dict = _prepare_messages_for_api(messages, model, tools)
     response_format = _make_response_format(output_schema)
-    in_reasoning_block = False
-    stop_reason = None
-
     # Build optional kwargs to avoid NOT_GIVEN/Omit type mismatch
     optional_kwargs: dict[str, Any] = {}
     if not is_reasoner:
@@ -1612,135 +2569,497 @@ def stream(
         optional_kwargs[_max_tokens_param_name(provider, api_model)] = max_tokens
     reasoning_effort = _resolve_reasoning_effort(provider, model_meta)
 
-    def _stream_create(relaxed_privacy: bool = False) -> Any:
+    # Degeneration guard: detect repetition mid-stream and abort the response
+    # (or, when retry is enabled on OpenRouter, retry once on a different
+    # subprovider).  Active for every OpenAI-compatible backend, including local
+    # servers, which can loop until max_tokens; a no-op when the threshold
+    # env-var is set to 0/false/off.
+    degen_threshold = _degeneration_threshold()
+    _degen_enabled = degen_threshold is not None
+    # Retrying mid-stream is only safe when nothing has been emitted to the
+    # caller yet; opt in with GPTME_DEGENERATION_RETRY=1.
+    # Only OpenRouter can fail over to another subprovider, so only it may
+    # withhold the stream prefix for a retry.
+    _degen_retry_enabled = (
+        _degen_enabled
+        and _uses_openrouter_backend(provider, model_meta)
+        and _degeneration_retry_enabled()
+    )
+    _degen_data: DegenerationData | None = None
+    _ignored_providers: list[str] = []
+
+    def _stream_create(
+        relaxed_privacy: bool = False,
+        provider_ignore: list[str] | None = None,
+    ) -> Any:
+        from .recovery import reserve_recovery_request  # fmt: skip
+
+        reserve_recovery_request()
         return client.chat.completions.create(
-            model=api_model.split("@")[0],
+            model=_request_model(provider, model_meta, api_model),
             messages=cast(list, messages_dicts),
             stream=True,
-            extra_headers=extra_headers(provider),
+            extra_headers=extra_headers(provider, client),
             extra_body=extra_body(
                 provider,
                 model_meta,
                 max_tokens=max_tokens,
                 relaxed_privacy=relaxed_privacy,
+                provider_ignore=provider_ignore,
             ),
             stream_options={"include_usage": True},
+            **_subagent_timeout_kwargs(client),
             **optional_kwargs,
         )
 
-    try:
-        _stream_obj = _stream_create()
-    except Exception as _e:
-        if _uses_openrouter_backend(
-            provider, model_meta
-        ) and _is_openrouter_no_endpoints_error(_e):
-            _dc_configured = get_config().get_env("OPENROUTER_DATA_COLLECTION", "deny")
-            logger.warning(
-                "OpenRouter: no endpoints matched the strict constraints "
-                "(require_parameters=True + data_collection=%s) for %s — "
-                "retrying with only the capability guard dropped (data_collection "
-                "stays at its configured default). Set OPENROUTER_PROVIDER_ORDER "
-                "or use model@provider to pin a no-training host.",
-                _dc_configured,
-                model_meta.model,
-            )
-            _stream_obj = _stream_create(relaxed_privacy=True)
-        else:
-            raise
-    # Capture which subprovider OpenRouter actually used before consuming the
-    # stream. The x-openrouter-provider header is available on the initial
-    # HTTP response (before the stream body starts).
-    _or_resolved: str | None = None
-    if _uses_openrouter_backend(provider, model_meta):
+    # Model id as the provider reports it on each chunk (last non-empty wins).
+    # served_model is declared outside the retry loop so the final value survives.
+    served_model: str | None = None
+
+    # Up to one degeneration retry (first attempt only) plus one malformed
+    # retry (once, guarded by tool_choice): each gets its own iteration, so
+    # a degenerate first attempt cannot use up the forced-tool-call retry.
+    cutoff_finish = False
+    for _degen_attempt in range(3):
+        _is_degen_retry = _degen_attempt > 0
+        in_reasoning_block = False
+        stop_reason = None
+        _degen_detected = False
+        last_usage = None
+        stream_failed = False
+        thought_signatures: dict[str, str] = {}
+        # Continuation chunks carry only the index, not the call id.
+        tool_call_ids: dict[int, str] = {}
+        # Raw provider finish reason (OpenRouter's native_finish_reason), and
+        # whether this attempt produced any text, for the malformed retry.
+        native_finish: str | None = None
+        attempt_output: list[bool] = []
+
+        _start_relaxed = (
+            _uses_openrouter_backend(provider, model_meta)
+            and not strict_request_bounds_active()
+            and _openrouter_relaxed_remembered(f"{provider}:{model_meta.model}")
+        )
+        _used_relaxed_fallback = False
         try:
-            _or_stream_provider = _stream_obj.response.headers.get(
-                "x-openrouter-provider"
+            _stream_obj = _stream_create(
+                relaxed_privacy=_start_relaxed, provider_ignore=_ignored_providers
             )
-        except AttributeError:
-            _or_stream_provider = None
-        if _or_stream_provider:
-            _or_resolved = _make_resolved_model(model, _or_stream_provider)
-            captured_metadata = _record_usage(
-                None,
-                model,
-                resolved_model=_or_resolved,
-                reasoning_effort=reasoning_effort,
-            )
+        except Exception as _e:
+            if (
+                not _start_relaxed
+                and not strict_request_bounds_active()
+                and _uses_openrouter_backend(provider, model_meta)
+                and _is_openrouter_no_endpoints_error(_e)
+            ):
+                _dc_configured = get_config().get_env(
+                    "OPENROUTER_DATA_COLLECTION", "deny"
+                )
+                logger.warning(
+                    "OpenRouter: no endpoints matched the strict constraints "
+                    "(require_parameters=True + data_collection=%s) for %s — "
+                    "retrying with only the capability guard dropped (data_collection "
+                    "stays at its configured default). Set OPENROUTER_PROVIDER_ORDER "
+                    "or use model@provider to pin a no-training host.",
+                    _dc_configured,
+                    model_meta.model,
+                )
+                _stream_obj = _stream_create(
+                    relaxed_privacy=True, provider_ignore=_ignored_providers
+                )
+                _used_relaxed_fallback = True
+            else:
+                raise
 
-    for chunk_raw in _stream_obj:
-        from openai.types.chat import ChatCompletionChunk  # fmt: skip
-        from openai.types.chat.chat_completion_chunk import (  # fmt: skip
-            ChoiceDeltaToolCall,
-            ChoiceDeltaToolCallFunction,
+        # Capture which subprovider OpenRouter actually used before consuming the
+        # stream. The x-openrouter-provider header is available on the initial
+        # HTTP response (before the stream body starts).
+        _or_resolved: str | None = None
+        # Set when the header is missing (e.g. behind an OpenAI-compatible proxy):
+        # fall back to the ``provider`` field OpenRouter puts in each chunk body.
+        _or_provider_from_body = False
+        if _uses_openrouter_backend(provider, model_meta):
+            try:
+                _or_stream_provider = _stream_obj.response.headers.get(
+                    "x-openrouter-provider"
+                )
+            except AttributeError:
+                _or_stream_provider = None
+            _or_provider_from_body = not _or_stream_provider
+            if _or_stream_provider:
+                _or_resolved = _make_resolved_model(model, _or_stream_provider)
+                captured_metadata = _record_usage(
+                    None,
+                    model,
+                    resolved_model=_or_resolved,
+                    reasoning_effort=reasoning_effort,
+                )
+
+        # Detect on both attempts.  A retry may not recurse into another retry,
+        # but it still must be aborted if it degenerates too.
+        # _degen_enabled guarantees degen_threshold is not None; assert to narrow.
+        detector: _RepetitionDetector | None = None
+        if _degen_enabled:
+            assert degen_threshold is not None
+            detector = _RepetitionDetector(threshold=degen_threshold)
+
+        # Text withheld while a clean retry is still possible.  Only used when
+        # the retry path is enabled; otherwise text streams through unchanged.
+        _degen_pending: list[str] = []
+        _degen_emitted = False
+        # Native syntax must not reach early tool consumers before the provider
+        # confirms completion. Buffer everything after the first call for order.
+        native_pending: list[str] | None = None
+
+        def _emit(
+            text: str,
+            *,
+            _detector: _RepetitionDetector | None = detector,
+            _pending: list[str] = _degen_pending,
+            _retry_enabled: bool = _degen_retry_enabled,
+            _is_retry: bool = _is_degen_retry,
+            _output: list[bool] = attempt_output,
+        ) -> Iterator[str]:
+            """Yield streamed text, withholding the prefix while a retry is live.
+
+            A same-turn retry must not append to text the caller has already
+            accumulated, so nothing is emitted until the guard has had its
+            earliest chance to trip.  Once that window passes (or on the retry
+            attempt itself), text streams through immediately.
+            """
+            nonlocal _degen_emitted
+            if not text:
+                return
+            _output.append(True)
+            # Consumed synchronously via yield-from within this loop iteration;
+            # deliberately read the current buffer, including its later reset.
+            if native_pending is not None:  # noqa: B023
+                native_pending.append(text)  # noqa: B023
+                return
+            if not _retry_enabled or _is_retry or _degen_emitted:
+                _degen_emitted = True
+                yield text
+                return
+            _pending.append(text)
+            # Stream once the guard has had its earliest chance to trip, or
+            # once the withheld prefix hits the cap (so a response that never
+            # accumulates non-code text cannot stall output indefinitely).
+            if (
+                _detector is not None
+                and _detector.checks_performed >= _detector.trip_count
+            ) or sum(len(p) for p in _pending) >= _DEGEN_WITHHOLD_MAX:
+                _degen_emitted = True
+                yield from _pending
+                _pending.clear()
+
+        try:
+            for chunk_raw in _guarded_stream_iter(
+                _stream_obj, model=model, provider=provider
+            ):
+                from openai.types.chat import ChatCompletionChunk  # fmt: skip
+                from openai.types.chat.chat_completion_chunk import (  # fmt: skip
+                    ChoiceDeltaToolCall,
+                    ChoiceDeltaToolCallFunction,
+                )
+
+                if _or_provider_from_body and (
+                    _body_provider := _openrouter_provider_from(chunk_raw)
+                ):
+                    _or_provider_from_body = False
+                    _or_resolved = _make_resolved_model(model, _body_provider)
+                    if _or_resolved:
+                        if captured_metadata is None:
+                            captured_metadata = _record_usage(
+                                None,
+                                model,
+                                resolved_model=_or_resolved,
+                                reasoning_effort=reasoning_effort,
+                            )
+                        else:
+                            captured_metadata["resolved_model"] = _or_resolved
+
+                # Cast the chunk to the correct type
+                chunk = cast(ChatCompletionChunk, chunk_raw)
+
+                if chunk_served := served_model_from(chunk):
+                    served_model = chunk_served
+
+                # Usage is cumulative and some providers (e.g. Gemini's OpenAI-compat
+                # endpoint) attach it to every chunk. Keep the latest and record once
+                # after the stream, so one response is one request/turn.
+                if hasattr(chunk, "usage") and chunk.usage:
+                    last_usage = chunk.usage
+
+                if not chunk.choices:
+                    continue
+
+                # The relaxed fallback produced a usable chunk: remember it now,
+                # not at normal completion. A consumer that stops reading early
+                # (gptme-server breaks once a tool call is complete) would
+                # otherwise never write the memo, and the next turn would repeat
+                # the strict 404.
+                if _used_relaxed_fallback:
+                    _remember_openrouter_relaxed(f"{provider}:{model_meta.model}")
+                    _used_relaxed_fallback = False
+
+                choice = chunk.choices[0]
+                if choice.finish_reason is not None:
+                    stop_reason = choice.finish_reason
+                if native := (getattr(choice, "model_extra", None) or {}).get(
+                    "native_finish_reason"
+                ):
+                    native_finish = str(native)
+                delta = choice.delta
+
+                # Handle reasoning content
+                # OpenRouter API uses delta.reasoning
+                # DeepSeek API uses delta.reasoning_content
+                # Feed the detector before emitting so a tripping chunk is not
+                # handed to the caller.
+                if reasoning_content := (
+                    getattr(delta, "reasoning_content", None)
+                    or getattr(delta, "reasoning", None)
+                ):
+                    if detector and detector.feed(reasoning_content):
+                        _degen_detected = True
+                        break
+                    if not in_reasoning_block:
+                        yield from _emit("<think>\n")
+                        in_reasoning_block = True
+                    yield from _emit(reasoning_content)
+
+                # Some backends (e.g. vLLM-served DeepSeek behind OpenCode Go)
+                # send a transition delta carrying the reasoning tail together
+                # with the first content or tool-call fragment.  Close the
+                # reasoning block before either, so content is not dropped and
+                # a tool call is not opened inside <think> (which would later
+                # splice "</think>" into its arguments).
+                raw_refusal = getattr(delta, "refusal", None)
+                refusal = (
+                    raw_refusal
+                    if isinstance(raw_refusal, str) and raw_refusal
+                    else None
+                )
+                if in_reasoning_block and (
+                    delta.content or refusal or delta.tool_calls
+                ):
+                    yield from _emit("\n</think>\n\n")
+                    in_reasoning_block = False
+
+                if delta.content:
+                    if detector and detector.feed(delta.content):
+                        _degen_detected = True
+                        break
+                    yield from _emit(delta.content)
+
+                if refusal:
+                    if detector and detector.feed(refusal):
+                        _degen_detected = True
+                        break
+                    yield from _emit(refusal)
+
+                # Handle tool calls
+                if delta.tool_calls:
+                    if native_pending is None:
+                        native_pending = []
+                    for tool_call in delta.tool_calls:
+                        if isinstance(tool_call, ChoiceDeltaToolCall):
+                            if tool_call.id:
+                                tool_call_ids[tool_call.index] = tool_call.id
+                            call_id = tool_call_ids.get(tool_call.index)
+                            signature = _gemini_thought_signature(tool_call)
+                            if call_id and signature:
+                                thought_signatures[call_id] = signature
+                        if (
+                            isinstance(tool_call, ChoiceDeltaToolCall)
+                            and tool_call.function
+                        ):
+                            func = tool_call.function
+                            if isinstance(func, ChoiceDeltaToolCallFunction):
+                                if func.name:
+                                    yield from _emit(
+                                        f"\n@{canonical_tool_name(func.name)}({tool_call.id}): "
+                                    )
+                                if func.arguments:
+                                    yield from _emit(func.arguments)
+
+                # TODO: figure out how to get reasoning summary from OpenAI using Chat Completions API
+                # if delta.type == "response.reasoning_summary.delta":
+                #     if not in_reasoning_block:
+                #         yield "<think>\n"
+                #         in_reasoning_block = True
+                #     yield delta.text
+
+            if not _degen_detected and stop_reason is None:
+                httpx = importlib.import_module("httpx")
+                raise httpx.RemoteProtocolError(
+                    "OpenAI chat stream ended without terminal finish_reason"
+                )
+
+        except GeneratorExit:
+            # Close the SDK response even when the caller stops before EOF.
+            try:
+                _stream_obj.close()
+            except Exception:
+                logger.debug("Error closing abandoned stream", exc_info=True)
+            raise
+        except Exception:
+            # A provider/transport error mid-stream.
+            stream_failed = True
+            raise
+        finally:
+            # Record usage even if the consumer closes this generator early
+            # (interrupt/break): some providers attach cumulative usage to every
+            # chunk, so the latest value still describes the partial response.
+            if last_usage is not None:
+                captured_metadata = _record_usage(
+                    last_usage,
+                    model,
+                    resolved_model=_or_resolved,
+                    reasoning_effort=reasoning_effort,
+                    served_model=served_model,
+                    success=not stream_failed,
+                )
+                _warn_if_prompt_was_cut(
+                    last_usage, provider, model, messages, tools_dict
+                )
+
+        if not _degen_detected and native_pending is not None:
+            completed_native = "".join(native_pending)
+            native_pending = None
+            yield from _emit(completed_native)
+
+        if in_reasoning_block:
+            yield from _emit("\n</think>\n")
+
+        logger.debug(f"Stop reason: {stop_reason}")
+
+        if not _degen_detected:
+            # Flush anything withheld (short streams may never disarm).
+            if _degen_pending:
+                _degen_emitted = True
+                yield from _degen_pending
+                _degen_pending.clear()
+            if _should_retry_malformed(
+                native_finish, attempt_output, tools_dict, optional_kwargs
+            ):
+                # Gemini (seen with gemini-4-neon via OpenRouter) can end a
+                # tool-calling step with MALFORMED_RESPONSE and no output, and
+                # does so deterministically for the same request. Its ANY
+                # function-calling mode (tool_choice="required") constrains
+                # decoding to valid calls; the response broke while emitting
+                # one, so forcing a call keeps the model's intent.
+                logger.warning(
+                    "%s ended with %s and no output; retrying once with "
+                    'tool_choice="required"',
+                    model,
+                    native_finish,
+                )
+                optional_kwargs["tool_choice"] = "required"
+                captured_metadata = None
+                served_model = None
+                continue
+            if native_finish and _is_malformed_finish(native_finish):
+                if captured_metadata is None:
+                    captured_metadata = {"model": model}
+                captured_metadata["native_finish_reason"] = native_finish
+            # Token limit or content filter: an empty reply here is a cut-off,
+            # not the model choosing to say nothing. Applied after the
+            # request-metadata fallback below so it cannot pre-empt it.
+            cutoff_finish = stop_reason in _CUTOFF_FINISH_REASONS
+            break  # Normal completion — no retry needed.
+
+        # Degeneration detected.  Close the abandoned stream before deciding
+        # whether to retry.
+        try:
+            _stream_obj.close()
+        except Exception:
+            logger.debug("Error closing degenerate stream", exc_info=True)
+
+        assert detector is not None
+        _raw_or_provider = (
+            _or_resolved.split("@", 1)[1]
+            if _or_resolved and "@" in _or_resolved
+            else None
         )
-
-        # Cast the chunk to the correct type
-        chunk = cast(ChatCompletionChunk, chunk_raw)
-
-        # Record usage if available (typically in final chunk)
-        # and capture metadata for message attachment
-        if hasattr(chunk, "usage") and chunk.usage:
-            captured_metadata = _record_usage(
-                chunk.usage,
-                model,
-                resolved_model=_or_resolved,
-                reasoning_effort=reasoning_effort,
+        # A retry is only safe on the first attempt, when nothing has been
+        # emitted to the caller yet and a different subprovider is known.  A
+        # degenerate retry is aborted rather than silently accepted or retried
+        # recursively.
+        can_retry = (
+            not _is_degen_retry
+            and _degen_retry_enabled
+            and not _degen_emitted
+            and bool(_raw_or_provider)
+        )
+        # Preserve the first attempt's event across a retry.  If the retry also
+        # degenerates, overwrite it with the terminal failure (retried=False).
+        if _degen_data is None or _is_degen_retry:
+            _degen_data = DegenerationData(
+                provider=_raw_or_provider or "unknown",
+                score=detector.score,
+                retried=can_retry,
             )
+        if can_retry:
+            assert _raw_or_provider is not None
+            logger.warning(
+                "Degeneration detected mid-stream (score=%.2f, provider=%r); "
+                "retrying on a different OpenRouter subprovider.",
+                detector.score,
+                _raw_or_provider,
+            )
+            _ignored_providers = [_raw_or_provider]
+            # Discard the withheld degenerate prefix so the retry starts clean.
+            _degen_pending.clear()
+            # Reset per-attempt state so the retry starts clean.
+            captured_metadata = None
+            served_model = None
+        else:
+            logger.warning(
+                "Degeneration detected mid-stream (score=%.2f, provider=%r); "
+                "failing response. Set %s=1 to allow a clean retry.",
+                detector.score,
+                _raw_or_provider,
+                _ENV_DEGEN_RETRY,
+            )
+            # A partial answer is not a successful assistant response: callers
+            # must not persist it or execute a truncated tool call.  If output
+            # was already streamed, the raised exception is tagged by the caller
+            # so higher-level retry logic cannot append another response.
+            raise DegenerationDetected(_raw_or_provider, detector.score)
 
-        if not chunk.choices:
-            continue
-
-        choice = chunk.choices[0]
-        stop_reason = choice.finish_reason
-        delta = choice.delta
-
-        # Handle reasoning content
-        # OpenRouter API uses delta.reasoning
-        # DeepSeek API uses delta.reasoning_content
-        if reasoning_content := (
-            getattr(delta, "reasoning_content", None)
-            or getattr(delta, "reasoning", None)
-        ):
-            if not in_reasoning_block:
-                yield "<think>\n"
-                in_reasoning_block = True
-            yield reasoning_content
-        elif in_reasoning_block:
-            yield "\n</think>\n\n"
-            in_reasoning_block = False
-            if delta.content is not None:
-                yield delta.content
-        elif delta.content is not None:
-            yield delta.content
-
-        # Handle tool calls
-        if delta.tool_calls:
-            for tool_call in delta.tool_calls:
-                if isinstance(tool_call, ChoiceDeltaToolCall) and tool_call.function:
-                    func = tool_call.function
-                    if isinstance(func, ChoiceDeltaToolCallFunction):
-                        if func.name:
-                            yield f"\n@{func.name}({tool_call.id}): "
-                        if func.arguments:
-                            yield func.arguments
-
-        # TODO: figure out how to get reasoning summary from OpenAI using Chat Completions API
-        # if delta.type == "response.reasoning_summary.delta":
-        #     if not in_reasoning_block:
-        #         yield "<think>\n"
-        #         in_reasoning_block = True
-        #     yield delta.text
-
-    if in_reasoning_block:
-        yield "\n</think>\n"
-
-    logger.debug(f"Stop reason: {stop_reason}")
-
-    if captured_metadata is None and reasoning_effort is not None:
-        # No usage chunk arrived; still record what was requested.
+    if captured_metadata is None and (
+        reasoning_effort is not None or served_model is not None
+    ):
+        # No usage chunk arrived; still record what was requested/served.
         captured_metadata = _record_usage(
-            None, model, reasoning_effort=reasoning_effort
+            None,
+            model,
+            reasoning_effort=reasoning_effort,
+            served_model=served_model,
         )
+    elif captured_metadata is not None and served_model is not None:
+        # Covers the OpenRouter header-only metadata built before the stream
+        # and a usage chunk that arrived before the last model-bearing chunk.
+        captured_metadata["served_model"] = served_model
+
+    if cutoff_finish:
+        if captured_metadata is None:
+            captured_metadata = {"model": model}
+        captured_metadata["incomplete"] = True
+
+    if thought_signatures:
+        if captured_metadata is None:
+            captured_metadata = {"model": model}
+        captured_metadata["thought_signatures"] = thought_signatures
+
+    # Attach degeneration info when the guard tripped (``retried`` says whether
+    # the response was replaced or truncated).
+    if _degen_data is not None:
+        if captured_metadata is None:
+            captured_metadata = {"model": model}
+        captured_metadata["degeneration"] = _degen_data
+
     # Return the captured metadata (accessible via StopIteration.value)
     return captured_metadata
 
@@ -1778,7 +3097,23 @@ def _extract_and_strip_reasoning(
     return reasoning, cleaned_content
 
 
-def _handle_tools(message_dicts: Iterable[dict]) -> Generator[dict, None, None]:
+def _collect_thought_signatures(messages: Iterable[Message]) -> dict[str, str]:
+    """Map tool call_id to its Gemini thought signature across the conversation.
+
+    Later messages win on a reused call_id: Gemini validates signatures on the
+    current turn, which is always the latest one.
+    """
+    signatures: dict[str, str] = {}
+    for msg in messages:
+        if msg.metadata:
+            signatures.update(msg.metadata.get("thought_signatures") or {})
+    return signatures
+
+
+def _handle_tools(
+    message_dicts: Iterable[dict],
+    thought_signatures: Mapping[str, str] | None = None,
+) -> Generator[dict, None, None]:
     # Non-tool system messages between an assistant tool_calls message and the
     # corresponding tool responses break strict APIs like DeepSeek. Buffer them
     # and re-emit after the tool responses are flushed.
@@ -1843,7 +3178,7 @@ def _handle_tools(message_dicts: Iterable[dict]) -> Generator[dict, None, None]:
                         "function": cast(
                             ToolCallFunction,
                             {
-                                "name": tooluse.tool,
+                                "name": native_tool_name(tooluse.tool),
                                 "arguments": json.dumps(tooluse.kwargs or {}),
                             },
                         ),
@@ -1851,6 +3186,11 @@ def _handle_tools(message_dicts: Iterable[dict]) -> Generator[dict, None, None]:
                 )
                 for tooluse in tool_uses
             ]
+            for call in tool_calls:
+                if signature := (thought_signatures or {}).get(call["id"]):
+                    call["extra_content"] = {  # type: ignore[typeddict-unknown-key]
+                        "google": {"thought_signature": signature}
+                    }
 
             if content:
                 modified_message["content"] = content
@@ -1941,6 +3281,16 @@ def _merge_tool_results_with_same_call_id(
     return messages_new
 
 
+def _not_shown_warning(file: Any, model: ModelMeta) -> str:
+    """Say why a picture is missing: the model has no vision, or the file is unusable."""
+    if not model.supports_vision:
+        return f"[WARNING: Model doesn't support viewing file: {file}]"
+    return (
+        f"[WARNING: Can't show {file}: only local PNG, JPEG, GIF and WebP files "
+        "can be viewed. Convert other images to PNG first.]"
+    )
+
+
 def _process_file(msg: dict[str, Any], model: ModelMeta) -> dict[str, Any]:
     """Process remaining file attachments (images only) for non-tool-response messages.
 
@@ -1976,6 +3326,7 @@ def _process_file(msg: dict[str, Any], model: ModelMeta) -> dict[str, Any]:
         def check_vision():
             return model.supports_vision
 
+        n_parts = len(content)
         result = process_image_file(
             f,
             content,
@@ -1984,12 +3335,9 @@ def _process_file(msg: dict[str, Any], model: ModelMeta) -> dict[str, Any]:
             check_vision_support=check_vision,
         )
         if result is None:
-            content.append(
-                {
-                    "type": "text",
-                    "text": f"[WARNING: Model doesn't support viewing file: {f}]",
-                }
-            )
+            # A file that is too large or unreadable already got its reason
+            if len(content) == n_parts:
+                content.append({"type": "text", "text": _not_shown_warning(f, model)})
             continue
 
         data, media_type = result
@@ -2035,12 +3383,23 @@ def _process_msgs(
             text = msg.get("content")
             if not isinstance(text, list):
                 msg["content"] = [{"type": "text", "text": text}]
+            if files and not model.supports_vision:
+                # The tool said "Viewing image". Without this the model waits for
+                # a picture that never comes, or looks for another way to read it.
+                names = ", ".join(str(f) for f in files)
+                msg["content"].append(
+                    {
+                        "type": "text",
+                        "text": _not_shown_warning(names, model),
+                    }
+                )
             yield msg
 
             # Forward any images as a follow-up user message
             if files and model.supports_vision:
                 followup_content: list[dict[str, Any]] = []
                 for f in files:
+                    n_parts = len(followup_content)
                     result = process_image_file(
                         f,
                         followup_content,
@@ -2048,16 +3407,20 @@ def _process_msgs(
                         expand_user=False,
                         check_vision_support=lambda: model.supports_vision,
                     )
-                    if result is not None:
-                        data, media_type = result
-                        followup_content.append(
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:{media_type};base64,{data}"
-                                },
-                            }
-                        )
+                    if result is None:
+                        # A file that is too large or unreadable already got its reason
+                        if len(followup_content) == n_parts:
+                            followup_content.append(
+                                {"type": "text", "text": _not_shown_warning(f, model)}
+                            )
+                        continue
+                    data, media_type = result
+                    followup_content.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{media_type};base64,{data}"},
+                        }
+                    )
 
                 if followup_content:
                     yield {"role": "user", "content": followup_content}
@@ -2077,13 +3440,13 @@ def _transform_msgs_for_special_provider(
     Returns:
         Transformed message dicts conforming to MessageDict type
     """
-    # groq and deepseek needs message.content to be a string
-    if model.provider == "groq" or model.provider == "deepseek":
+    # Groq and DeepSeek (including OpenCode Go) require string message content.
+    if model.provider in ("groq", "deepseek", "opencode-go"):
         result: list[MessageDict] = []
         for msg in messages_dicts:
             content = msg.get("content")
             is_assistant_tool_call = (
-                model.provider == "deepseek"
+                model.provider in ("deepseek", "opencode-go")
                 and msg.get("role") == "assistant"
                 and msg.get("tool_calls")
             )
@@ -2123,11 +3486,7 @@ def _transform_msgs_for_special_provider(
             else:
                 # content is a string
                 # For DeepSeek reasoner with tool calls: extract <think> into reasoning_content
-                if (
-                    is_assistant_tool_call
-                    and model.supports_reasoning
-                    and ("<think>" in content or "<thinking>" in content)
-                ):
+                if is_assistant_tool_call and model.supports_reasoning:
                     reasoning, cleaned = _extract_and_strip_reasoning(content)
                     result_msg = {**msg, "reasoning_content": reasoning}
                     if cleaned:
@@ -2141,11 +3500,13 @@ def _transform_msgs_for_special_provider(
 
     # Reasoning models need the structured field restored from gptme's <think>
     # representation before historical messages go back to the provider.
-    # OpenRouter requires it on tool-call turns; K3 requires it on every turn.
-    preserve_all_reasoning = model.provider == "moonshot" and model.model == "kimi-k3"
-    if (model.provider == "openrouter" and model.supports_reasoning) or (
-        preserve_all_reasoning
-    ):
+    # OpenRouter and OpenAI-compatible plugins need it on tool-call turns;
+    # K3 requires it on every turn.
+    preserve_all_reasoning = is_kimi_k3(model)
+    if (
+        model.supports_reasoning
+        and (model.provider == "openrouter" or is_plugin_provider(model.provider_key))
+    ) or preserve_all_reasoning:
         # DeepSeek models routed through OpenRouter also require string (not
         # array) content on tool-result messages — same strictness as direct
         # deepseek provider.  Detected by the OpenRouter model namespace prefix.
@@ -2218,40 +3579,32 @@ def _transform_msgs_for_special_provider(
 
 
 def _spec2tool(spec: ToolSpec, model: ModelMeta) -> ChatCompletionToolParam:
-    name = spec.name
-    if spec.block_types:
-        name = spec.block_types[0]
+    name = native_tool_name(spec.name)
 
     # Prefer a format-specific compact summary verbatim: get_instructions()
     # appends it to the (potentially very long) base instructions, which
-    # would blow the 1024-char description cap and get truncated mid-sentence.
+    # would exceed the provider-independent description cap and get truncated
+    # mid-sentence.
     description = (
         spec.instructions_format.get("tool")
         or spec.get_instructions("tool")
         or spec.desc
         or ""
     )
-    if len(description) > 1024:
-        logger.warning(
-            "Description for tool `%s` is too long ( %d > 1024 chars). Truncating...",
-            spec.name,
-            len(description),
-        )
-        description = description[:1024]
+    description = truncate_tool_description(description, spec.name)
 
-    # Custom providers are OpenAI-compatible and support tools API.
-    # grok-subscription routes to xAI's OpenAI-compatible subscription proxy
-    # (cli-chat-proxy.grok.com), which supports function calling — without it
-    # here, `--tool-format tool` raised "Provider doesn't support tools API".
-    if model.provider in [
-        "openai",
-        "azure",
-        "openrouter",
-        "deepseek",
-        "moonshot",
-        "local",
-        "grok-subscription",
-    ] or is_custom_provider(model.model.split("/")[0]):
+    # Custom providers are OpenAI-compatible and support tools API. Reuse the
+    # canonical OPENAI_COMPAT_PROVIDERS set (the same one used to stamp each
+    # model's default_tool_format) so the two cannot drift. Every provider in
+    # it advertises an OpenAI-compatible function-calling API, so a provider
+    # whose models default to the "tool" format must serialize here; otherwise
+    # the default crashes with "Provider doesn't support tools API" — which is
+    # exactly what gemini, groq, and xai did.
+    if (
+        model.provider in OPENAI_COMPAT_PROVIDERS
+        or is_custom_provider(model.provider_key)
+        or is_plugin_provider(model.provider_key)
+    ):
         all_required = all(p.required for p in spec.parameters)
         supports_strict = model.supports_strict_tools and all_required
         function_def: dict[str, Any] = {
@@ -2265,6 +3618,18 @@ def _spec2tool(spec: ToolSpec, model: ModelMeta) -> ChatCompletionToolParam:
             "ChatCompletionToolParam", {"type": "function", "function": function_def}
         )
     raise ValueError("Provider doesn't support tools API")
+
+
+# ``lru_cache`` does not remember exceptions, and one run looks up model metadata
+# about a dozen times. Without this, each lookup waits for the same failure again.
+_CATALOG_RETRY_SECONDS = 60.0
+# Holds the last failure only: (url, api_key) -> (retry after, error).
+_catalog_failure: dict[tuple[str, str], tuple[float, Exception]] = {}
+
+
+def forget_catalog_failure() -> None:
+    """Let the next OpenRouter model listing try the network again."""
+    _catalog_failure.clear()
 
 
 @lru_cache(maxsize=1)
@@ -2300,6 +3665,7 @@ def get_available_models(provider: Provider) -> list[ModelMeta]:
     proxy_key = config.get_env("LLM_PROXY_API_KEY")
     proxy_url = config.get_env("LLM_PROXY_URL")
 
+    proxied = bool(proxy_key and proxy_url)
     if proxy_key and proxy_url:
         # Use proxy for models endpoint
         # Strip /messages from proxy URL and replace with /models
@@ -2317,20 +3683,72 @@ def get_available_models(provider: Provider) -> list[ModelMeta]:
         url = "https://openrouter.ai/api/v1/models"
         headers = {"Authorization": f"Bearer {api_key}"}
 
+    retry_after, failure = _catalog_failure.get((url, api_key), (0.0, None))
+    if failure and time.monotonic() < retry_after:
+        # The same error, so callers can still tell a 401 from a timeout. A copy,
+        # because raising writes to the exception and callers run in threads.
+        raise copy.copy(failure) from None
+    forget_catalog_failure()
+
     try:
-        response = requests.get(url, headers=headers, timeout=30)
+        # Short connect timeout: an unreachable host should not stall listing.
+        response = requests.get(url, headers=headers, timeout=(3, 30))
         response.raise_for_status()
         data = response.json()
 
         # Convert raw models to ModelMeta objects
         raw_models = data.get("data", [])
-        return [openrouter_model_to_modelmeta(model) for model in raw_models]
-    except requests.RequestException as e:
-        logger.error(f"Failed to retrieve models from {provider}: {e}")
-        raise
+        models = []
+        entry_error: Exception | None = None
+        for model in raw_models:
+            try:
+                models.append(openrouter_model_to_modelmeta(model, proxied=proxied))
+            except (
+                AttributeError,
+                KeyError,
+                TypeError,
+                ValueError,
+                OverflowError,
+            ) as e:
+                # One entry we cannot read must not hide all the other models.
+                logger.debug(f"Skipping unreadable {provider} model {model!r}: {e}")
+                entry_error = e
+        if entry_error and not models:
+            raise entry_error
+        if entry_error:
+            skipped = len(raw_models) - len(models)
+            logger.warning(
+                f"Skipped {skipped} unreadable {provider} model(s); "
+                f"the rest are listed. Last error: {entry_error}"
+            )
+        return models
     except Exception as e:
-        logger.error(f"Unexpected error retrieving models from {provider}: {e}")
+        # Also a catalog entry we cannot read: fetching it again will not help.
+        logger.error(f"Failed to retrieve models from {provider}: {e}")
+        forget_catalog_failure()
+        _catalog_failure[url, api_key] = (
+            time.monotonic() + _CATALOG_RETRY_SECONDS,
+            copy.copy(e),  # without the traceback, which would keep frames alive
+        )
         raise
+
+
+def _short_request_error(e: requests.RequestException) -> str:
+    """Summarize a requests error in a few words instead of urllib3's repr."""
+    if isinstance(e, requests.HTTPError) and e.response is not None:
+        return f"HTTP {e.response.status_code}"
+    if isinstance(e, requests.Timeout):
+        return "timed out"
+    if isinstance(e, requests.exceptions.SSLError):
+        # Keep the certificate reason; it is what the user needs to fix it.
+        m = re.search(r"certificate verify failed: ([^('\")]+)", str(e))
+        if m:
+            return f"SSL certificate verify failed: {m.group(1).strip()}"
+        return "SSL error"
+    if isinstance(e, requests.ConnectionError):
+        m = re.search(r"\[Errno -?\d+\] ([^('\")]+)", str(e))
+        return m.group(1).strip() if m else "connection failed"
+    return type(e).__name__
 
 
 def _get_openai_compatible_models(
@@ -2355,19 +3773,36 @@ def _get_openai_compatible_models(
 
     try:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
-        response = requests.get(models_url, headers=headers, timeout=10)
+        # Short connect timeout: an unreachable host should not stall listing.
+        response = requests.get(models_url, headers=headers, timeout=(3, 10))
         response.raise_for_status()
         data = response.json()
 
         # OpenAI-compatible format: {"data": [...], "object": "list"}
         raw_models = data.get("data", [])
-        return [
-            _openai_compatible_model_to_modelmeta(model, provider_name)
-            for model in raw_models
-        ]
+        models = []
+        entry_error: Exception | None = None
+        for model in raw_models:
+            try:
+                models.append(
+                    _openai_compatible_model_to_modelmeta(model, provider_name)
+                )
+            except (AttributeError, KeyError, TypeError, ValueError) as e:
+                # One entry we cannot read must not hide all the other models.
+                logger.debug(
+                    f"Skipping unreadable {provider_name} model {model!r}: {e}"
+                )
+                entry_error = e
+        if entry_error:
+            skipped = len(raw_models) - len(models)
+            logger.warning(
+                f"Skipped {skipped} unreadable {provider_name} model(s), "
+                f"{len(models)} listed. Last error: {entry_error}"
+            )
+        return models
     except requests.RequestException as e:
         log_fn = logger.debug if provider_name == "local" else logger.warning
-        log_fn(f"Failed to retrieve models from {provider_name} provider: {e}")
+        log_fn(f"{provider_name} provider: unavailable ({_short_request_error(e)})")
         # Return empty list instead of raising - local server might not be running
         return []
     except Exception as e:
@@ -2376,14 +3811,21 @@ def _get_openai_compatible_models(
         return []
 
 
+def _positive_int(value: object) -> int | None:
+    """Listings are untrusted: accept only a positive int (bool is an int subclass)."""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
 def _openai_compatible_model_to_modelmeta(
     model_data: dict, provider_name: str
 ) -> ModelMeta:
     """Convert OpenAI-compatible model data to ModelMeta."""
 
-    model_id = model_data.get("id", model_data.get("name", "unknown"))
+    model_id = model_data.get("id") or model_data.get("name") or "unknown"
 
-    context = model_data.get("context_length", 128_000)
+    context = _positive_int(model_data.get("context_length")) or 128_000
 
     # Use CustomProvider for non-builtin providers, "local" for local provider
     provider: Provider
@@ -2395,24 +3837,24 @@ def _openai_compatible_model_to_modelmeta(
         provider = CustomProvider(provider_name)
 
     # Detect vision support from architecture/modality info if available
-    architecture = model_data.get("architecture", {})
-    input_modalities = architecture.get("input_modalities", [])
+    architecture = model_data.get("architecture") or {}
+    input_modalities = architecture.get("input_modalities") or []
     supports_vision = "image" in input_modalities
     if not supports_vision and not input_modalities:
-        modality = architecture.get("modality", "")
+        modality = architecture.get("modality") or ""
         input_side = modality.split("->")[0] if "->" in modality else ""
         supports_vision = "image" in input_side
 
-    max_output = model_data.get("max_completion_tokens")
+    max_output = _positive_int(model_data.get("max_completion_tokens"))
 
     return ModelMeta(
         provider=provider,
         model=model_id,
         context=context,
         max_output=max_output,
-        supports_streaming=model_data.get("supports_streaming", True),
+        supports_streaming=model_data.get("supports_streaming") is not False,
         supports_vision=supports_vision,
-        supports_reasoning=model_data.get("supports_reasoning", False),
+        supports_reasoning=bool(model_data.get("supports_reasoning")),
         supports_mid_system=infer_supports_mid_system(model_id),
         price_input=0,  # pricing unknown for dynamically discovered models
         price_output=0,
@@ -2420,11 +3862,61 @@ def _openai_compatible_model_to_modelmeta(
     )
 
 
-def openrouter_model_to_modelmeta(model_data: dict) -> ModelMeta:
-    """Convert OpenRouter model data to ModelMeta object."""
+def _per_million(price_per_token: object) -> float:
+    """Convert an OpenRouter per-token price to a price per million tokens.
+
+    Raises ``ValueError`` for a price that is not a finite number (``NaN``,
+    ``1e999``, or one that only overflows after scaling), so the caller skips
+    the entry instead of storing ``inf``/``nan`` that would reach cost
+    accounting and serialise as the non-standard ``Infinity`` JSON token.
+    """
+    price = float(price_per_token) * 1_000_000  # type: ignore[arg-type]
+    if not math.isfinite(price):
+        raise ValueError(f"non-finite OpenRouter price: {price_per_token!r}")
+    return price
+
+
+def openrouter_model_to_modelmeta(
+    model_data: dict, *, proxied: bool = False
+) -> ModelMeta:
+    """Convert OpenRouter model data to ModelMeta object.
+
+    ``proxied`` marks data from the Supabase models proxy, which pre-prefixes IDs.
+    """
     pricing = model_data.get("pricing", {})
-    price_input = float(pricing.get("prompt", 0)) * 1_000_000
-    price_output = float(pricing.get("completion", 0)) * 1_000_000
+    price_input = _per_million(pricing.get("prompt", 0))
+    price_output = _per_million(pricing.get("completion", 0))
+    cache_read = pricing.get("input_cache_read")
+    price_cache_read = _per_million(cache_read) if cache_read is not None else None
+    # Long-context tiers: OpenRouter bills prompts at or above
+    # ``min_prompt_tokens`` at the override rates instead of the base rates.
+    price_tiers = tuple(
+        sorted(
+            (
+                PriceTier(
+                    min_prompt_tokens=int(tier["min_prompt_tokens"]),
+                    price_input=(
+                        _per_million(tier["prompt"])
+                        if "prompt" in tier
+                        else price_input
+                    ),
+                    price_output=(
+                        _per_million(tier["completion"])
+                        if "completion" in tier
+                        else price_output
+                    ),
+                    price_cache_read=(
+                        _per_million(tier["input_cache_read"])
+                        if tier.get("input_cache_read") is not None
+                        else None
+                    ),
+                )
+                for tier in pricing.get("overrides") or []
+                if tier.get("min_prompt_tokens") is not None
+            ),
+            key=lambda tier: tier.min_prompt_tokens,
+        )
+    )
     # Check for vision support: look for "image" in input modalities
     # OpenRouter uses modalities like "text+image->text" (not "vision")
     architecture = model_data.get("architecture", {})
@@ -2435,26 +3927,34 @@ def openrouter_model_to_modelmeta(model_data: dict) -> ModelMeta:
         modality = architecture.get("modality", "")
         input_side = modality.split("->")[0] if "->" in modality else ""
         vision = "image" in input_side
-    reasoning = "reasoning" in model_data.get("supported_parameters", [])
-    include_reasoning = "include_reasoning" in model_data.get(
-        "supported_parameters", []
-    )
+    parameters = model_data.get("supported_parameters") or []
 
-    # Strip redundant "openrouter/" prefix — the Supabase models proxy pre-prefixes
-    # IDs (e.g. "openrouter/anthropic/claude-3-5-sonnet"), but ModelMeta.full adds
-    # the provider prefix again, producing "openrouter/openrouter/...".
-    model_id = model_data.get("id", "").removeprefix("openrouter/")
+    # The Supabase models proxy pre-prefixes IDs (e.g.
+    # "openrouter/anthropic/claude-3-5-sonnet") and ModelMeta.full adds the
+    # provider prefix again, so strip it there. OpenRouter's own API has genuine
+    # IDs starting with "openrouter/" ("openrouter/free", "openrouter/auto"),
+    # which must be kept.
+    model_id = model_data.get("id", "")
+    if proxied:
+        model_id = model_id.removeprefix("openrouter/")
 
     return ModelMeta(
         provider="openrouter",
         model=model_id,
-        context=model_data.get("context_length", 128_000),
-        max_output=model_data.get("max_completion_tokens"),
+        context=_positive_int(model_data.get("context_length")) or 128_000,
+        max_output=_positive_int(model_data.get("max_completion_tokens"))
+        or _positive_int(
+            (model_data.get("top_provider") or {}).get("max_completion_tokens")
+        ),
         supports_streaming=True,  # Most OpenRouter models support streaming
         supports_vision=vision,
-        supports_reasoning=reasoning and include_reasoning,
+        supports_reasoning="reasoning" in parameters
+        and "include_reasoning" in parameters,
+        supports_parallel_tool_calls="parallel_tool_calls" in parameters,
         price_input=price_input,
         price_output=price_output,
+        price_cache_read=price_cache_read,
+        price_tiers=price_tiers,
         default_tool_format="tool",  # openai-compat route dialect
     )
 
@@ -2472,6 +3972,12 @@ def _prepare_messages_for_api(
     from .models import get_model  # fmt: skip
 
     model_meta = get_model(model)
+    # Collect before the prep passes below, which may merge messages and their metadata.
+    thought_signatures = (
+        _collect_thought_signatures(messages)
+        if model_meta.provider == "gemini"
+        else None
+    )
 
     # o1 models need _prep_o1 applied to ALL messages (including first), but no merging
     if any(
@@ -2495,11 +4001,14 @@ def _prepare_messages_for_api(
     # For models/servers that only accept system messages at the leading position
     # (e.g. Qwen3.5 on vLLM), fold non-leading system messages into user messages.
     # Triggered by ModelMeta.supports_mid_system=False or GPTME_FOLD_SYSTEM_MESSAGES=1.
-    elif (
-        not model_meta.supports_mid_system
+    # Gemini accepts several system messages but only reads the last one, without
+    # an error: the model never saw gptme's instructions.
+    if (
+        model_meta.provider == "gemini"
+        or not model_meta.supports_mid_system
         or os.environ.get("GPTME_FOLD_SYSTEM_MESSAGES") == "1"
     ):
-        messages = list(_fold_mid_system(messages))
+        messages = list(_fold_mid_system(messages, fold_tool_results=not tools))
 
     # Process message dicts - _process_msgs handles both regular and tool response messages
     # For tool responses with images, it emits a follow-up user message
@@ -2511,7 +4020,7 @@ def _prepare_messages_for_api(
 
     if tools_dict is not None:
         messages_dicts = _merge_tool_results_with_same_call_id(
-            _handle_tools(messages_dicts)
+            _handle_tools(messages_dicts, thought_signatures)
         )
 
     # Transform returns MessageDict-typed messages

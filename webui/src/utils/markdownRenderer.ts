@@ -2,10 +2,15 @@ import * as smd from '@/utils/smd';
 import { highlightCode } from '@/utils/highlightUtils';
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { renderToStaticMarkup } from 'react-dom/server';
 import { Brain } from 'lucide-react';
 import { codeBlockLabelHtml } from '@/utils/codeBlockIcons';
+import { iconHtml } from '@/utils/iconHtml';
+import { createRemoteImagePlaceholder, isRemoteImageUrl } from '@/utils/remoteImages';
 import { TabbedCodeBlock } from '@/components/TabbedCodeBlock';
+import { ToolPreview } from '@/components/ToolPreview';
+import type { ToolUse } from '@/types/conversation';
+import { registerToolPreviewBlock } from '@/utils/toolBlockPanel';
+import { getToolSummary } from '@/utils/toolCallParser';
 
 /**
  * Langtags whose blocks are collapsed by default: actual tool-use (executing
@@ -30,6 +35,7 @@ const COLLAPSE_BY_DEFAULT = new Set([
   'gh',
   'mcp',
   'subagent',
+  'tool-call',
   // tool output
   'stdout',
   'stderr',
@@ -54,10 +60,40 @@ function isMarkdownOrHtml(language: string | null | undefined): boolean {
   );
 }
 
+// Schemes that can run script when navigated to. `data:` is only dropped for
+// links: a data: image cannot run script, but a data: link can open HTML.
+const UNSAFE_HREF_SCHEME = /^(?:javascript|vbscript|data):/;
+const UNSAFE_SRC_SCHEME = /^(?:javascript|vbscript):/;
+
+/**
+ * Whether a markdown link/image URL is safe to put in href/src. Browsers strip
+ * ASCII whitespace/control characters from URLs before reading the scheme
+ * (e.g. `java\tscript:`), so normalize the same way before matching.
+ */
+function isSafeMarkdownUrl(type: 'href' | 'src', value: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  const normalized = value.replace(/[\u0000-\u0020\u007f]/g, '').toLowerCase();
+  return !(type === 'href' ? UNSAFE_HREF_SCHEME : UNSAFE_SRC_SCHEME).test(normalized);
+}
+
 /**
  * CustomRendererData extends the default renderer data with additional properties
  * for tracking code blocks, their language, and content.
  */
+const TEXT_BLOCKS = new Set<smd.Token>([
+  smd.PARAGRAPH,
+  smd.HEADING_1,
+  smd.HEADING_2,
+  smd.HEADING_3,
+  smd.HEADING_4,
+  smd.HEADING_5,
+  smd.HEADING_6,
+  smd.BLOCKQUOTE,
+  smd.LIST_UNORDERED,
+  smd.LIST_ORDERED,
+  smd.TABLE,
+]);
+
 export type CustomRendererData = smd.Default_Renderer_Data & {
   placeholder: HTMLElement | null;
   summary: HTMLElement | null;
@@ -151,9 +187,7 @@ export function customRenderer(
           // Render the thinking summary with a lucide icon (smd.js sets the text
           // "Thinking" right after via add_text), matching the code-block labels.
           const summary = document.createElement('summary');
-          summary.innerHTML = `<span class="codeblock-icon">${renderToStaticMarkup(
-            createElement(Brain, { size: 14 })
-          )}</span>`;
+          summary.innerHTML = `<span class="codeblock-icon">${iconHtml(Brain)}</span>`;
           data.nodes[++data.index] = parent.appendChild(summary);
           break;
         }
@@ -165,6 +199,66 @@ export function customRenderer(
     end_token: (data: CustomRendererData) => {
       if (log) {
         console.log('end_token');
+      }
+
+      // Keep streamed partial arguments visible as plain text until the fence is
+      // complete. Only then decode native JSON for the same preview used by approval.
+      const langtag = data.summary?.dataset.langtag || '';
+      let toolUse: ToolUse | null = null;
+      if (!standardMarkdown && data.code && data.summary) {
+        if (langtag.startsWith('tool-call ')) {
+          try {
+            const kwargs: unknown = JSON.parse(data.codeText);
+            if (kwargs && typeof kwargs === 'object' && !Array.isArray(kwargs)) {
+              toolUse = {
+                tool: langtag.slice('tool-call '.length),
+                args: null,
+                content: null,
+                kwargs: kwargs as Record<string, unknown>,
+              };
+            }
+          } catch {
+            // Malformed/incomplete arguments retain the generic code rendering.
+          }
+        } else if (langtag === 'shell') {
+          toolUse = { tool: 'shell', args: [], content: data.codeText };
+        }
+        if (toolUse) {
+          const preview = document.createElement('div');
+          preview.className = 'p-3';
+          // Keep the full command reachable for the side panel (it opens instead of expanding inline).
+          registerToolPreviewBlock(
+            data.summary.parentElement,
+            toolUse.tool === 'shell' && typeof toolUse.kwargs?.command === 'string'
+              ? toolUse.kwargs.command
+              : toolUse.kwargs
+                ? JSON.stringify(toolUse.kwargs, null, 2)
+                : data.codeText,
+            toolUse
+          );
+          // A closed call row says what it runs, not only which tool: the same one-line
+          // summary the paired result row shows. textContent only, never markup.
+          const callSummary = getToolSummary(toolUse);
+          if (callSummary && callSummary !== toolUse.tool) {
+            const label = document.createElement('span');
+            label.className = 'ml-2 min-w-0 truncate font-normal text-muted-foreground';
+            label.dataset.toolCallSummary = '';
+            label.textContent = callSummary;
+            data.summary.append(label);
+          }
+          // ToolPreview owns the bounded/expanded height, not the output-pane cap.
+          data.summary.parentElement?.classList.remove('tool-block');
+          data.code.parentElement?.replaceWith(preview);
+          createRoot(preview).render(createElement(ToolPreview, { toolUse }));
+          data.placeholder?.remove();
+          data.placeholder = null;
+          data.summary = null;
+          data.lang = null;
+          data.code = null;
+          data.codeText = '';
+          smd.default_end_token(data);
+          return;
+        }
       }
 
       // Run syntax highlight exactly once on the complete code text (O(n) per block).
@@ -207,13 +301,21 @@ export function customRenderer(
           const lineCount = codeText.split('\n').length;
           const details = data.summary.parentElement; // the <details> element
 
-          if (lineCount <= 2 && codeText.length <= 1000 && details?.tagName === 'DETAILS') {
+          if (
+            lineCount <= 2 &&
+            codeText.length <= 1000 &&
+            !collapsesByDefault(data.summary.dataset.langtag || '') &&
+            details?.tagName === 'DETAILS'
+          ) {
             // Replace <details><summary>...<pre><code>... with inline element
             const inline = document.createElement('div');
             inline.className = 'inline-codeblock';
-            inline.innerHTML =
-              `<span class="inline-codeblock-label">${data.summary.innerHTML}</span>` +
-              `<code class="${data.code.className}">${data.code.innerHTML}</code>`;
+            // Move the rendered nodes instead of re-parsing them as HTML: the
+            // code's className carries the untrusted fence langtag.
+            const label = document.createElement('span');
+            label.className = 'inline-codeblock-label';
+            label.append(...Array.from(data.summary.childNodes));
+            inline.append(label, data.code);
             details.replaceWith(inline);
           }
         }
@@ -277,15 +379,23 @@ export function customRenderer(
           // label below). The NON-CHAT path (marked) in markdownUtils.ts still uses
           // getCodeBlockEmoji; keep the two in sync when changing labels.
           data.summary.innerHTML = codeBlockLabelHtml(value);
+          data.summary.dataset.langtag = value;
 
           // Smart collapse: tool-use and tool-output blocks are for
           // inspection/review, so collapse them by default. Agent code examples
           // (```python, ```sh, file content, …) stay open. blocksDefaultOpen is
           // an override that force-expands everything.
-          if (!blocksDefaultOpen && collapsesByDefault(value)) {
+          if (collapsesByDefault(value)) {
             const details = data.summary.parentElement;
             if (details?.tagName === 'DETAILS') {
-              details.removeAttribute('open');
+              // Tool blocks get a bounded, internally scrollable body (see
+              // index.css) so opening one large output can't grow the
+              // conversation by its entire payload (gptme/gptme#5023). This
+              // applies even when blocksDefaultOpen force-expands them.
+              details.classList.add('tool-block');
+              if (!blocksDefaultOpen) {
+                details.removeAttribute('open');
+              }
             }
           }
         }
@@ -293,8 +403,26 @@ export function customRenderer(
           const langFromInfo = value ? value.split('.').pop() : undefined;
           data.code.setAttribute('class', `hljs ${langFromInfo ? `language-${langFromInfo}` : ''}`);
         }
-      } else if (type === smd.HREF) {
+      } else if (type === smd.SRC) {
+        // Drop script URLs entirely (#5145), before the remote-image check.
+        if (!isSafeMarkdownUrl('src', value)) return;
+        const node = data.nodes[data.index];
+        if (node instanceof HTMLImageElement && isRemoteImageUrl(value)) {
+          // Model output is model-controlled, so a remote image is an
+          // exfiltration beacon until the user asks for it: render a
+          // placeholder that carries no `src` (gptme/gptme#5223).
+          const placeholder = createRemoteImagePlaceholder(value);
+          node.replaceWith(placeholder);
+          data.nodes[data.index] = placeholder;
+          return;
+        }
         smd.default_set_attr(data, type, value);
+      } else if (type === smd.HREF) {
+        // Model/tool-controlled markdown must not produce script URLs (#5145);
+        // leave the link without an href so its text still renders.
+        if (isSafeMarkdownUrl('href', value)) {
+          smd.default_set_attr(data, type, value);
+        }
         // Open external links in new tab
         const node = data.nodes[data.index];
         node.setAttribute('target', '_blank');
@@ -303,6 +431,7 @@ export function customRenderer(
         smd.default_set_attr(data, type, value);
       }
     },
+    unwrap_token: smd.default_unwrap_token,
     data: {
       nodes: [root],
       index: 0,
@@ -311,6 +440,36 @@ export function customRenderer(
       lang: null,
       code: null,
       codeText: '',
+    },
+  };
+}
+
+// Skipped by the browser for the same reason (see below), so that a file name, a
+// formula or the label "Thinking" does not decide the direction of the text around it.
+const LEFT_TO_RIGHT = new Set<smd.Token>([
+  smd.CODE_INLINE,
+  smd.RAW_URL,
+  smd.EQUATION_INLINE,
+  smd.EQUATION_BLOCK,
+  smd.THINKING_BLOCK,
+]);
+
+/**
+ * Let each block follow its own text, so Arabic and Hebrew run from right to
+ * left. Only the outermost block gets the attribute: the browser skips children
+ * that have their own `dir` when it looks for the first letter, so a list whose
+ * items all had one would keep its bullets on the left.
+ */
+export function withTextDirection(renderer: CustomRenderer): CustomRenderer {
+  return {
+    ...renderer,
+    add_token: (data, type) => {
+      renderer.add_token(data, type);
+      const node = data.nodes[data.index];
+      if (LEFT_TO_RIGHT.has(type)) node.dir = 'ltr';
+      else if (type === smd.THINKING_CONTENT) node.dir = 'auto';
+      else if (TEXT_BLOCKS.has(type) && !node.parentElement?.closest('[dir="auto"]'))
+        node.dir = 'auto';
     },
   };
 }

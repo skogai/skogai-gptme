@@ -36,6 +36,19 @@ def _noop_execute(
     yield  # make it a generator
 
 
+@pytest.fixture(autouse=True)
+def isolated_hooks():
+    """MCP servers retain the registry; do not leak their approvals to later tests."""
+    from gptme.hooks import HookRegistry, get_registry, set_registry
+
+    previous = get_registry()
+    set_registry(HookRegistry())
+    try:
+        yield
+    finally:
+        set_registry(previous)
+
+
 @pytest.fixture
 def simple_tool() -> ToolSpec:
     """A minimal ToolSpec for use in schema tests."""
@@ -147,6 +160,16 @@ class TestToolspecToMcpTool:
         mcp_tool = _toolspec_to_mcp_tool(tool)
         prop = mcp_tool.inputSchema["properties"]["mode"]
         assert prop["enum"] == ["fast", "slow"]
+
+    def test_enum_without_type(self) -> None:
+        tool = ToolSpec(
+            name="enumtool",
+            desc="Enum tool without an explicit type.",
+            execute=_noop_execute,
+            parameters=[Parameter(name="value", type=None, enum=[0, "auto", None])],
+        )
+        schema = _toolspec_to_mcp_tool(tool).inputSchema
+        assert schema["properties"]["value"] == {"enum": [0, "auto", None]}
 
 
 class TestGptmeMCPServer:
@@ -298,7 +321,7 @@ class TestMCPServerHandlers:
         from gptme.tools.shell import _shell_var
 
         # Use a MagicMock so we avoid spawning a real bash subprocess in tests.
-        mock_session = MagicMock()
+        mock_session = MagicMock(_closed=False)
         server_with_mock_tools._shell_session = mock_session
 
         captured_sessions: list[object] = []
@@ -416,20 +439,93 @@ class TestMCPServerHandlers:
         assert "guardrail" in text.lower(), f"Expected guardrail skip; got: {text!r}"
 
     @pytest.mark.asyncio
-    async def test_mcp_read_enforces_guardrails(self, monkeypatch) -> None:
-        """MCP read of a secret path must skip under GPTME_GUARDRAILS=enforce."""
+    async def test_mcp_dispatches_tool_execute_pre_denial(self) -> None:
+        """A TOOL_EXECUTE_PRE denial must stop an MCP call before the executor."""
+        import mcp.types as types
+
+        from gptme.hooks import HookType, register_hook, unregister_hook
+        from gptme.message import Message
+
+        executed = False
+
+        def execution_spy(code, args, kwargs):
+            nonlocal executed
+            executed = True
+            yield Message("system", "executed")
+
+        def deny_all(data):
+            data.deny("blocked by pre-hook test")
+            yield from ()
+
+        server = GptmeMCPServer(tool_names=["shell"])
+        server._init_tools()
+        server._loaded_tools = [
+            ToolSpec(
+                name="shell",
+                desc="Shell.",
+                execute=execution_spy,
+                block_types=["shell"],
+                parameters=[Parameter(name="command", type="string", required=True)],
+            )
+        ]
+        register_hook("test_mcp_pre_deny", HookType.TOOL_EXECUTE_PRE, deny_all)
+        try:
+            req = types.CallToolRequest(
+                method="tools/call",
+                params=types.CallToolRequestParams(
+                    name="shell", arguments={"command": "echo hi"}
+                ),
+            )
+            result = await server._server.request_handlers[types.CallToolRequest](req)
+        finally:
+            unregister_hook("test_mcp_pre_deny", HookType.TOOL_EXECUTE_PRE)
+        assert isinstance(result.root, types.CallToolResult)
+        text = " ".join(
+            c.text for c in result.root.content if hasattr(c, "text") and c.text
+        )
+        assert not executed
+        assert "blocked by pre-hook test" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_name", ["read", "patch_many", "tmux"])
+    async def test_mcp_secret_access_enforces_guardrails(
+        self, monkeypatch, tmp_path, tool_name
+    ) -> None:
+        """Direct MCP execution must not bypass the tools' guardrail policies."""
         import mcp.types as types
 
         from gptme.hooks.auto_confirm import register as register_auto_confirm
         from gptme.hooks.guardrails import register as register_guardrails
+        from gptme.tools.patch_many import tool_patch_many
         from gptme.tools.read import tool as read_tool
+        from gptme.tools.tmux import tool as tmux_tool
 
         monkeypatch.setenv("GPTME_GUARDRAILS", "enforce")
         register_guardrails()
         register_auto_confirm()
 
-        server = GptmeMCPServer(tool_names=["read"])
-        server._loaded_tools = [read_tool]
+        secret = tmp_path / ".env"
+        secret.write_text("old\n")
+        arguments = {
+            "read": {"path": str(secret)},
+            "patch_many": {
+                "patches": json.dumps(
+                    [
+                        {
+                            "path": str(secret),
+                            "patch": "<<<<<<< ORIGINAL\nold\n=======\nnew\n>>>>>>> UPDATED",
+                        }
+                    ]
+                )
+            },
+            "tmux": {"command": f"new-session cat {secret}"},
+        }
+        server = GptmeMCPServer(tool_names=[tool_name])
+        server._loaded_tools = [
+            {"read": read_tool, "patch_many": tool_patch_many, "tmux": tmux_tool}[
+                tool_name
+            ]
+        ]
         from gptme.hooks.registry import get_registry
 
         server._hook_registry = get_registry()
@@ -437,7 +533,44 @@ class TestMCPServerHandlers:
         req = types.CallToolRequest(
             method="tools/call",
             params=types.CallToolRequestParams(
-                name="read", arguments={"path": "/nonexistent/.ssh/id_rsa"}
+                name=tool_name, arguments=arguments[tool_name]
+            ),
+        )
+        result = await server._server.request_handlers[types.CallToolRequest](req)
+        assert isinstance(result.root, types.CallToolResult)
+        text = " ".join(
+            c.text for c in result.root.content if hasattr(c, "text") and c.text
+        )
+        assert "guardrail" in text.lower(), f"Expected guardrail skip; got: {text!r}"
+        assert secret.read_text() == "old\n"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("extra", [{}, {"ignored": "list"}])
+    async def test_mcp_watch_enforces_guardrails(
+        self, monkeypatch, tmp_path, extra
+    ) -> None:
+        """MCP previews join all arguments, but watch runs only ``content``."""
+        import mcp.types as types
+
+        from gptme.hooks.auto_confirm import register as register_auto_confirm
+        from gptme.hooks.guardrails import register as register_guardrails
+        from gptme.hooks.registry import get_registry
+        from gptme.tools.watch import tool as watch_tool
+
+        monkeypatch.setenv("GPTME_GUARDRAILS", "enforce")
+        register_guardrails()
+        register_auto_confirm()
+
+        secret = tmp_path / ".env"
+        secret.write_text("old\n")
+        server = GptmeMCPServer(tool_names=["watch"])
+        server._loaded_tools = [watch_tool]
+        server._hook_registry = get_registry()
+
+        req = types.CallToolRequest(
+            method="tools/call",
+            params=types.CallToolRequestParams(
+                name="watch", arguments={**extra, "content": f"run cat {secret}"}
             ),
         )
         result = await server._server.request_handlers[types.CallToolRequest](req)
@@ -454,13 +587,8 @@ class TestMCPServerHandlers:
         """MCP confirms at the boundary; inner tool confirmation must not re-dispatch."""
         import mcp.types as types
 
-        from gptme.hooks import (
-            HookType,
-            get_confirmation,
-            register_hook,
-            unregister_hook,
-        )
-        from gptme.hooks.registry import get_registry
+        from gptme.hooks import HookType, get_confirmation
+        from gptme.hooks.registry import HookRegistry
         from gptme.message import Message
 
         calls: list[str] = []
@@ -468,39 +596,43 @@ class TestMCPServerHandlers:
         def counting_hook(tool_use, preview=None, workspace=None):
             calls.append(tool_use.tool)
 
-        register_hook(
+        # Use an isolated registry instead of the ambient (context-local) one.
+        # In a full-suite xdist worker the ambient registry may already hold a
+        # higher-priority TOOL_CONFIRM hook registered by another test that
+        # returns a decision for this tool, which shadows this counter and makes
+        # the assertion flake depending on test ordering. A fresh registry makes
+        # the test hermetic: this counter is the only TOOL_CONFIRM hook.
+        registry = HookRegistry()
+        registry.register(
             "count-confirm", HookType.TOOL_CONFIRM, counting_hook, priority=50
         )
-        server_with_mock_tools._hook_registry = get_registry()
-        try:
+        server_with_mock_tools._hook_registry = registry
 
-            def spy(code, args, kwargs):
-                inner = get_confirmation()
-                assert inner.action.value == "confirm"
-                yield Message("system", "ok")
+        def spy(code, args, kwargs):
+            inner = get_confirmation()
+            assert inner.action.value == "confirm"
+            yield Message("system", "ok")
 
-            server_with_mock_tools._loaded_tools[0] = ToolSpec(
-                name="shell",
-                desc="Shell.",
-                execute=spy,
-                block_types=["shell"],
-                parameters=[Parameter(name="command", type="string", required=True)],
-            )
+        server_with_mock_tools._loaded_tools[0] = ToolSpec(
+            name="shell",
+            desc="Shell.",
+            execute=spy,
+            block_types=["shell"],
+            parameters=[Parameter(name="command", type="string", required=True)],
+        )
 
-            req = types.CallToolRequest(
-                method="tools/call",
-                params=types.CallToolRequestParams(
-                    name="shell", arguments={"command": "echo test"}
-                ),
-            )
-            result = await server_with_mock_tools._server.request_handlers[
-                types.CallToolRequest
-            ](req)
-            assert isinstance(result.root, types.CallToolResult)
-            assert not result.root.isError
-            assert calls == ["shell"], f"TOOL_CONFIRM must fire once, got {calls!r}"
-        finally:
-            unregister_hook("count-confirm", HookType.TOOL_CONFIRM)
+        req = types.CallToolRequest(
+            method="tools/call",
+            params=types.CallToolRequestParams(
+                name="shell", arguments={"command": "echo test"}
+            ),
+        )
+        result = await server_with_mock_tools._server.request_handlers[
+            types.CallToolRequest
+        ](req)
+        assert isinstance(result.root, types.CallToolResult)
+        assert not result.root.isError
+        assert calls == ["shell"], f"TOOL_CONFIRM must fire once, got {calls!r}"
 
     """Tests for the gptme-mcp-server CLI command."""
 
@@ -523,6 +655,7 @@ class TestMCPServerHandlers:
         result = runner.invoke(main, ["--log-level", "INVALID"])
         assert result.exit_code != 0
 
+    @pytest.mark.slow
     @pytest.mark.timeout(60)
     def test_stdio_transport_keeps_tool_stdout_out_of_protocol(self, tmp_path) -> None:
         """Tool prints must not leak as bare lines on the JSON-RPC stdout stream."""
@@ -663,6 +796,30 @@ class TestWorkspaceHandling:
         assert chdir_calls == [str(tmp_path)], (
             f"Expected os.chdir({tmp_path!s}) but got {chdir_calls}"
         )
+
+    def test_relative_workspace_is_resolved_before_chdir(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """A relative workspace must not be re-resolved against itself after chdir."""
+        monkeypatch.chdir(tmp_path)
+        server = GptmeMCPServer(workspace="project")
+        expected = str(tmp_path / "project")
+        assert server._workspace == expected
+
+        chdir_calls: list[str] = []
+
+        def _drain_coro(coro):
+            coro.close()
+
+        from unittest.mock import patch
+
+        with (
+            patch("gptme.mcp.server.os.chdir", side_effect=chdir_calls.append),
+            patch.object(server, "_init_tools"),
+            patch("asyncio.run", side_effect=_drain_coro),
+        ):
+            server.serve_stdio()
+        assert chdir_calls == [expected]
 
     def test_serve_stdio_no_chdir_without_workspace(self) -> None:
         """serve_stdio must not call os.chdir when workspace is None."""

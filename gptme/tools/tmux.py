@@ -8,6 +8,7 @@ It allows for inspecting pane contents and sending input.
 
 import functools
 import logging
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,11 +18,13 @@ from collections.abc import Generator
 from pathlib import Path
 from time import sleep
 
-from ..constants import DECLINED_CONTENT
 from ..hooks import ConfirmAction, get_confirmation
+from ..hooks.confirm import decline_messages
 from ..message import Message
+from ..sandbox import sandbox_enabled_from_env
 from ..util.context import md_codeblock
 from ..util.output_storage import save_large_output
+from ..util.workspace import current_workspace
 from .base import (
     Parameter,
     ToolSpec,
@@ -37,6 +40,37 @@ DEFAULT_POST_LINES = (
     150  # Lines to show at end (more recent output is usually more relevant)
 )
 MAX_OUTPUT_LINES = 200  # Total max lines before truncation kicks in
+# Character bound on the inline preview. Line truncation alone does not bound
+# size: native panes (``%N``) can be arbitrarily wide and ``capture-pane`` lines
+# are not wrapped to a fixed width. 200 lines of a 120-column session is ~24k.
+MAX_OUTPUT_CHARS = 40_000
+
+
+def _conversation_logdir() -> Path | None:
+    """The active conversation's log directory, if any."""
+    try:
+        from ..logmanager import LogManager
+
+        manager = LogManager.get_current_log()
+    except Exception:  # pragma: no cover - defensive; never block pane output
+        return None
+    return manager.logdir if manager and manager.logdir else None
+
+
+def _redact_pane_output(content: str) -> str:
+    """Apply the shell's credential-redaction policy to pane text.
+
+    The saved capture and the inline preview both derive from the returned
+    text, so a ``cat .env`` in a pane is not written to ``tool-outputs/`` or
+    shown unredacted. Same switch and heuristic as shell output
+    (``GPTME_SHELL_REDACT_SECRETS``); this is not a general secret scanner.
+    """
+    from ..config import get_config
+    from ..util.redact import redact_secret_values_from_output
+
+    if not get_config().get_env_bool("GPTME_SHELL_REDACT_SECRETS", True):
+        return content
+    return redact_secret_values_from_output(content)[0]
 
 
 def _truncate_output(
@@ -45,51 +79,82 @@ def _truncate_output(
     post_lines: int = DEFAULT_POST_LINES,
     logdir: Path | None = None,
     context: str | None = None,
+    max_chars: int = MAX_OUTPUT_CHARS,
 ) -> str:
-    """Truncate long output to prevent context overflow.
+    """Bound pane output to prevent context overflow.
 
-    If content exceeds pre_lines + post_lines, truncates the middle and
-    optionally saves the full output to a file.
+    Keeps ``pre_lines`` head and ``post_lines`` tail lines, then bounds the
+    retained pane content to ``max_chars`` characters. The truncation marker
+    (which can name the saved file) is added on top of that bound, so the
+    returned string can exceed ``max_chars`` by the marker length. When
+    anything is omitted, the full captured text
+    (after the shell's credential redaction, ``GPTME_SHELL_REDACT_SECRETS``)
+    is saved under the conversation's ``tool-outputs/tmux/`` and the marker
+    names the file. The saved file is the pane scrollback tmux still held at
+    capture time; history beyond tmux's ``history-limit`` was never captured.
 
     Args:
         content: The full output content
         pre_lines: Number of lines to keep at the start
         post_lines: Number of lines to keep at the end
-        logdir: Directory to save full output (if provided and truncation occurs)
+        logdir: Conversation directory to save full output under; defaults to
+            the active conversation. Without one, nothing is saved.
         context: Context string for saved file (e.g., "inspect-pane gptme_1")
+        max_chars: Character bound on retained pane content (marker excluded)
 
     Returns:
         Truncated content with message about truncation, or original if short enough
     """
+    content = _redact_pane_output(content)
     lines = content.split("\n")
     total_lines = len(lines)
-
-    # No truncation needed if output is short enough
-    if total_lines <= pre_lines + post_lines:
+    over_lines = total_lines > pre_lines + post_lines
+    if not over_lines and len(content) <= max_chars:
         return content
 
-    # Calculate truncated line count
-    truncated_count = total_lines - pre_lines - post_lines
-
-    # Save full output to file if logdir provided
+    if logdir is None:
+        logdir = _conversation_logdir()
     saved_path = None
     if logdir:
-        _, saved_path = save_large_output(
-            content=content,
-            logdir=logdir,
-            output_type="tmux",
-            command_info=context,
-        )
+        try:
+            _, saved_path = save_large_output(
+                content=content,
+                logdir=logdir,
+                output_type="tmux",
+                command_info=context,
+            )
+        except Exception as e:  # saving is best-effort; the bound still applies
+            logger.warning("Could not save full tmux output: %s", e)
 
-    # Build truncation message
-    truncation_msg = f"... ({truncated_count} lines truncated"
-    if saved_path:
-        truncation_msg += f", full output saved to {saved_path}"
-    truncation_msg += ") ..."
+    saved_note = (
+        f", full captured scrollback saved to {saved_path}" if saved_path else ""
+    )
 
-    # Combine pre + truncation message + post
-    truncated_lines = lines[:pre_lines] + [truncation_msg] + lines[-post_lines:]
-    return "\n".join(truncated_lines)
+    if over_lines:
+        head, tail = lines[:pre_lines], lines[-post_lines:] if post_lines else []
+        omitted = total_lines - len(head) - len(tail)
+        marker = f"... ({omitted} lines truncated{saved_note}) ..."
+        preview = "\n".join(head + [marker] + tail)
+        if len(preview) <= max_chars:
+            return preview
+        if len("\n".join(head + tail)) <= max_chars:  # only the marker tipped it over
+            return preview
+        # Bound each region separately: joining them before slicing would make
+        # distant lines appear consecutive when one region is short.
+        head_text, tail_text = "\n".join(head), "\n".join(tail)
+        prefix = f"{omitted} lines and "
+    else:
+        head_text = tail_text = content
+        prefix = ""
+
+    head_chars = max_chars // 4
+    tail_chars = max_chars - head_chars
+    kept_head = head_text[:head_chars]
+    kept_tail = tail_text[-tail_chars:] if tail_chars else ""
+    retained_length = len(head_text) + len(tail_text) if over_lines else len(content)
+    omitted_chars = retained_length - len(kept_head) - len(kept_tail)
+    marker = f"... ({prefix}{omitted_chars} characters truncated{saved_note}) ..."
+    return f"{kept_head}\n{marker}\n{kept_tail}"
 
 
 # Examples of identifiers:
@@ -98,8 +163,17 @@ def _truncate_output(
 #   pane: gptme_0:0.0
 
 
+def _require_unsandboxed() -> None:
+    """Host tmux sessions and their server environment are not sandboxed."""
+    if sandbox_enabled_from_env():
+        raise RuntimeError(
+            "tmux is disabled while GPTME_SANDBOX is enabled; use the shell tool instead."
+        )
+
+
 def _run_tmux_command(cmd: list[str]) -> subprocess.CompletedProcess:
     """Run a tmux command with consistent logging and error handling."""
+    _require_unsandboxed()
     print(" ".join(cmd))
     result = subprocess.run(
         cmd,
@@ -131,6 +205,7 @@ def _run_tmux_command_with_retry(
 
 
 def get_sessions() -> list[str]:
+    _require_unsandboxed()
     try:
         output = subprocess.run(
             ["tmux", "has"],
@@ -163,14 +238,45 @@ def get_sessions() -> list[str]:
     return [session.split(":")[0] for session in output.stdout.split("\n") if session]
 
 
+def _exact_target(target: str) -> str:
+    """Make a session target match that session name only.
+
+    tmux resolves ``-t gptme_1`` by prefix when no such session exists, so it
+    would act on ``gptme_10``. ``=`` disables that; pane commands also need the
+    ``:`` to read a bare name as a session. A session name can hold neither ``:``
+    nor ``.``, so ``name.1`` is a pane of that session.
+    """
+    if not re.match(r"\w", target):
+        # IDs (%5, @2, $1), relative targets (:1, .1, {last}) and exact ones
+        # have no name to complete.
+        return target
+    if ":" in target:
+        return f"={target}"
+    name, dot, pane = target.partition(".")
+    return f"={name}:{dot}{pane}"
+
+
 def _capture_pane(pane_id: str) -> str:
     """Capture the content of a tmux pane including scrollback history."""
+    _require_unsandboxed()
     try:
         result = subprocess.run(
             # -p: print to stdout
+            # -J: join soft-wrapped lines so credential redaction sees full values
             # -S -: start from beginning of scrollback
             # -E -: end at bottom of scrollback
-            ["tmux", "capture-pane", "-p", "-S", "-", "-E", "-", "-t", pane_id],
+            [
+                "tmux",
+                "capture-pane",
+                "-p",
+                "-J",
+                "-S",
+                "-",
+                "-E",
+                "-",
+                "-t",
+                _exact_target(pane_id),
+            ],
             check=False,
             capture_output=True,
             text=True,
@@ -204,6 +310,10 @@ def flock(lock):
 # as can happen in tests, causing flakiness
 @flock(_new_session_lock)
 def new_session(command: str) -> Message:
+    # Match the directory used by the new-session guardrail, independently of
+    # the process cwd or an already-running tmux server's default directory.
+    # tmux expands -c as a format; double literal hashes before parsing argv.
+    directory = _escape_tmux_semicolon(str(current_workspace()).replace("#", "##"))
     # Retry loop to handle race conditions where session already exists
     max_retries = 5
     session_id = ""
@@ -218,7 +328,16 @@ def new_session(command: str) -> Message:
         # Add attempt offset to avoid collision on retry
         session_id = f"gptme_{_max_session_id + 1 + attempt}"
         try:
-            cmd = ["tmux", "new-session", "-d", "-s", session_id, "bash"]
+            cmd = [
+                "tmux",
+                "new-session",
+                "-d",
+                "-s",
+                session_id,
+                "-c",
+                directory,
+                "bash",
+            ]
             _run_tmux_command(cmd)
             break  # Success, exit retry loop
         except subprocess.TimeoutExpired:
@@ -231,10 +350,11 @@ def new_session(command: str) -> Message:
             continue
 
     # set session size
-    cmd = ["tmux", "resize-window", "-t", session_id, "-x", "120", "-y", "40"]
+    target = _exact_target(session_id)
+    cmd = ["tmux", "resize-window", "-t", target, "-x", "120", "-y", "40"]
     _run_tmux_command_with_retry(cmd)
 
-    cmd = ["tmux", "send-keys", "-t", session_id, command, "Enter"]
+    cmd = ["tmux", "send-keys", "-t", target, command, "Enter"]
     _run_tmux_command_with_retry(cmd)
 
     # sleep 1s and capture output
@@ -252,19 +372,114 @@ def new_session(command: str) -> Message:
     )
 
 
-def send_keys(pane_id: str, keys: str) -> Message:
-    if not pane_id.startswith("gptme_"):
-        pane_id = f"gptme_{pane_id}"
-    # Parse keys into separate arguments to avoid shell injection
-    # shlex.split properly handles quoted strings and escapes
+def _parse_send_keys(keys: str) -> list[str]:
+    """Decode the literal key arguments passed to tmux, including quoting."""
     try:
-        key_args = shlex.split(keys)
+        return shlex.split(keys)
     except ValueError:
-        # Fall back to single argument if shlex can't parse (unmatched quotes, etc.)
-        key_args = [keys]
+        return [keys]
+
+
+def _escape_tmux_semicolon(arg: str) -> str:
+    """Make a trailing ``;`` literal: tmux treats an argv element ending in an
+    unescaped ``;`` (including a bare ``;``) as a command separator, so
+    ``send-keys x ';' run-shell ...`` would run a second tmux command outside
+    the inspected key text."""
+    if arg.endswith(";"):
+        return arg[:-1] + "\\;"
+    return arg
+
+
+def get_tmux_key_text(keys: str) -> str:
+    """Return typed text for literal-input policy checks, not terminal emulation.
+
+    tmux concatenates argument text without spaces. Common submission/whitespace
+    keys are decoded; arbitrary control keys and existing pane state are outside
+    this stateless policy's scope.
+    """
+    # tmux matches key names case-insensitively (``space``, ``ENTER``, ``c-m``).
+    special = {
+        "enter": "\n",
+        "return": "\n",
+        "c-m": "\n",
+        "c-j": "\n",
+        "space": " ",
+        "tab": "\t",
+        "c-i": "\t",
+    }
+    return "".join(special.get(key.lower(), key) for key in _parse_send_keys(keys))
+
+
+def get_tmux_pane_cwd(pane_id: str) -> Path | None:
+    """Read the target's directory without reading its contents or running keys.
+
+    Match ``send_keys`` shorthand and restrict native IDs to our namespace.
+    A disappearing pane or unavailable server has no observable directory.
+    """
+    _require_unsandboxed()
+    if not (
+        pane_id.startswith("%") and pane_id[1:].isdigit()
+    ) and not pane_id.startswith("gptme_"):
+        pane_id = f"gptme_{pane_id}"
     try:
         result = subprocess.run(
-            ["tmux", "send-keys", "-t", pane_id, *key_args],
+            [
+                "tmux",
+                "display-message",
+                "-p",
+                "-t",
+                _exact_target(pane_id),
+                "#{session_name}\t#{pane_current_path}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    owner, separator, directory = result.stdout.rstrip("\n").partition("\t")
+    if result.returncode or not separator or not owner.startswith("gptme_"):
+        return None
+    path = Path(directory)
+    return path if path.is_absolute() else None
+
+
+def send_keys(pane_id: str, keys: str) -> Message:
+    _require_unsandboxed()
+    if pane_id.startswith("%") and pane_id[1:].isdigit():
+        # Native pane IDs cannot be prefixed. Check ownership before accepting
+        # them so this shorthand does not grant access to unrelated sessions.
+        try:
+            owner = subprocess.run(
+                ["tmux", "display-message", "-p", "-t", pane_id, "#{session_name}"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except subprocess.TimeoutExpired:
+            return Message(
+                "system", f"Failed to send keys to tmux pane `{pane_id}`: timed out"
+            )
+        if owner.returncode != 0:
+            return Message(
+                "system", f"Failed to find tmux pane `{pane_id}`: {owner.stderr}"
+            )
+        if not owner.stdout.strip().startswith("gptme_"):
+            return Message(
+                "system",
+                f"Failed to send keys to tmux pane `{pane_id}`: outside the gptme_ session namespace",
+            )
+    elif not pane_id.startswith("gptme_"):
+        pane_id = f"gptme_{pane_id}"
+    # Shared with the policy accessor so quoting is decoded identically.
+    key_args = [_escape_tmux_semicolon(a) for a in _parse_send_keys(keys)]
+    try:
+        result = subprocess.run(
+            # "--" keeps key text like "-N" typed, not parsed as tmux options,
+            # matching what the policy accessor sees.
+            ["tmux", "send-keys", "-t", _exact_target(pane_id), "--", *key_args],
             check=False,
             capture_output=True,
             text=True,
@@ -296,11 +511,16 @@ def inspect_pane(pane_id: str, logdir: Path | None = None) -> Message:
 
     Args:
         pane_id: The tmux pane ID to inspect
-        logdir: Optional directory to save full output if truncated
+        logdir: Conversation directory to save full output under if truncated;
+            defaults to the active conversation
 
     Returns:
         Message with pane content (truncated if too long)
     """
+    if not (
+        pane_id.startswith("%") and pane_id[1:].isdigit()
+    ) and not pane_id.startswith("gptme_"):
+        pane_id = f"gptme_{pane_id}"
     content = _capture_pane(pane_id)
 
     # Truncate if content is too long to prevent context overflow
@@ -318,11 +538,12 @@ def inspect_pane(pane_id: str, logdir: Path | None = None) -> Message:
 
 
 def kill_session(session_id: str) -> Message:
+    _require_unsandboxed()
     if not session_id.startswith("gptme_"):
         session_id = f"gptme_{session_id}"
     try:
         result = subprocess.run(
-            ["tmux", "kill-session", "-t", session_id],
+            ["tmux", "kill-session", "-t", _exact_target(session_id)],
             check=False,
             capture_output=True,
             text=True,
@@ -420,29 +641,149 @@ def wait_for_output(
         sleep(poll_interval)
 
 
-def execute_tmux(
-    code: str | None,
-    args: list[str] | None,
-    kwargs: dict[str, str] | None,
-) -> Generator[Message, None, None]:
-    """Executes a command in tmux and returns the output."""
+def _split_tmux_commands(cmd: str) -> list[str]:
+    """Split tmux batches, treating each new-session Bash unit as opaque.
 
-    # Get the command string
-    cmd = ""
-    if code is not None and args is not None:
-        assert not args
-        cmd = code.strip()
-    elif kwargs is not None:
-        cmd = kwargs.get("command", "")
-
-    # Split into multiple commands, handling quoted strings and newlines
+    Top-level semicolons/newlines remain tmux separators, not implicit shell
+    continuations. Use a shell compound (e.g. parentheses) for a shell sequence.
+    Other verbs, especially send-keys, retain their literal quoting rules.
+    """
     commands = []
     current = []
     in_quotes = False
     quote_char = None
+    escaped = False
+    in_comment = False
+    at_word_start = True
+    command_word: list[str] = []
+    command_word_done = False
+    is_shell_command = False
+    source = cmd.encode("utf-8")
+    byte_offset = 0
+    shell_end = 0
 
     for char in cmd:
-        if char in ["'", '"']:
+        start_byte = byte_offset
+        byte_offset += len(char.encode("utf-8"))
+        if start_byte < shell_end:
+            current.append(char)
+            if byte_offset == shell_end:
+                # Resume comment detection at the parsed unit's boundary:
+                # ')' ends a word, but a command/substitution suffix may not.
+                at_word_start = char.isspace() or char in ";|&()<>"
+            continue
+        if not command_word_done:
+            if char.isspace() and command_word:
+                command_word_done = True
+                is_shell_command = "".join(command_word) == "new-session"
+                # A newline/separator before any shell argument is still a
+                # tmux boundary, not permission to consume the following verb.
+                suffix = source[start_byte:].lstrip(b" \t\r")
+                if is_shell_command and suffix and suffix[:1] not in (b"\n", b";"):
+                    # Only parse the shell suffix: preceding/following send-keys
+                    # payloads are not Bash. A top-level node owns all internal
+                    # separators, including heredoc bodies and nested compounds.
+                    from .shell import _parse_bash
+
+                    root = _parse_bash(source[start_byte:])
+                    if root.named_children:
+                        node = root.named_children[0]
+                        if node.type == "ERROR" and node.children:
+                            # A later literal send-keys payload can make the
+                            # parser wrap an otherwise complete first unit in
+                            # ERROR. Recover only a clean leading child ending
+                            # at an explicit batch separator, never a child from
+                            # inside an unfinished compound.
+                            first = node.children[0]
+                            boundary = first.next_sibling
+                            if (
+                                first.is_named
+                                and not first.has_error
+                                and first.start_byte == node.start_byte
+                                and boundary is not None
+                                and (
+                                    boundary.type == ";"
+                                    or b"\n"
+                                    in source[
+                                        start_byte + first.end_byte : start_byte
+                                        + boundary.start_byte
+                                    ].replace(b"\\\n", b"")
+                                )
+                            ):
+                                node = first
+                        # Recovery can detach an unfinished heredoc from its
+                        # command as a sibling ERROR, leaving `cat` apparently
+                        # valid. Never dispatch that truncated prefix.
+                        following = node.next_sibling
+                        detached_error = (
+                            following is not None
+                            and following.type == "ERROR"
+                            and not source[
+                                start_byte + node.end_byte : start_byte
+                                + following.start_byte
+                            ].strip()
+                        )
+                        if node.has_error or node.type == "ERROR" or detached_error:
+                            raise ValueError(
+                                "Incomplete or unsupported new-session shell syntax"
+                            )
+                        nodes = [node]
+                        suffix = source[start_byte:]
+                        while nodes:
+                            child = nodes.pop()
+                            if child.type == "heredoc_end":
+                                # The grammar accepts `EOF; verb` or ` EOF` as
+                                # a terminator. Bash requires the delimiter to
+                                # occupy its physical line (only <<- strips tabs).
+                                line_start = (
+                                    suffix.rfind(b"\n", 0, child.start_byte) + 1
+                                )
+                                line_end = suffix.find(b"\n", child.end_byte)
+                                if line_end == -1:
+                                    line_end = len(suffix)
+                                prefix = suffix[line_start : child.start_byte]
+                                parent = child.parent
+                                strip_tabs = (
+                                    parent is not None
+                                    and suffix[
+                                        parent.start_byte : parent.start_byte + 3
+                                    ]
+                                    == b"<<-"
+                                )
+                                if (
+                                    prefix.strip(b"\t") if strip_tabs else prefix
+                                ) or suffix[child.end_byte : line_end]:
+                                    raise ValueError("Invalid heredoc terminator line")
+                            nodes.extend(child.named_children)
+                        shell_end = start_byte + node.end_byte
+                        current.append(char)
+                        continue
+            elif not char.isspace():
+                command_word.append(char)
+        if in_comment and char != "\n":
+            current.append(char)
+            continue
+        if char == "\n":
+            in_comment = False
+        if escaped:
+            escaped = False
+            # Literal tmux keys such as C-\\ retain their fallback at a batch
+            # newline. Shell commands still support backslash-newline joining.
+            if char != "\n" or in_quotes or is_shell_command:
+                current.append(char)
+                at_word_start = False
+                continue
+        if char == "\\" and quote_char != "'":
+            # Preserve escapes for send_keys' shlex parsing or new_session's shell.
+            current.append(char)
+            escaped = True
+            continue
+
+        if char == "#" and not in_quotes and is_shell_command and at_word_start:
+            # Only new-session forwards shell syntax; send-keys treats # literally.
+            in_comment = True
+            current.append(char)
+        elif char in ["'", '"']:
             if not in_quotes:
                 in_quotes = True
                 quote_char = char
@@ -450,25 +791,119 @@ def execute_tmux(
                 in_quotes = False
                 quote_char = None
             current.append(char)
-        elif char == "\n" and not in_quotes:
+        elif char in "\n;" and not in_quotes:
             if current:
-                commands.append("".join(current).strip())
+                text = "".join(current)
+                commands.append(text.lstrip() if is_shell_command else text.strip())
                 current = []
-        elif char == ";" and not in_quotes:
-            if current:
-                commands.append("".join(current).strip())
-                current = []
+            command_word = []
+            command_word_done = False
+            is_shell_command = False
         else:
             current.append(char)
 
+        at_word_start = not in_quotes and (char.isspace() or char in ";|&()<>")
+
+    # Preserve send_keys' literal fallback for unmatched quotes and trailing
+    # backslashes (e.g. C-\\), but validate every shell unit before any dispatch.
     if current:
-        commands.append("".join(current).strip())
+        text = "".join(current)
+        commands.append(text.lstrip() if is_shell_command else text.strip())
+
+    for command in commands:
+        parts = command.split(maxsplit=1)
+        if len(parts) == 2 and parts[0] == "new-session":
+            bash = shutil.which("bash")
+            if bash is None:
+                raise ValueError(
+                    "Cannot validate new-session shell syntax: Bash unavailable"
+                )
+            try:
+                result = subprocess.run(
+                    [bash, "-n"],
+                    input=parts[1],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ValueError(
+                    f"Cannot validate new-session shell syntax: {exc}"
+                ) from exc
+            # Bash returns zero for unterminated heredocs with an EOF warning.
+            # Unlike shell.split_commands, tmux must not send an incomplete unit
+            # and then interpret the remaining body as separate tool commands.
+            if result.returncode or result.stderr:
+                raise ValueError(
+                    result.stderr.strip() or "Invalid new-session shell syntax"
+                )
+    return commands
+
+
+def _tmux_call_text(
+    code: str | None, args: list[str] | None, kwargs: dict[str, str] | None
+) -> str:
+    """The tmux command batch of a call, from either input shape."""
+    if code is not None and args is not None:
+        # Trailing spaces can invalidate a heredoc terminator; keep the source
+        # intact until shell boundaries have been validated.
+        return code
+    if kwargs is not None:
+        return kwargs.get("command", "")
+    return ""
+
+
+def get_tmux_operations(tool_use: ToolUse) -> list[tuple[str, str]] | None:
+    """Public structured input of a ``tmux`` call, for policy hooks.
+
+    Returns the call's operations in order as ``(verb, arguments)`` pairs,
+    split exactly as execution splits them (``new-session``'s arguments are the
+    shell command it starts; ``send-keys``' are ``"<pane> <keys>"``). Returns
+    ``None`` when ``tool_use`` is not a ``tmux`` call and ``[]`` for a batch
+    the tool rejects before running anything.
+    """
+    if tool_use.tool != "tmux":
+        return None
+    try:
+        commands = _split_tmux_commands(
+            _tmux_call_text(tool_use.content, tool_use.args, tool_use.kwargs)
+        )
+    except ValueError:
+        return []
+    operations = []
+    for command in commands:
+        parts = command.split(maxsplit=1)
+        if parts:
+            operations.append((parts[0], parts[1] if len(parts) > 1 else ""))
+    return operations
+
+
+def execute_tmux(
+    code: str | None,
+    args: list[str] | None,
+    kwargs: dict[str, str] | None,
+) -> Generator[Message, None, None]:
+    """Executes a command in tmux and returns the output."""
+    try:
+        _require_unsandboxed()
+    except RuntimeError as exc:
+        yield Message("system", f"Error: {exc}")
+        return
+    if code is not None and args is not None:
+        assert not args
+    cmd = _tmux_call_text(code, args, kwargs)
+
+    try:
+        commands = _split_tmux_commands(cmd)
+    except ValueError as exc:
+        yield Message("system", f"Error: {exc}")
+        return
 
     # Get confirmation via hook system (hook will display preview)
     confirm_result = get_confirmation()
     if confirm_result.action != ConfirmAction.CONFIRM:
-        # Use DECLINED_CONTENT so chat loop detects declined execution
-        yield Message("system", DECLINED_CONTENT)
+        yield from decline_messages(confirm_result)
         return
 
     # Execute each command
@@ -500,12 +935,7 @@ def execute_tmux(
             pane_id, keys = send_parts
             yield send_keys(pane_id, keys)
         elif command == "inspect-pane":
-            # Use default cache directory for saving full output when truncated
-            from platformdirs import user_cache_dir
-
-            cache_dir = Path(user_cache_dir("gptme")) / "tmux-output"
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            yield inspect_pane(_args, logdir=cache_dir)
+            yield inspect_pane(_args)
         elif command == "kill-session":
             yield kill_session(_args)
         elif command == "wait":
@@ -522,29 +952,20 @@ def execute_tmux(
                     "Error: wait timeout and stable time must be integers",
                 )
                 continue
-            # Use default cache directory for saving full output when truncated
-            from platformdirs import user_cache_dir
-
-            cache_dir = Path(user_cache_dir("gptme")) / "tmux-output"
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            yield wait_for_output(
-                wait_session_id, wait_timeout, wait_stable, logdir=cache_dir
-            )
+            yield wait_for_output(wait_session_id, wait_timeout, wait_stable)
         else:
             yield Message("system", f"Error: Unknown command: {command}")
 
 
 instructions = """
-You can use the tmux tool to run long-lived and/or interactive applications in a tmux session.
+Run interactive/persistent apps (REPLs, TUIs, servers) needing keyboard input or
+repeated pane inspection. Prefer shell background jobs for noninteractive work.
+Use `wait <session_id> [timeout] [stable_time]` to await stable output.
 
-### When to use tmux
-
-Use tmux for interactive applications requiring ongoing keyboard input or output
-inspection: REPLs, TUIs, interactive installers, and persistent processes you
-need to revisit. Prefer tmux over the shell's `bg` command when the application
-requires send-keys interaction or repeated pane inspection. Use `wait
-<session_id> [timeout] [stable_time]` when you need output to stabilize before
-continuing.
+Top-level semicolons/newlines separate tmux commands. Shell sequences need a
+compound: `new-session (cmd1; cmd2)`. Heredocs/nested compounds stay intact;
+heredoc terminators occupy their own lines. `send-keys` is literal, not Bash.
+Invalid/unsupported boundaries reject the whole batch; use shell or a script.
 """
 # TODO: change the "commands" to Python functions registered with the Python tool?
 
@@ -653,7 +1074,10 @@ tool = ToolSpec(
     examples=examples,
     execute=execute_tmux,
     block_types=["tmux"],
-    available=shutil.which("tmux") is not None,
+    available=lambda: (
+        shutil.which("tmux") is not None and not sandbox_enabled_from_env()
+    ),
+    available_hint="tmux requires tmux installed and GPTME_SANDBOX disabled.",
     parameters=[
         Parameter(
             name="command",

@@ -8,28 +8,44 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from './ui/dropdown-menu';
-import { AlertTriangle, ChevronDown, HelpCircle, Menu, Search, User } from 'lucide-react';
+import {
+  AlertTriangle,
+  ChevronDown,
+  HelpCircle,
+  Menu,
+  PanelLeft,
+  Search,
+  User,
+} from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useEmbeddedContext } from '@/contexts/EmbeddedContext';
 import { useApi } from '@/contexts/ApiContext';
 import type { EmbeddedMenuItem } from '@/lib/embeddedContext';
 import { Link } from 'react-router-dom';
-import { appRoute } from '@/utils/routes';
+import { useChatReturnPath } from '@/contexts/ChatNavigationContext';
 import { commandPaletteOpen$ } from '@/stores/commandPalette';
 import { shortcutsDialogOpen$ } from '@/stores/shortcutsDialog';
-import { leftSidebarVisible$, toggleLeftSidebar } from '@/stores/sidebar';
+import {
+  leftSidebarCollapsed$,
+  leftSidebarVisible$,
+  toggleLeftSidebar,
+  toggleLeftSidebarCollapsed,
+} from '@/stores/sidebar';
+import { isTauriMacOS } from '@/utils/tauri';
 import { use$ } from '@legendapp/state/react';
 import { settingsModal$ } from '@/stores/settingsModal';
+import { setMenuBarTitleSlot } from '@/stores/menuBarTitleSlot';
 
 import { Fragment, type FC } from 'react';
+import { mountUrl } from '@/utils/basePath';
 
 function groupEmbeddedMenuItems(menuItems: EmbeddedMenuItem[]) {
   return menuItems.reduce<{ section?: string; items: EmbeddedMenuItem[] }[]>((groups, item) => {
     const section = item.section?.trim() || undefined;
-    const lastGroup = groups.at(-1);
+    const existingGroup = groups.find((group) => group.section === section);
 
-    if (lastGroup && lastGroup.section === section) {
-      lastGroup.items.push(item);
+    if (existingGroup) {
+      existingGroup.items.push(item);
       return groups;
     }
 
@@ -38,42 +54,77 @@ function groupEmbeddedMenuItems(menuItems: EmbeddedMenuItem[]) {
   }, []);
 }
 
-export const MenuBar: FC = () => {
+export interface MenuBarProps {
+  showSidebarToggle?: boolean;
+}
+
+export const MenuBar: FC<MenuBarProps> = ({ showSidebarToggle = false }) => {
+  const chatReturnPath = useChatReturnPath();
   const leftSidebarOpen = use$(leftSidebarVisible$);
+  const leftSidebarCollapsed = use$(leftSidebarCollapsed$);
+  const isMacOverlay = isTauriMacOS();
+  const dragRegionProps = isMacOverlay ? { 'data-tauri-drag-region': '' } : {};
   const { api } = useApi();
   const compatibilityWarning = use$(api.compatibilityWarning$);
   const { menuItems, sendAction, isEmbedded } = useEmbeddedContext();
   const embeddedMenuGroups = groupEmbeddedMenuItems(menuItems);
   const hasEmbeddedMenu = isEmbedded && embeddedMenuGroups.length > 0;
+  // Local shortcuts belong with General host items, without dispatching a host action.
+  if (hasEmbeddedMenu && !embeddedMenuGroups.some((group) => group.section === 'General')) {
+    embeddedMenuGroups.push({ section: 'General', items: [] });
+  }
 
   return (
     <div
-      className="flex items-center justify-between border-b px-2 sm:px-4"
+      {...dragRegionProps}
+      data-testid="menubar"
+      className={`flex items-center justify-between border-b px-2 sm:px-4 ${
+        isMacOverlay ? 'pl-[76px] sm:pl-[76px]' : ''
+      }`}
       style={{
-        minHeight: '2.25rem',
+        minHeight: isMacOverlay ? '2.375rem' : '2.25rem',
         paddingTop: 'env(safe-area-inset-top, 0px)',
       }}
     >
-      <div className="flex items-center gap-1 sm:gap-4">
+      <div {...dragRegionProps} className="flex min-w-0 flex-1 items-center gap-1 sm:gap-4">
         <Button
           variant="ghost"
           size="icon"
-          className="h-7 w-7 md:hidden"
+          className="h-7 w-7 coarse:h-11 coarse:w-11 md:hidden"
           onClick={() => toggleLeftSidebar()}
           aria-label={leftSidebarOpen ? 'Close navigation' : 'Open navigation'}
         >
           <Menu className="h-4 w-4" />
         </Button>
+        {showSidebarToggle && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="hidden h-7 w-7 md:inline-flex"
+            onClick={() => toggleLeftSidebarCollapsed()}
+            aria-label={leftSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!leftSidebarCollapsed}
+            data-testid="desktop-sidebar-toggle"
+          >
+            <PanelLeft className="h-4 w-4" />
+          </Button>
+        )}
         <Link
-          to={appRoute('/chat')}
+          to={chatReturnPath}
           className="flex items-center space-x-1 transition-opacity hover:opacity-80 sm:space-x-2"
         >
-          <img src="/logo.png" alt="gptme logo" className="w-4" />
+          <img src={mountUrl('/logo.png')} alt="gptme logo" className="w-4" />
           <span className="font-mono text-sm font-semibold sm:text-base">gptme</span>
         </Link>
+        <div
+          ref={setMenuBarTitleSlot}
+          {...dragRegionProps}
+          className="flex min-w-0 flex-1 items-center"
+          data-testid="menubar-title-slot"
+        />
       </div>
 
-      <div className="flex items-center gap-1 sm:gap-4">
+      <div {...dragRegionProps} className="flex items-center gap-1 sm:gap-4">
         {compatibilityWarning && (
           <TooltipProvider>
             <Tooltip>
@@ -124,7 +175,7 @@ export const MenuBar: FC = () => {
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-7 w-7 sm:hidden"
+                className="h-7 w-7 coarse:h-11 coarse:w-11 sm:hidden"
                 onClick={() => commandPaletteOpen$.set(true)}
                 aria-label="Search"
               >
@@ -134,22 +185,24 @@ export const MenuBar: FC = () => {
             <TooltipContent side="bottom">Search</TooltipContent>
           </Tooltip>
         </TooltipProvider>
-        <TooltipProvider>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7"
-                onClick={() => shortcutsDialogOpen$.set(true)}
-                aria-label="Keyboard shortcuts"
-              >
-                <HelpCircle className="h-4 w-4" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="bottom">Keyboard shortcuts (?)</TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
+        {!hasEmbeddedMenu && (
+          <TooltipProvider>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="hidden h-7 w-7 sm:inline-flex"
+                  onClick={() => shortcutsDialogOpen$.set(true)}
+                  aria-label="Keyboard shortcuts"
+                >
+                  <HelpCircle className="h-4 w-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Keyboard shortcuts (?)</TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+        )}
         <ServerSelector />
         {hasEmbeddedMenu ? (
           <DropdownMenu>
@@ -194,6 +247,11 @@ export const MenuBar: FC = () => {
                         {item.label}
                       </DropdownMenuItem>
                     )
+                  )}
+                  {group.section === 'General' && (
+                    <DropdownMenuItem onSelect={() => shortcutsDialogOpen$.set(true)}>
+                      Keyboard shortcuts
+                    </DropdownMenuItem>
                   )}
                 </Fragment>
               ))}

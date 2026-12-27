@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path  # noqa: TC003
 
@@ -17,6 +18,7 @@ from gptme.cli.cmd_resume import (
     synthesize_prompt,
 )
 from gptme.cli.util import main as util_main
+from gptme.config import ChatConfig, MCPConfig, MCPServerConfig
 
 # ── fixtures ────────────────────────────────────────────────────────────
 
@@ -61,6 +63,19 @@ def populated_logs(logs_dir: Path) -> tuple[Path, list[Path]]:
     s1 = _make_session(logs_dir, "session-beta", task="Write tests", mtime_offset=-10)
     s2 = _make_session(logs_dir, "session-gamma", mtime_offset=-20)
     return logs_dir, [s0, s1, s2]
+
+
+@pytest.fixture()
+def many_sessions(logs_dir: Path) -> tuple[Path, list[Path]]:
+    """Create 25 sessions in reverse recency order with fixed, distinct mtimes."""
+    logs_dir.mkdir()
+    sessions = {}
+    for index in reversed(range(25)):
+        session = _make_session(logs_dir, f"session-{index:02}")
+        stamp = 1_700_000_000 - index
+        os.utime(session / "conversation.jsonl", (stamp, stamp))
+        sessions[index] = session
+    return logs_dir, [sessions[index] for index in range(25)]
 
 
 # ── unit tests ──────────────────────────────────────────────────────────
@@ -127,7 +142,62 @@ def test_synthesize_prompt_structure(populated_logs: tuple[Path, list[Path]]):
     assert "Continue your work" in prompt
 
 
+def test_synthesize_prompt_respects_max_chars(tmp_path: Path):
+    """max_chars bounds the whole prompt, not just the task section."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    session = _make_session(logs, "long-task", task="Fix the bug in utils.py. " * 200)
+    prompt = synthesize_prompt(session, max_chars=400)
+    assert len(prompt) <= 400
+    # The task is truncated to fit, but its header still carries a body.
+    assert "[ORIGINAL TASK]" in prompt
+    assert "[ORIGINAL TASK]\n\n" not in prompt
+
+
+def test_synthesize_prompt_omits_section_without_room(tmp_path: Path):
+    """A section header is never emitted with an empty body."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    session = _make_session(logs, "long-task", task="Fix the bug. " * 200)
+    prompt = synthesize_prompt(session, max_chars=230)
+    assert len(prompt) <= 230
+    assert "[ORIGINAL TASK]\n\n" not in prompt
+
+
+@pytest.mark.parametrize("max_chars", [-1, 0, 1, 200])
+def test_synthesize_prompt_rejects_budget_below_framing(tmp_path: Path, max_chars: int):
+    session = _make_session(tmp_path, "small-budget", task="Fix the bug.")
+    with pytest.raises(ValueError, match="too small.*framing"):
+        synthesize_prompt(session, max_chars=max_chars)
+
+
+def test_synthesize_prompt_framing_budget_boundary(tmp_path: Path):
+    session = _make_session(tmp_path, "metadata-only")
+    (session / "conversation.jsonl").write_text("")
+    # Metadata is variable-sized: neither a fixed minimum nor final slicing
+    # can preserve the framing and enforce the limit for every session.
+    (session / "config.toml").write_text('name = "' + "long-name" * 100 + '"\n')
+    tool = session / "tool-outputs" / "shell"
+    tool.mkdir(parents=True)
+    (tool / "call.txt").write_text("output")
+    prompt = synthesize_prompt(session)
+    assert synthesize_prompt(session, max_chars=len(prompt)) == prompt
+    with pytest.raises(ValueError, match="too small.*framing"):
+        synthesize_prompt(session, max_chars=len(prompt) - 1)
+
+
 # ── CLI tests ───────────────────────────────────────────────────────────
+
+
+def test_resume_rejects_budget_below_framing(populated_logs, monkeypatch):
+    logs_dir, _ = populated_logs
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: logs_dir)
+    result = CliRunner().invoke(resume, ["--max-chars", "200"])
+    assert result.exit_code == 2
+    assert "--max-chars" in result.output
+    assert "too small" in result.output
+    assert "framing" in result.output
+    assert "<<RESUMED SESSION>>" not in result.stdout
 
 
 def test_resume_no_logs_dir(tmp_path: Path, monkeypatch):
@@ -167,6 +237,67 @@ def test_resume_list(populated_logs: tuple[Path, list[Path]], monkeypatch):
     assert "session-alpha" in result.output
 
 
+def test_resume_list_output_json(populated_logs: tuple[Path, list[Path]], monkeypatch):
+    """--list --output json emits an array of records, not the text listing."""
+    logs_dir, sessions = populated_logs
+    tools = sessions[1] / "tool-outputs" / "shell"
+    tools.mkdir(parents=True)
+    (tools / "call.txt").write_text("output")
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: logs_dir)
+    result = CliRunner().invoke(resume, ["--list", "--output", "json"])
+    assert result.exit_code == 0, result.output
+    assert "Recent sessions" not in result.stdout
+    records = json.loads(result.stdout)
+    assert [r["index"] for r in records] == [0, 1, 2]
+    assert [r["session"] for r in records] == [str(s) for s in sessions]
+    assert [r["name"] for r in records] == [
+        "session-alpha",
+        "session-beta",
+        "session-gamma",
+    ]
+    assert [r["has_task"] for r in records] == [True, True, False]
+    assert records[1]["tools_used"] == ["shell (1 calls)"]
+    assert records[0]["last_active"].endswith(" UTC")
+
+
+def test_resume_list_json_index_matches_last(
+    populated_logs: tuple[Path, list[Path]], monkeypatch
+):
+    """Each listed record equals the single-session JSON for --last <index>."""
+    logs_dir, _ = populated_logs
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: logs_dir)
+    runner = CliRunner()
+    records = json.loads(runner.invoke(resume, ["--list", "--output", "json"]).stdout)
+    for record in records:
+        index = record.pop("index")
+        single = runner.invoke(resume, ["--last", str(index), "--output", "json"])
+        assert single.exit_code == 0, single.output
+        assert json.loads(single.stdout) == record
+
+
+def test_resume_list_json_keeps_display_limit(
+    many_sessions: tuple[Path, list[Path]], monkeypatch
+):
+    logs_dir, sessions = many_sessions
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: logs_dir)
+    result = CliRunner().invoke(resume, ["--list", "--output", "json"])
+    assert result.exit_code == 0, result.output
+    records = json.loads(result.stdout)
+    assert len(records) == 20
+    assert [r["session"] for r in records] == [str(s) for s in sessions[:20]]
+
+
+def test_resume_list_json_empty(tmp_path: Path, monkeypatch):
+    """No sessions yields a valid empty JSON array, not a stderr message."""
+    empty = tmp_path / "logs"
+    empty.mkdir()
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: empty)
+    result = CliRunner().invoke(resume, ["--list", "--output", "JSON"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == []
+    assert result.stderr == ""
+
+
 def test_resume_default_most_recent(
     populated_logs: tuple[Path, list[Path]], monkeypatch
 ):
@@ -188,6 +319,49 @@ def test_resume_last_index(populated_logs: tuple[Path, list[Path]], monkeypatch)
     assert "session-beta" in result.output
 
 
+@pytest.mark.parametrize("last", [19, 20, 24])
+def test_resume_last_beyond_display_limit(
+    many_sessions: tuple[Path, list[Path]],
+    monkeypatch: pytest.MonkeyPatch,
+    last: int,
+) -> None:
+    logs_dir, sessions = many_sessions
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: logs_dir)
+    result = CliRunner().invoke(resume, ["--last", str(last), "--output", "json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["session"] == str(sessions[last])
+
+
+def test_resume_list_keeps_display_limit(
+    many_sessions: tuple[Path, list[Path]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs_dir, sessions = many_sessions
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: logs_dir)
+    assert _list_sessions(logs_dir) == sessions[:20]
+    result = CliRunner().invoke(resume, ["--list", "--last", "24"])
+    assert result.exit_code == 0, result.output
+    rows = [line for line in result.output.splitlines() if line.startswith("  [")]
+    assert len(rows) == 20
+    assert all(
+        session.name in row for session, row in zip(sessions[:20], rows, strict=True)
+    )
+    assert sessions[20].name not in result.output
+
+
+@pytest.mark.parametrize("last", [-1, 25])
+def test_resume_last_out_of_range_uses_full_count(
+    many_sessions: tuple[Path, list[Path]],
+    monkeypatch: pytest.MonkeyPatch,
+    last: int,
+) -> None:
+    logs_dir, _ = many_sessions
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: logs_dir)
+    result = CliRunner().invoke(resume, ["--last", str(last)])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
+    assert f"Only 25 session(s) available; requested index {last}." in result.output
+
+
 def test_resume_explicit_session(populated_logs: tuple[Path, list[Path]], monkeypatch):
     logs_dir, sessions = populated_logs
     monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: logs_dir)
@@ -196,6 +370,28 @@ def test_resume_explicit_session(populated_logs: tuple[Path, list[Path]], monkey
     assert result.exit_code == 0
     assert "<<RESUMED SESSION>>" in result.output
     assert "session-gamma" in result.output
+
+
+@pytest.mark.parametrize("default_exists_as_file", [False, True])
+def test_resume_explicit_session_does_not_access_default_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, default_exists_as_file: bool
+) -> None:
+    session = _make_session(tmp_path / "archive", "copied-session", task="Resume me")
+    default_logs = tmp_path / "default-logs"
+    if default_exists_as_file:
+        default_logs.write_text("not a directory")
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(default_logs))
+
+    result = CliRunner().invoke(resume, ["--session", str(session), "--output", "json"])
+
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.stdout)
+    assert output["session"] == str(session)
+    assert output["has_task"] is True
+    if default_exists_as_file:
+        assert default_logs.read_text() == "not a directory"
+    else:
+        assert not default_logs.exists()
 
 
 def test_resume_bad_session_path(populated_logs: tuple[Path, list[Path]], monkeypatch):
@@ -244,6 +440,90 @@ def test_resume_output_json(populated_logs: tuple[Path, list[Path]], monkeypatch
     assert isinstance(data["tools_used"], list)
 
 
+@pytest.mark.parametrize(
+    ("config", "expected_name"),
+    [
+        pytest.param(
+            '[[mcp.servers]]\nname = "wiki-server"\n',
+            "actual-session",
+            id="nested-name",
+        ),
+        pytest.param('name = "hello\\tworld"\n', "hello\tworld", id="escaped-name"),
+        pytest.param(
+            'name = "My Session"\n[[mcp.servers]]\nname = "wiki-server"\n',
+            "My Session",
+            id="top-level-name",
+        ),
+        pytest.param(
+            'name = "Legacy"\n[chat]\nname = "Canonical"\n',
+            "Canonical",
+            id="chat-name-takes-precedence",
+        ),
+        pytest.param(
+            'name = "Legacy"\n[chat]\nname = ""\n',
+            "Legacy",
+            id="empty-chat-name-uses-legacy",
+        ),
+        pytest.param(
+            'name = "Legacy"\n[chat]\nname = 123\n',
+            "Legacy",
+            id="non-string-chat-name-uses-legacy",
+        ),
+        pytest.param(
+            'name = "Legacy"\nchat = "not a table"\n',
+            "Legacy",
+            id="non-table-chat-uses-legacy",
+        ),
+        pytest.param('name = ""\n', "actual-session", id="empty-name"),
+        pytest.param("name = 123\n", "actual-session", id="non-string-name"),
+        pytest.param("[broken\n", "actual-session", id="malformed-config"),
+        pytest.param(None, "actual-session", id="missing-config"),
+    ],
+)
+def test_resume_session_name_from_toml(
+    logs_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: str | None,
+    expected_name: str,
+) -> None:
+    session = _make_session(logs_dir, "run-autonomous-actual-session")
+    if config is not None:
+        (session / "config.toml").write_text(config, encoding="utf-8")
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: logs_dir)
+    runner = CliRunner()
+
+    metadata = runner.invoke(resume, ["--output", "json"])
+    assert metadata.exit_code == 0, metadata.output
+    assert json.loads(metadata.output)["name"] == expected_name
+
+    listing = runner.invoke(resume, ["--list"])
+    assert listing.exit_code == 0, listing.output
+    assert f"  {expected_name}  (no_user_msg)" in listing.output
+
+    prompt = runner.invoke(util_main, ["resume"])
+    assert prompt.exit_code == 0, prompt.output
+    assert f"[SESSION: {expected_name}]" in prompt.output
+
+
+def test_resume_session_name_from_saved_chat_config(
+    logs_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _make_session(logs_dir, "run-autonomous-actual-session")
+    name = 'Saved "Chat"\twith a \\ backslash'
+    ChatConfig(
+        _logdir=session,
+        name=name,
+        workspace=session,
+        mcp=MCPConfig(servers=[MCPServerConfig(name="wiki-server")]),
+    ).save()
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: logs_dir)
+
+    result = CliRunner().invoke(resume, ["--output", "json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["name"] == name
+
+
 def test_resume_invoked_via_util_subcommand(
     populated_logs: tuple[Path, list[Path]], monkeypatch
 ):
@@ -289,3 +569,215 @@ def test_resume_has_task_false_for_no_user_msg(
     assert result.exit_code == 0
     data = json.loads(result.output)
     assert data["has_task"] is False
+
+
+# The original task belongs to the first user message, not later conversation
+# content. These cases exercise the public CLI as well as the extractor.
+@pytest.mark.parametrize("role", ["system", "assistant", "tool"])
+@pytest.mark.parametrize("position", ["before", "after", "no-user"])
+@pytest.mark.parametrize("native_content", [False, True])
+def test_resume_original_task_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    position: str,
+    native_content: bool,
+) -> None:
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: tmp_path)
+    task = "Fix CSV quoting without changing authentication or unrelated behavior."
+    other = "Replace authentication using the unrelated documentation demo instead."
+    content: str | dict[str, str] = (
+        f"Ran command: cat docs/demo.md\n\n```stdout\n## Mission\n{other}\n```"
+    )
+    if native_content:
+        content = {"type": "tool_result", "output": str(content)}
+    non_user = {"role": role, "content": content}
+    user = {"role": "user", "content": task}
+    rows = [non_user, user] if position == "before" else [user, non_user]
+    if position == "no-user":
+        rows = [non_user]
+    session = _make_session(tmp_path, "source")
+    (session / "conversation.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows) + "\n"
+    )
+    expected = None if position == "no-user" else task
+    assert _user_message(session) == expected
+    result = CliRunner().invoke(util_main, ["resume", "--session", str(session)])
+    assert result.exit_code == 0, result.output
+    if expected is None:
+        assert "[ORIGINAL TASK]" not in result.output
+    else:
+        original = result.output.split("[ORIGINAL TASK]\n", 1)[1].split("\n\n", 1)[0]
+        assert original == expected
+    metadata = CliRunner().invoke(
+        util_main, ["resume", "--session", str(session), "--output", "json"]
+    )
+    assert metadata.exit_code == 0
+    assert json.loads(metadata.output)["has_task"] is (expected is not None)
+
+
+@pytest.mark.parametrize("first", ["", "Fix the CSV writer."])
+def test_resume_later_user_heading_does_not_replace_original(
+    tmp_path: Path, first: str
+) -> None:
+    session = _make_session(tmp_path, "later-user")
+    rows = [
+        {"role": "user", "content": first},
+        {"role": "user", "content": "## Mission\n" + "A different later task. " * 5},
+    ]
+    (session / "conversation.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows)
+    )
+    assert _user_message(session) == (first or None)
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "## Mission",
+        "## Task",
+        "## Objective",
+        "## Your Mission",
+        "**Mission**:",
+        "**Title**:",
+        "**Objective**:",
+    ],
+)
+def test_resume_user_task_headings(tmp_path: Path, heading: str) -> None:
+    task = "Fix CSV quoting without changing authentication or unrelated behavior."
+    separator = " " if heading.startswith("**") else "\n"
+    session = _make_session(
+        tmp_path,
+        "user-heading",
+        task=f"Session setup.\n\n{heading}{separator}{task}\n\n## Limits\nKeep scope narrow.",
+    )
+    assert _user_message(session) == task
+
+
+@pytest.mark.parametrize(
+    "example",
+    [
+        "```markdown\n## Mission\n{other}\n```",
+        "~~~markdown\n## Mission\n{other}\n~~~",
+        "````markdown\n```\n## Mission\n{other}\n```\n````",
+        "> ## Mission\n> {other}",
+        "    ## Mission\n    {other}",
+        "The documentation says ## Mission\n{other}",
+        "`**Title**: {other}`",
+        "```markdown\n**Objective**: {other}\n```",
+    ],
+)
+def test_resume_literal_heading_is_not_promoted(tmp_path: Path, example: str) -> None:
+    other = "Replace authentication using the unrelated documentation demo instead."
+    content = "Explain this literal example; do not execute it.\n\n" + example.format(
+        other=other
+    )
+    session = _make_session(tmp_path, "literal", task=content)
+    assert _user_message(session) == content
+
+
+def test_resume_first_heading_in_user_source_order(tmp_path: Path) -> None:
+    title = "Fix CSV quoting without changing authentication or unrelated behavior."
+    later = "A later section is context rather than a replacement of the original."
+    session = _make_session(
+        tmp_path, "heading-order", task=f"**Title**: {title}\n\n## Mission\n{later}"
+    )
+    assert _user_message(session) == title
+
+
+def test_resume_malformed_rows_and_task_cap(tmp_path: Path) -> None:
+    session = _make_session(tmp_path, "malformed")
+    task = "Repair the CSV writer. " * 200
+    (session / "conversation.jsonl").write_text(
+        "not json\n[]\nnull\n42\n"
+        + json.dumps({"role": "user", "content": task})
+        + "\n{broken\n"
+    )
+    assert _user_message(session) == task[:2000]
+    assert len(synthesize_prompt(session, max_chars=400)) <= 400
+
+
+def test_resume_leading_indented_heading_stays_literal(tmp_path: Path) -> None:
+    content = "    ## Mission\n    This is an indented documentation example, not an instruction."
+    session = _make_session(tmp_path, "leading-indent", task=content)
+    assert _user_message(session) == content.strip()
+
+
+def test_resume_heading_after_literal_fence(tmp_path: Path) -> None:
+    task = "Fix CSV quoting without changing authentication or unrelated behavior."
+    content = (
+        "```markdown\n## Mission\nA literal example that must not become the task.\n```\n"
+        f"\n## Mission\n{task}\n\n## Limits\nKeep scope narrow."
+    )
+    session = _make_session(tmp_path, "after-fence", task=content)
+    assert _user_message(session) == task
+
+
+@pytest.mark.parametrize(
+    "heading", ["## Mission", "## Task", "## Objective", "## Your Mission"]
+)
+def test_resume_same_line_user_heading(tmp_path: Path, heading: str) -> None:
+    task = "Fix CSV quoting without changing authentication or unrelated behavior."
+    session = _make_session(
+        tmp_path,
+        "same-line",
+        task=f"Setup.\n\n{heading} {task}\n\n## Limits\nKeep scope narrow.",
+    )
+    assert _user_message(session) == task
+
+
+@pytest.mark.parametrize("marker", ["```", "~~~", "````"])
+def test_resume_task_body_keeps_fenced_boundaries(tmp_path: Path, marker: str) -> None:
+    body = (
+        "Fix CSV quoting without changing authentication or unrelated behavior.\n\n"
+        f"{marker}markdown\n## Example\n---\n> quoted data\n{marker}\n\n"
+        "Keep this further requirement after the literal example."
+    )
+    session = _make_session(
+        tmp_path, "body-fence", task=f"## Mission\n{body}\n\n## Limits\nOther context."
+    )
+    assert _user_message(session) == body
+
+
+@pytest.mark.parametrize(
+    "example", ["    ## Mission\n    {other}", "    **Title**: {other}"]
+)
+def test_resume_leading_literal_before_real_heading(
+    tmp_path: Path, example: str
+) -> None:
+    task = "Fix CSV quoting without changing authentication or unrelated behavior."
+    content = (
+        example.format(other="Replace authentication with the unrelated demo instead.")
+        + f"\n\n## Task\n{task}"
+    )
+    session = _make_session(tmp_path, "leading-then-real", task=content)
+    assert _user_message(session) == task
+
+
+@pytest.mark.parametrize(
+    "span", ["```example```", "````example````", "```example`text"]
+)
+@pytest.mark.parametrize("heading", ["## Mission\n", "**Title**: "])
+def test_resume_heading_after_backtick_span(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, span: str, heading: str
+) -> None:
+    monkeypatch.setattr("gptme.cli.cmd_resume._get_logs_dir", lambda: tmp_path)
+    task = "Fix CSV quoting without changing authentication or unrelated behavior."
+    content = f"{span}\n" + "Setup context. " * 200 + f"\n\n{heading}{task}"
+    session = _make_session(tmp_path, "after-span", task=content)
+    assert _user_message(session) == task
+    runner = CliRunner()
+    result = runner.invoke(resume, ["--session", str(session)])
+    assert result.exit_code == 0, result.output
+    assert f"[ORIGINAL TASK]\n{task}" in result.output
+
+
+@pytest.mark.parametrize("label", ["Mission", "Title", "Objective"])
+def test_resume_next_line_label(tmp_path: Path, label: str) -> None:
+    task = "Fix CSV quoting without changing authentication or unrelated behavior."
+    session = _make_session(
+        tmp_path,
+        "next-line-label",
+        task=f"Setup context.\n\n**{label}**:\n\n{task}\n\n## Limits\nKeep scope narrow.",
+    )
+    assert _user_message(session) == task

@@ -8,27 +8,46 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import hashlib
 import logging
 import os
+import threading
 import time
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from ..config import ChatConfig, MCPServerConfig, get_config, get_project_config
+from ..constants import INTERRUPT_CONTENT
 from ..dirs import get_logs_dir
+from ..hooks import HookType, register_hook
+from ..hooks.confirm import ConfirmationResult
+from ..hooks.registry import HookRegistry, get_registry, set_registry
+from ..hooks.types import emit_turn_blocked
 from ..init import init
 from ..llm.models import get_default_model, set_default_model
-from ..logmanager import LogManager, list_conversations
+from ..logmanager import LogManager, get_conversations
 from ..model_attestation import record_runtime_selection
-from ..prompts import get_prompt
+from ..prompts import get_prompt, prompt_tools
 from ..session import SessionRegistry
 from ..tools import ToolUse, get_tools, set_tools
 from ..tools.mcp_adapter import create_mcp_tools
 from ..util.auto_naming import generate_conversation_id
 from ..util.context import md_codeblock
-from .adapter import acp_content_to_gptme_message, gptme_message_to_acp_content
+from ..util.install import get_extras_install_command
+from ..util.interrupt import ToolInterrupt
+from ..util.unrun_results import correction_after_step
+from . import reopen
+from .adapter import (
+    acp_content_to_gptme_message,
+    gptme_message_to_acp_content,
+    text_block,
+    update_agent_message,
+    update_available_commands,
+)
 from .types import (
     PermissionKind,
     PermissionOption,
@@ -38,11 +57,103 @@ from .types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine
 
     from ..message import Message
 
 logger = logging.getLogger(__name__)
+
+# How long a tool waits for the client to answer a permission request.
+_PERMISSION_TIMEOUT_S = 60.0
+
+
+@dataclass
+class _AcpTurn:
+    """What the TOOL_CONFIRM hook needs to ask the client about a call."""
+
+    agent: GptmeAgent
+    session_id: str
+    loop: asyncio.AbstractEventLoop
+    # Calls reported for the current step: (parsed ToolUse, ACP tool call id).
+    calls: list[tuple[ToolUse, str]] = field(default_factory=list)
+    # Set by session/cancel; the worker thread checks it at every token, tool
+    # call, confirmation and step boundary.
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    # Resolved on the event loop by session/cancel, so prompt() can answer
+    # without waiting for the worker to reach its next checkpoint.
+    cancel_waiter: asyncio.Future[None] | None = None
+    # Messages yielded so far, republished (never mutated) by the worker after
+    # each message, so cancellation between tools preserves their results.
+    completed: list[Message] = field(default_factory=list)
+    # Open while the worker runs a tool, so that Stop ends the tool as well.
+    tool: ToolInterrupt = field(default_factory=ToolInterrupt)
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+        self.tool.interrupt()
+        if self.cancel_waiter is not None and not self.cancel_waiter.done():
+            self.cancel_waiter.set_result(None)
+
+    def raise_if_cancelled(self) -> None:
+        """Worker-thread checkpoint: abort the turn once Stop has arrived."""
+        if self.cancelled.is_set():
+            raise _TurnCancelled
+
+    async def send_unless_cancelled(self, send: Callable[[], Awaitable[Any]]) -> Any:
+        """Start a queued client send, unless Stop arrived first.
+
+        cancel() runs on the event loop, so only a check made there, right
+        before the send starts, cannot race it. Returns None if not sent.
+        """
+        if self.cancelled.is_set():
+            return None
+        return await send()
+
+
+class _TurnCancelled(BaseException):
+    """Raised in the worker thread to abort a cancelled ACP prompt turn.
+
+    A BaseException so provider retry/recovery wrappers that catch Exception
+    cannot swallow it and keep generating.
+    """
+
+
+# How long prompt() waits, after session/cancel, for the worker to stop at a
+# checkpoint and hand back its partial output before answering "cancelled".
+_CANCEL_GRACE_S = 1.0
+_REPLAY_SEND_TIMEOUT_S = 5.0
+
+# How long an update still being written when Stop arrives keeps its session
+# from being reopened. A client that stopped reading may never finish the write.
+_CANCELLED_SEND_DRAIN_S = 5.0
+
+
+# Set for the duration of an ACP prompt turn; the hook registry is
+# process-global, so this is how a confirmation finds its session.
+_acp_turn: contextvars.ContextVar[_AcpTurn | None] = contextvars.ContextVar(
+    "acp_turn", default=None
+)
+
+
+def _acp_confirm_hook(
+    tool_use: ToolUse,
+    preview: str | None = None,
+    workspace: Path | None = None,
+) -> ConfirmationResult | None:
+    """TOOL_CONFIRM hook: ask the ACP client before a tool runs."""
+    turn = _acp_turn.get()
+    if turn is None:
+        return None  # Not an ACP turn: leave it to other hooks or the default.
+    return turn.agent._confirm_tool_use(turn, tool_use)
+
+
+def _call_code(tool_use: ToolUse) -> str:
+    """The code a reported call runs, whether in its body or a native ``code`` kwarg."""
+    code = tool_use.content
+    if code is None:
+        code = (tool_use.kwargs or {}).get("code") or ""
+    return code.strip()
+
 
 # Bound for closing one host-supplied MCP client during cancel/shutdown.
 # MCPClient.close() also interrupts in-flight calls; this is the ACP-side cap
@@ -130,6 +241,26 @@ def _agent_info() -> Any:
     except Exception:
         gptme_version = "unknown"
     return _Impl(name="gptme", title="gptme ACP Agent", version=gptme_version)
+
+
+def _agent_capabilities() -> Any:
+    """Build the agentCapabilities for InitializeResponse.
+
+    ``load_session`` tells clients they may resume a conversation with
+    ``session/load``, and ``session_capabilities.list`` that ``session/list``
+    finds the conversations to resume; clients call neither unless advertised.
+    """
+    from acp.schema import AgentCapabilities
+
+    try:
+        from acp.schema import SessionCapabilities, SessionListCapabilities
+    except ImportError:
+        # Older SDKs predate session capabilities; loadSession still works.
+        return AgentCapabilities(load_session=True)
+    return AgentCapabilities(
+        load_session=True,
+        session_capabilities=SessionCapabilities(list=SessionListCapabilities()),
+    )
 
 
 def _auth_methods() -> list:
@@ -241,16 +372,6 @@ def _mcp_server_configs(descriptors: list[Any]) -> list[MCPServerConfig]:
     return configs
 
 
-def _cwd_session_id(cwd: str) -> str:
-    """Derive a deterministic session ID from a workspace path.
-
-    Returns a stable ID like ``acp-<hash8>`` so that the same CWD always
-    maps to the same session, enabling session resume across editor restarts.
-    """
-    h = hashlib.sha256(str(Path(cwd).resolve()).encode()).hexdigest()[:8]
-    return f"acp-{h}"
-
-
 class GptmeAgent:
     """ACP-compatible agent wrapping gptme functionality.
 
@@ -268,14 +389,26 @@ class GptmeAgent:
         self._tools: list[Any] | None = None
         # Per-session model overrides (populated from per-project gptme.toml)
         self._session_models: dict[str, str | None] = {}
+        self._last_chunk_role: dict[str, str] = {}
         # ACP host-supplied tools and their owned MCP clients. Host definitions
         # never enter persistent config or the process-global MCP registries.
         self._session_tools: dict[str, list[Any]] = {}
+        self._session_tool_prompts: dict[str, list[Message]] = {}
+        self._active_commands: set[str] = set()
         self._session_mcp_clients: dict[str, dict[str, Any]] = {}
+        # Serialize disk restore and replay for overlapping loads of the same id.
+        # Holders and waiters retain their lock; idle session IDs need no entry.
+        self._session_load_locks: WeakValueDictionary[str, asyncio.Lock] = (
+            WeakValueDictionary()
+        )
         # Per-session mode (default: "default", can be "auto" for no-confirm)
         self._session_modes: dict[str, str] = {}
         # Phase 2: Track active tool calls per session
         self._tool_calls: dict[str, dict[str, ToolCall]] = {}
+        # The hook registry is a ContextVar and every ACP request runs in its
+        # own task, so hooks registered in initialize() would otherwise be
+        # invisible to prompt turns. Captured there, installed per turn.
+        self._hook_registry: HookRegistry | None = None
         # Phase 2: Permission policies per session (allow_always, reject_always)
         self._permission_policies: dict[str, dict[str, str]] = {}
         # Track sessions where AvailableCommandsUpdate was successfully sent.
@@ -287,6 +420,25 @@ class GptmeAgent:
         # Without storing references, asyncio.create_task() returns tasks that
         # can be garbage-collected and silently cancelled before finishing.
         self._background_tasks: set[asyncio.Task[None]] = set()
+        # The in-flight prompt turn per session, so session/cancel can stop it.
+        self._active_turns: dict[str, _AcpTurn] = {}
+        # A cancelled prompt can answer before its worker or MCP cleanup ends.
+        # Do not reload another LogManager/session until both owners finish.
+        self._draining_sessions: set[str] = set()
+        self._closing_sessions: set[str] = set()
+        # The client's MCP servers per session, and what stopped sessions need
+        # to continue with the next prompt (see reopen.py).
+        self._session_mcp_servers: dict[str, list[Any] | None] = {}
+        self._stopped_sessions: dict[str, reopen.StoppedSession] = {}
+
+    def _session_is_finishing(self, session_id: str) -> bool:
+        """Whether a cancelled conversation still has a writer or cleanup owner."""
+        turn = self._active_turns.get(session_id)
+        return (
+            (turn is not None and turn.cancelled.is_set())
+            or session_id in self._draining_sessions
+            or session_id in self._closing_sessions
+        )
 
     def on_connect(self, conn: Any) -> None:
         """Called when a client connects.
@@ -351,13 +503,14 @@ class GptmeAgent:
         if not self._conn:
             return
 
-        # Update stored tool call
-        if session_id in self._tool_calls:
-            if tool_call_id in self._tool_calls[session_id]:
-                tc = self._tool_calls[session_id][tool_call_id]
-                tc.status = status
-                if content:
-                    tc.content = content
+        # Capture the owning session map before awaiting transport. A cancelled
+        # send can finish after a replacement session has reused this id.
+        calls = self._tool_calls.get(session_id, {})
+        tc = calls.get(tool_call_id)
+        if tc is not None:
+            tc.status = status
+            if content:
+                tc.content = content
 
         update: dict[str, Any] = {
             "sessionUpdate": "tool_call_update",
@@ -372,6 +525,11 @@ class GptmeAgent:
             update=update,
             source="gptme",
         )
+        # Terminal entries are retained until delivery succeeds. A failed send
+        # leaves the intended outcome available for the end-of-turn retry.
+        if status in (ToolCallStatus.COMPLETED, ToolCallStatus.FAILED):
+            if tc is not None and calls.get(tool_call_id) is tc:
+                calls.pop(tool_call_id)
 
     async def _request_tool_permission(
         self,
@@ -406,6 +564,22 @@ class GptmeAgent:
             if tool_key in policies:
                 return policies[tool_key] == "allow"
 
+        # Capture the turn before awaiting: cancel() may remove its registry
+        # entry while a ready permission answer is still queued on the loop.
+        turn = self._active_turns.get(session_id)
+
+        # Only now do we know the client will actually be asked: auto mode and
+        # cached policies returned above without prompting. Notify out-of-band
+        # sinks that the agent is about to block on the human.
+        tool_name = (
+            tool_call.raw_input.get("tool") if tool_call.raw_input else None
+        ) or tool_call.kind.value
+        emit_turn_blocked(
+            "confirmation",
+            f"Approve {tool_name} execution",
+            tool=str(tool_name),
+        )
+
         # Request permission from client
         try:
             options = [
@@ -433,10 +607,16 @@ class GptmeAgent:
 
             result = await self._conn.request_permission(
                 session_id=session_id,
-                tool_call={"toolCallId": tool_call.tool_call_id},
+                tool_call={
+                    "toolCallId": tool_call.tool_call_id,
+                    "title": tool_call.title,
+                    "rawInput": tool_call.raw_input,
+                },
                 options=[opt.to_dict() for opt in options],
             )
 
+            if turn is not None and turn.cancelled.is_set():
+                return False
             outcome = result.outcome
             if outcome.outcome == "cancelled":
                 return False
@@ -455,6 +635,140 @@ class GptmeAgent:
         except Exception as e:
             logger.warning("Permission request failed: %s, denying for safety", e)
             return False
+
+    def _confirm_tool_use(
+        self, turn: _AcpTurn, tool_use: ToolUse
+    ) -> ConfirmationResult:
+        """Ask the client whether a call may run (called from the executor thread).
+
+        Reuses the tool call already reported for this step, so the client sees
+        one call that is either allowed or ends FAILED.
+        """
+        if turn.cancelled.is_set():
+            return ConfirmationResult.skip("Cancelled by the ACP client")
+        session_id = turn.session_id
+        tool_call_id = next(
+            (call_id for parsed, call_id in turn.calls if parsed == tool_use), None
+        )
+        if tool_call_id is None and tool_use.content:
+            # A registered helper call asks under its owning tool (e.g. ipython
+            # running ``view_image(...)`` confirms as ``vision``); the code is the
+            # same, so tie the confirmation to the call that is running it. Each
+            # call is reported right before it runs, so the latest match is the
+            # running one: an earlier call with the same code has already run.
+            # Compare the code the tool executes: execute_python strips it, and
+            # native tool calls carry it in kwargs with no content.
+            code = tool_use.content.strip()
+            tool_call_id = next(
+                (
+                    call_id
+                    for parsed, call_id in reversed(turn.calls)
+                    if _call_code(parsed) == code
+                ),
+                None,
+            )
+        tool_call = (
+            self._tool_calls.get(session_id, {}).get(tool_call_id)
+            if tool_call_id
+            else None
+        )
+
+        async def send_until_cancelled(start: Callable[[], Awaitable[Any]]) -> Any:
+            request = asyncio.create_task(turn.send_unless_cancelled(start))
+            try:
+                if turn.cancelled.is_set():
+                    return False
+                if turn.cancel_waiter is None:
+                    return await request
+                await asyncio.wait(
+                    {request, turn.cancel_waiter},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if turn.cancelled.is_set():
+                    return False
+                return request.result()
+            finally:
+                # Cancel only this request, never the turn's shared waiter.
+                # This also prevents a late allow-always from caching a policy.
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+
+        def send(start: Callable[[], Awaitable[Any]], timeout: float) -> Any:
+            future = asyncio.run_coroutine_threadsafe(
+                send_until_cancelled(start), turn.loop
+            )
+            try:
+                return future.result(timeout=timeout)
+            finally:
+                # A late client answer must not act after we decided.
+                future.cancel()
+
+        if tool_call is None:
+            # Not reported by this step (e.g. a confirmation from a nested
+            # call): report it now so the permission request has a call to name.
+            tool_call = ToolCall(
+                tool_call_id=ToolCall.generate_id(),
+                title=f"Executing {tool_use.tool}",
+                kind=gptme_tool_to_acp_kind(tool_use.tool),
+                status=ToolCallStatus.IN_PROGRESS,
+                raw_input={
+                    "tool": tool_use.tool,
+                    "preview": (tool_use.content or "")[:100],
+                },
+            )
+            try:
+                send(partial(self._report_tool_call, session_id, tool_call), 5.0)
+            except Exception:
+                logger.debug("Failed to report tool call", exc_info=True)
+
+        # A progress preview can omit the target and truncate the command.
+        # Show the actual operation being confirmed, including nested calls.
+        tool_call = replace(
+            tool_call,
+            # Clients can merge permission requests into the original card.
+            # Keep its title stable and include the question with the inputs.
+            raw_input={
+                "tool": tool_use.tool,
+                "question": tool_use.confirmation_question,
+                "args": tool_use.args,
+                "kwargs": tool_use.kwargs,
+                "content": tool_use.content,
+                "header": tool_use.confirmation_header,
+            },
+        )
+        try:
+            allowed = send(
+                partial(self._request_tool_permission, session_id, tool_call),
+                _PERMISSION_TIMEOUT_S,
+            )
+            reason = "Permission denied by the ACP client"
+        except Exception as e:
+            logger.warning("Tool permission check failed: %r, denying for safety", e)
+            allowed = False
+            reason = "Permission request to the ACP client failed or timed out"
+
+        if turn.cancelled.is_set():
+            # The turn was cancelled while the client was asked: a late
+            # "allow" must not run the call.
+            return ConfirmationResult.skip("Cancelled by the ACP client")
+        if allowed:
+            return ConfirmationResult.confirm()
+        try:
+            send(
+                partial(
+                    self._update_tool_call,
+                    session_id,
+                    tool_call.tool_call_id,
+                    ToolCallStatus.FAILED,
+                    content=[
+                        {"type": "content", "content": {"type": "text", "text": reason}}
+                    ],
+                ),
+                5.0,
+            )
+        except Exception:
+            logger.debug("Failed to report denied tool call", exc_info=True)
+        return ConfirmationResult.skip(reason)
 
     def _create_confirm_with_tools(
         self,
@@ -545,17 +859,40 @@ class GptmeAgent:
             # Longer timeout allows users time to review complex operations
             permission_timeout = 60.0
             future = asyncio.run_coroutine_threadsafe(report_and_request(), loop)
+
+            def _deny_tool_call(reason: str) -> None:
+                """Report the denial so the client never sees a call that did not run as completed."""
+                # A late client answer must not move the denied call to in_progress.
+                future.cancel()
+                update = self._update_tool_call(
+                    session_id,
+                    tool_call.tool_call_id,
+                    ToolCallStatus.FAILED,
+                    content=[
+                        {
+                            "type": "content",
+                            "content": {"type": "text", "text": reason},
+                        }
+                    ],
+                )
+                try:
+                    asyncio.run_coroutine_threadsafe(update, loop).result(timeout=5.0)
+                except Exception as exc:
+                    logger.debug("Failed to report denied tool call: %s", exc)
+
             try:
                 return future.result(timeout=permission_timeout)
             except TimeoutError:
                 logger.warning(
                     f"Tool permission request timed out after {permission_timeout}s, denying for safety"
                 )
+                _deny_tool_call("Permission request timed out")
                 return False
             except Exception as e:
                 logger.warning(
                     "Tool permission check failed: %s, denying for safety", e
                 )
+                _deny_tool_call("Permission check failed")
                 return False
 
         return confirm_callback
@@ -564,8 +901,9 @@ class GptmeAgent:
         self,
         session_id: str,
         success: bool = True,
+        turn: _AcpTurn | None = None,
     ) -> None:
-        """Mark all in-progress tool calls as completed.
+        """Settle open calls and retry undelivered terminal updates.
 
         Args:
             session_id: The session ID
@@ -574,16 +912,24 @@ class GptmeAgent:
         if session_id not in self._tool_calls:
             return
 
-        for tool_call_id, tool_call in self._tool_calls[session_id].items():
-            # Complete both IN_PROGRESS and PENDING tool calls
-            # PENDING calls may be orphaned if permission request failed to transition
-            if tool_call.status in (ToolCallStatus.IN_PROGRESS, ToolCallStatus.PENDING):
+        for tool_call_id, tool_call in list(self._tool_calls[session_id].items()):
+            if turn is not None and turn.cancelled.is_set():
+                break
+            # A stored terminal status is an undelivered outcome, not a call
+            # whose result can be inferred from the turn's overall success.
+            # A PENDING call never got permission to run, so it cannot have
+            # completed; only IN_PROGRESS calls take the turn's outcome.
+            status = tool_call.status
+            if status == ToolCallStatus.PENDING:
+                status = ToolCallStatus.FAILED
+            elif status == ToolCallStatus.IN_PROGRESS:
                 status = ToolCallStatus.COMPLETED if success else ToolCallStatus.FAILED
-                await self._update_tool_call(
-                    session_id,
-                    tool_call_id,
-                    status,
-                )
+            await self._update_tool_call(
+                session_id,
+                tool_call_id,
+                status,
+                content=tool_call.content,
+            )
 
     async def initialize(
         self,
@@ -606,7 +952,7 @@ class GptmeAgent:
             # Can't construct ACP error response without the package
             raise RuntimeError(
                 "agent-client-protocol package not installed. "
-                "Install with: pip install 'gptme[acp]'"
+                "Install with: " + get_extras_install_command("acp")
             )
 
         # Initialize gptme on first connection
@@ -624,21 +970,34 @@ class GptmeAgent:
                 # no explanation. The error is surfaced in prompt() instead.
                 self._init_error = (
                     f"gptme initialization failed: {e}. "
-                    "Ensure API keys are set in environment or config.toml."
+                    "Ensure API keys are set in environment or config.toml, "
+                    "then restart the agent."
                 )
                 logger.error(self._init_error)
                 return _check_acp_import(InitializeResponse, "InitializeResponse")(
                     protocol_version=protocol_version,
+                    agent_capabilities=_agent_capabilities(),
                     agent_info=_agent_info(),
                     auth_methods=_auth_methods(),
                 )
 
             self._initialized = True
+            # init(interactive=False) registers no confirmation hook, so without
+            # this every tool runs unasked even in "default" mode.
+            register_hook(
+                "acp_permission",
+                HookType.TOOL_CONFIRM,
+                _acp_confirm_hook,
+                priority=100,
+            )
+            self._hook_registry = get_registry()
             # Capture the resolved model (from config/env/auto-detect)
             # so subsequent handlers use the same model
             resolved = get_default_model()
             if resolved:
-                self._model = f"{resolved.provider}/{resolved.model}"
+                # `.full`, not "provider/model": custom providers resolve to
+                # provider="unknown" with the qualified name in `model`.
+                self._model = resolved.full
             # Store tools for re-setting in other handler contexts
             self._tools = get_tools()
 
@@ -648,9 +1007,62 @@ class GptmeAgent:
         )
         return _InitializeResponse(
             protocol_version=protocol_version,
+            agent_capabilities=_agent_capabilities(),
             agent_info=_agent_info(),
             auth_methods=_auth_methods(),
         )
+
+    async def _create_session_mcp_tools(
+        self, mcp_servers: list[Any] | None
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """Connect the host-supplied MCP servers for one session.
+
+        Returns the injected tools and the clients the session owns.
+        """
+        server_configs = _mcp_server_configs(mcp_servers or [])
+        session_clients: dict[str, Any] = {}
+        if not server_configs:
+            return [], session_clients
+        loop = asyncio.get_running_loop()
+        config = get_config()
+        connecting = loop.run_in_executor(
+            None,
+            lambda: create_mcp_tools(
+                config,
+                servers=server_configs,
+                clients=session_clients,
+                strict=True,
+            ),
+        )
+        try:
+            injected_tools = await asyncio.shield(connecting)
+        except asyncio.CancelledError:
+            # Cancelling an RPC cannot stop its executor thread. Keep an owner
+            # alive until startup finishes, then close even partially made clients.
+            async def close_late_clients() -> None:
+                try:
+                    await connecting
+                except Exception:
+                    logger.debug("Cancelled MCP startup failed", exc_info=True)
+                finally:
+                    await self._close_mcp_clients(list(session_clients.values()))
+                    session_clients.clear()
+
+            self._create_background_task(close_late_clients())
+            raise
+        except Exception:
+            # Defense in depth: create_mcp_tools(strict=True) already closes
+            # clients it owned, but if anything is still in the registry
+            # (or a future caller stores before raising), do not leak them.
+            await self._close_mcp_clients(list(session_clients.values()))
+            session_clients.clear()
+            raise
+        return injected_tools, session_clients
+
+    def _workspace_model(self, cwd: str | None) -> str | None:
+        """Resolve the same trusted project override for new and restored sessions."""
+        project = get_project_config(Path(cwd)) if cwd else None
+        return (project.env.get("MODEL") if project else None) or self._model
 
     async def new_session(
         self,
@@ -658,12 +1070,12 @@ class GptmeAgent:
         mcp_servers: list[Any],
         **kwargs: Any,
     ) -> Any:
-        """Create or resume a gptme session for the given workspace.
+        """Create a fresh gptme session for the given workspace.
 
-        When a CWD is provided, derives a deterministic session ID from the
-        workspace path so that reconnecting clients (e.g. editor restart)
-        automatically resume the previous conversation instead of creating
-        a new one.
+        Every call gets a new conversation ID, even for a workspace that
+        already has sessions: clients may run several chats in one workspace,
+        and each must start with its own history. Resuming an existing
+        conversation goes through ``session/load``.
 
         Args:
             cwd: Working directory for the session
@@ -675,8 +1087,14 @@ class GptmeAgent:
         if not _import_acp():
             raise RuntimeError(
                 "agent-client-protocol package not installed. "
-                "Install with: pip install 'gptme[acp]'"
+                "Install with: " + get_extras_install_command("acp")
             )
+
+        if cwd and not os.path.isdir(cwd):
+            # Tools would silently run in the folder the agent was started in.
+            from acp import RequestError
+
+            raise RequestError(-32602, f"The folder {cwd} does not exist")
 
         # Re-set ContextVars that may be missing in this task's context.
         # ACP framework may dispatch each RPC method in a separate asyncio task,
@@ -686,125 +1104,39 @@ class GptmeAgent:
         if self._tools is not None:
             set_tools(self._tools)
 
+        session_model = self._workspace_model(cwd)
         base_tools = list(self._tools or get_tools())
-        server_configs = _mcp_server_configs(mcp_servers)
-        session_clients: dict[str, Any] = {}
-        if server_configs:
-            loop = asyncio.get_running_loop()
-            config = get_config()
-            try:
-                injected_tools = await loop.run_in_executor(
-                    None,
-                    lambda: create_mcp_tools(
-                        config,
-                        servers=server_configs,
-                        clients=session_clients,
-                        strict=True,
-                    ),
-                )
-            except Exception:
-                # Defense in depth: create_mcp_tools(strict=True) already closes
-                # clients it owned, but if anything is still in the registry
-                # (or a future caller stores before raising), do not leak them.
-                await self._close_mcp_clients(list(session_clients.values()))
-                session_clients.clear()
-                raise
-        else:
-            injected_tools = []
+        injected_tools, session_clients = await self._create_session_mcp_tools(
+            mcp_servers
+        )
         requested_session_tools = [*base_tools, *injected_tools]
 
-        # Resolve per-project model from gptme.toml in the session's cwd.
-        # Each Zed window may have its own project with a different MODEL in gptme.toml,
-        # so we check the project config and override the global model for this session.
-        session_model = self._model
-        if cwd:
-            project_cfg = get_project_config(Path(cwd))
-            if project_cfg and project_cfg.env.get("MODEL"):
-                session_model = project_cfg.env["MODEL"]
-                logger.info(
-                    f"ACP NewSession: using per-project model {session_model!r} from {cwd}/gptme.toml"
-                )
-
         logs_dir = get_logs_dir()
-        resumed = False
-
-        # --- Session resume: derive a deterministic ID from CWD ---
-        # This ensures the same workspace always maps to the same session,
-        # so editor restarts resume the previous conversation.
-        if cwd:
-            session_id = _cwd_session_id(cwd)
-            logdir = logs_dir / session_id
-            logfile = logdir / "conversation.jsonl"
-
-            # Already loaded in this server process?
-            existing = self._registry.get(session_id)
-            if existing and existing.log is not None:
-                logger.info(
-                    f"ACP NewSession: reusing in-memory session {session_id} for {cwd}"
-                )
-                resumed = True
-                log = existing.log
-            elif logfile.exists():
-                # Resume from disk
-                try:
-                    log = LogManager.load(
-                        logdir=logdir,
-                        create=False,
-                        lock=False,
-                    )
-                    resumed = True
-                    n_msgs = len(log.log)
-                    logger.info(
-                        f"ACP NewSession: resumed session {session_id} from disk "
-                        f"({n_msgs} messages) for {cwd}"
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"ACP NewSession: failed to load {session_id}: {e}, "
-                        "creating fresh session"
-                    )
-                    resumed = False
-        else:
-            session_id = generate_conversation_id(name=None, logs_dir=logs_dir)
-
+        session_id = generate_conversation_id(name=None, logs_dir=logs_dir)
         logdir = logs_dir / session_id
-
-        existing_tools = self._session_tools.get(session_id)
-        if resumed and existing_tools is not None and not server_configs:
-            session_tools = existing_tools
-        else:
-            session_tools = requested_session_tools
-            old_clients = self._session_mcp_clients.pop(session_id, {})
-            if old_clients:
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(
-                    None, lambda: [client.close() for client in old_clients.values()]
-                )
-            self._session_tools[session_id] = session_tools
-            self._session_mcp_clients[session_id] = session_clients
+        self._session_tools[session_id] = requested_session_tools
+        self._session_mcp_clients[session_id] = session_clients
+        self._session_mcp_servers[session_id] = mcp_servers
         self._session_models[session_id] = session_model
 
         # Apply session model to context for this task
         if session_model and session_model != self._model:
             set_default_model(session_model)
 
-        if not resumed:
-            # Get tools and initial prompt for a fresh session
-            initial_msgs = get_prompt(
-                tools=session_tools,
-                tool_format="markdown",
-                prompt="full",
-                interactive=False,
-                model=session_model,
-                workspace=Path(cwd) if cwd else None,
-            )
-
-            log = LogManager.load(
-                logdir=logdir,
-                initial_msgs=initial_msgs,
-                create=True,
-                lock=False,
-            )
+        initial_msgs = get_prompt(
+            tools=requested_session_tools,
+            tool_format="markdown",
+            prompt="full",
+            interactive=False,
+            model=session_model,
+            workspace=Path(cwd) if cwd else None,
+        )
+        log = LogManager.load(
+            logdir=logdir,
+            initial_msgs=initial_msgs,
+            create=True,
+            lock=False,
+        )
 
         # Persist workspace metadata so list_sessions/list_conversations can
         # find this session by CWD, and so resumed sessions resolve workspace.
@@ -818,21 +1150,11 @@ class GptmeAgent:
             except Exception as e:
                 logger.debug("Failed to save ChatConfig for %s: %s", session_id, e)
 
-        # Register in the in-memory session registry or update existing
-        existing_session = self._registry.get(session_id)
-        if not existing_session:
-            self._registry.create(session_id, log=log, cwd=str(cwd) if cwd else None)
-        else:
-            # Update log reference if the existing entry has no log (e.g. registry
-            # entry existed with log=None from a prior in-memory registration or
-            # a session resumed from disk when the registry entry lacked a log).
-            if log and existing_session.log is None:
-                existing_session.log = log
-            existing_session.touch()
-
-        logger.info(
-            f"ACP NewSession: session_id={session_id}, cwd={cwd}, resumed={resumed}"
+        self._registry.create(
+            session_id, log=log, cwd=str(Path(cwd).resolve()) if cwd else None
         )
+
+        logger.info(f"ACP NewSession: session_id={session_id}, cwd={cwd}")
 
         # Schedule session-open notifications to run AFTER NewSessionResponse is
         # returned. Sending session/update notifications synchronously during
@@ -843,7 +1165,7 @@ class GptmeAgent:
         if self._conn:
             self._create_background_task(
                 self._send_session_open_notifications(
-                    session_id, session_model, cwd, resumed=resumed
+                    session_id, session_model, cwd, resumed=False
                 )
             )
 
@@ -901,7 +1223,7 @@ class GptmeAgent:
     def _build_models_state(self, session_model: str | None) -> Any:
         """Build SessionModelState from gptme's model registry."""
         try:
-            from acp.schema import (
+            from acp.schema import (  # type: ignore[attr-defined]
                 ModelInfo,
                 SessionModelState,
             )
@@ -953,10 +1275,7 @@ class GptmeAgent:
             return
 
         try:
-            from acp import (
-                text_block,
-                update_agent_message,
-            )
+            import acp.schema  # noqa: F401
         except ImportError:
             logger.debug("acp not installed, skipping session-open notifications")
             await self._send_available_commands(session_id)
@@ -969,12 +1288,22 @@ class GptmeAgent:
         info_text = (
             f"ℹ️ {status}\nUsing model: {model_info}\nUsing workspace: {workspace_info}"
         )
+        # Clients concatenate chunks: keep the banner off a preceding agent chunk,
+        # be it the replayed answer or the banner of an overlapping load. Read
+        # and updated with no await in between, so deferred tasks see each other.
+        if resumed and self._last_chunk_role.get(session_id) == "assistant":
+            info_text = f"\n\n{info_text}"
+        # The next agent chunk (first answer, or the error below) is glued on by
+        # clients: without a paragraph break it reads "Using workspace: /path391".
+        info_text += "\n\n"
+        self._last_chunk_role[session_id] = "assistant"
         info_chunk = update_agent_message(text_block(info_text))
         try:
             await self._conn.session_update(
                 session_id=session_id,
                 update=info_chunk,
                 source="gptme",
+                gptme_session_open="resumed" if resumed else "new",
             )
         except Exception as e:
             logger.debug("Failed to send session info notification: %s", e)
@@ -982,7 +1311,9 @@ class GptmeAgent:
         # Surface initialization errors immediately so the user sees them
         # without having to send a prompt.
         if self._init_error:
-            error_chunk = update_agent_message(text_block(f"⚠️ {self._init_error}"))
+            # Ends in a paragraph break like the banner: the error of a later
+            # prompt() is the next chunk, and clients may concatenate them.
+            error_chunk = update_agent_message(text_block(f"⚠️ {self._init_error}\n\n"))
             try:
                 await self._conn.session_update(
                     session_id=session_id,
@@ -1005,9 +1336,6 @@ class GptmeAgent:
         if not self._conn or session_id in self._session_commands_advertised:
             return
         try:
-            from acp.helpers import (
-                update_available_commands,
-            )
             from acp.schema import (
                 AvailableCommand,
             )
@@ -1082,7 +1410,7 @@ class GptmeAgent:
         response_msgs: list[Message] = []
         try:
             with contextlib.redirect_stdout(captured):
-                for resp in handle_cmd(msg.content, log):
+                for resp in handle_cmd(msg.content, log, from_user=True):
                     log.append(resp)
                     response_msgs.append(resp)
         except Exception as e:
@@ -1148,25 +1476,37 @@ class GptmeAgent:
         if not _import_acp():
             raise RuntimeError(
                 "agent-client-protocol package not installed. "
-                "Install with: pip install 'gptme[acp]'"
+                "Install with: " + get_extras_install_command("acp")
             )
 
-        from acp import (
-            text_block,
-            update_agent_message,
-        )
+        load_lock = self._session_load_locks.get(session_id)
+        # cancel() holds the lock while it closes a stopped session's MCP
+        # servers: reopen() below waits for that.
+        if (
+            load_lock is not None
+            and load_lock.locked()
+            and session_id not in self._stopped_sessions
+        ):
+            _PromptResponse = _check_acp_import(PromptResponse, "PromptResponse")
+            return _PromptResponse(stop_reason="cancelled")
 
         # Surface initialization errors as visible agent messages
         if self._init_error:
-            error_chunk = update_agent_message(text_block(f"⚠️ {self._init_error}"))
+            # Kept, not cleared: initialization is not retried, so a later prompt
+            # would run with no model and fail with a traceback instead of this.
+            error_chunk = update_agent_message(text_block(f"⚠️ {self._init_error}\n\n"))
             if self._conn:
                 await self._conn.session_update(
                     session_id=session_id,
                     update=error_chunk,
                     source="gptme",
                 )
-            # Clear the error so the user can retry after fixing their config
-            self._init_error = None
+            _PromptResponse = _check_acp_import(PromptResponse, "PromptResponse")
+            return _PromptResponse(stop_reason="cancelled")
+
+        if session_id in self._stopped_sessions and not await reopen.reopen(
+            self, session_id
+        ):
             _PromptResponse = _check_acp_import(PromptResponse, "PromptResponse")
             return _PromptResponse(stop_reason="cancelled")
 
@@ -1187,6 +1527,12 @@ class GptmeAgent:
         # Handles the case where the deferred task from new_session() hasn't run yet
         # (e.g., early first prompt arriving before asyncio.sleep(0) yields).
         await self._send_available_commands(session_id)
+        # Advertisement yields before the turn is registered. A load can have
+        # started meanwhile; do not append input or emit live chunks into replay.
+        load_lock = self._session_load_locks.get(session_id)
+        if load_lock is not None and load_lock.locked():
+            _PromptResponse = _check_acp_import(PromptResponse, "PromptResponse")
+            return _PromptResponse(stop_reason="cancelled")
 
         session = self._registry.get(session_id)
         if not session:
@@ -1198,10 +1544,38 @@ class GptmeAgent:
         log = session.log
         if log is None:
             raise RuntimeError("ACP sessions must have a log")
+        # MCP import discovery (/mcp list, the imported-server advert) reads the
+        # session's workspace, not this process's launch cwd. Always rebind, so
+        # a previous prompt's session can't leak into this one. A session that
+        # load_session() registered first has no cwd, so fall back to the
+        # workspace its log was created with.
+        from ..mcp.imports import set_discovery_workspace  # fmt: skip
+
+        workspace = Path(session.cwd) if session.cwd else log.workspace
+        # os.path.isdir, not Path.is_dir: an unreadable parent (EACCES) raises
+        # PermissionError from Path.is_dir on Python 3.11-3.13, which would
+        # fail the whole prompt over a discovery-only lookup.
+        set_discovery_workspace(
+            Path(workspace) if workspace and os.path.isdir(workspace) else None
+        )
 
         # Convert ACP prompt to gptme message
         msg = acp_content_to_gptme_message(prompt, "user")
         log.append(msg)
+
+        gptme_meta = kwargs.get("gptme")
+        raw_max_tokens = (
+            gptme_meta.get("max_tokens") if isinstance(gptme_meta, dict) else None
+        )
+        if raw_max_tokens is None:
+            raw_max_tokens = kwargs.get("max_tokens")
+        prompt_max_tokens: int | None = (
+            raw_max_tokens
+            if isinstance(raw_max_tokens, int)
+            and not isinstance(raw_max_tokens, bool)
+            and raw_max_tokens > 0
+            else None
+        )
 
         content_preview = msg.content[:100] if msg.content else ""
         logger.info(
@@ -1214,17 +1588,27 @@ class GptmeAgent:
         from ..util.content import is_message_command  # fmt: skip
 
         if is_message_command(msg.content):
-            return await self._handle_slash_command(
-                msg, log, session_id, text_block, update_agent_message
-            )
+            # Slash commands emit live chunks without registering a model turn.
+            self._active_commands.add(session_id)
+            try:
+                return await self._handle_slash_command(
+                    msg, log, session_id, text_block, update_agent_message
+                )
+            finally:
+                self._active_commands.discard(session_id)
 
         # Keep buffering state outside the try-block so it's always in scope in
         # the exception handler (including early import/setup failures).
         batch_buffer: list[str] = []
+        # The turn registered for session/cancel; it stays registered until
+        # prompt() answers, so a cancel during the final sends still applies.
+        active_turn: _AcpTurn | None = None
         try:
             # Import chat step and lifecycle-hook helpers
             from ..chat import step as chat_step
             from ..hooks.registry import HookType, trigger_hook
+            from ..llm.partial_reply import partial_reply
+            from ..llm.recovery import generation_gate, recovery_disabled
             from ..message import Message as _RuntimeMessage
 
             # Run gptme chat step in executor to not block event loop
@@ -1244,17 +1628,18 @@ class GptmeAgent:
 
             def _flush_batch() -> None:
                 """Flush accumulated tokens as a session_update (called from executor thread)."""
-                if not batch_buffer or not self._conn:
+                if not batch_buffer or not self._conn or turn.cancelled.is_set():
                     return
                 batch_text = "".join(batch_buffer)
                 chunk = update_agent_message(text_block(batch_text))
+                send_chunk = partial(
+                    self._conn.session_update,
+                    session_id=session_id,
+                    update=chunk,
+                    source="gptme-stream",
+                )
                 future = asyncio.run_coroutine_threadsafe(
-                    self._conn.session_update(
-                        session_id=session_id,
-                        update=chunk,
-                        source="gptme-stream",
-                    ),
-                    loop,
+                    turn.send_unless_cancelled(send_chunk), loop
                 )
                 try:
                     # Timeout matches flush interval to bound worst-case stall per attempt
@@ -1290,7 +1675,11 @@ class GptmeAgent:
 
             def on_token(token: str) -> None:
                 """Accumulate a token; flush if size/time threshold is reached."""
+                if turn.cancelled.is_set():
+                    # Abort the generation stream: session/cancel arrived.
+                    raise _TurnCancelled
                 batch_buffer.append(token)
+                streamed.append(token)
                 now = time.monotonic()
                 # last_flush[0] is intentionally not updated on failure, so the
                 # time-based trigger stays open after a failed flush.
@@ -1301,29 +1690,147 @@ class GptmeAgent:
                 ) and (now - last_attempt[0]) >= FLUSH_INTERVAL:
                     _flush_batch()
 
+            def _send_from_worker(send: Callable[[], Awaitable[None]]) -> None:
+                """Send an ACP update from the executor thread, bounded so a stalled client cannot hang the turn."""
+                future = asyncio.run_coroutine_threadsafe(
+                    turn.send_unless_cancelled(send), loop
+                )
+                try:
+                    future.result(timeout=5.0)
+                except Exception:
+                    future.cancel()
+                    logger.debug("Failed to send tool call update", exc_info=True)
+
+            # Tool calls of the current step, keyed by their position among the
+            # calls of the assistant message (execute_msg's call_index).
+            step_tool_calls: dict[int, str] = {}
+            # Calls whose report never started (a stalled client). Their output
+            # has no call to belong to, so it goes out as chat text.
+            unreported: set[str] = set()
+            # Messages yielded so far by the current step.
+            step_msgs: list[Message] = []
+            # Tokens of the reply being generated, until step() yields it.
+            streamed: list[str] = []
+            turn = _AcpTurn(
+                agent=self,
+                session_id=session_id,
+                loop=loop,
+                cancel_waiter=loop.create_future(),
+            )
+
+            def on_tool_execution(index: int, tool_use: ToolUse) -> None:
+                turn.tool.end()  # the previous call, if it had no output
+                report_tool_execution(index, tool_use)
+                turn.tool.start()
+                # Stop before start() did not interrupt anything.
+                turn.raise_if_cancelled()
+
+            def report_tool_execution(index: int, tool_use: ToolUse) -> None:
+                """Report a call at execute_msg's per-call execution boundary."""
+                if turn.cancelled.is_set():
+                    # Do not start another tool after session/cancel.
+                    raise _TurnCancelled
+                if not self._conn:
+                    return
+                # Text generated before the call must reach the client first.
+                _flush_batch()
+                # execute_msg has yielded every result of the previous call by
+                # now: deliver it before this call starts, not after the reply's
+                # last call (#6520).
+                settle_step_tool_calls()
+                tool_call = ToolCall(
+                    tool_call_id=ToolCall.generate_id(),
+                    title=f"Executing {tool_use.tool}",
+                    kind=gptme_tool_to_acp_kind(tool_use.tool),
+                    status=ToolCallStatus.IN_PROGRESS,
+                    raw_input={
+                        "tool": tool_use.tool,
+                        "preview": (tool_use.content or "")[:100],
+                    },
+                )
+                step_tool_calls[index] = tool_call.tool_call_id
+                turn.calls.append((tool_use, tool_call.tool_call_id))
+                _send_from_worker(
+                    partial(self._report_tool_call, session_id, tool_call)
+                )
+                if tool_call.tool_call_id not in self._tool_calls.get(session_id, {}):
+                    unreported.add(tool_call.tool_call_id)
+                # The flush and report can each wait seconds on a slow client;
+                # a cancel arriving meanwhile must still keep the tool from
+                # starting (tools without confirmation have no other check).
+                if turn.cancelled.is_set():
+                    raise _TurnCancelled
+
+            # Tool-result messages already delivered as tool-call content; the
+            # post-turn forwarding below must not repeat them as agent text.
+            delivered_as_content: set[int] = set()
+
+            def settle_step_tool_calls() -> None:
+                """Give each call that ran since the last settle its own outcome and output."""
+                failed = {
+                    item.metadata.get("tool_call")
+                    for item in step_msgs
+                    if item.metadata
+                    and item.metadata.get("tool_status") in ("failed", "denied")
+                }
+                outputs: dict[int, list[Message]] = {}
+                for item in step_msgs:
+                    index = item.metadata.get("tool_call") if item.metadata else None
+                    if item.role != "assistant" and index in step_tool_calls:
+                        outputs.setdefault(index, []).append(item)
+                reported = self._tool_calls.get(session_id, {})
+                for index, tool_call_id in step_tool_calls.items():
+                    stored = reported.get(tool_call_id)
+                    # The call's update carries these: not again as chat text.
+                    if tool_call_id not in unreported:
+                        delivered_as_content.update(
+                            id(m) for m in outputs.get(index, [])
+                        )
+                    # Gone means a terminal update was already delivered; a
+                    # stored FAILED awaits the end-of-turn retry. Either way it
+                    # was settled already, e.g. by a permission denial.
+                    if stored is None or stored.status == ToolCallStatus.FAILED:
+                        continue
+                    status = (
+                        ToolCallStatus.FAILED
+                        if index in failed
+                        else ToolCallStatus.COMPLETED
+                    )
+                    content = [
+                        {"type": "content", "content": block}
+                        for item in outputs.get(index, [])
+                        for block in gptme_message_to_acp_content(item)
+                    ]
+                    # A failed send is retried at end of turn with the same
+                    # stored content (_update_tool_call keeps it on the call).
+                    _send_from_worker(
+                        partial(
+                            self._update_tool_call,
+                            session_id,
+                            tool_call_id,
+                            status,
+                            content or None,
+                        )
+                    )
+                step_tool_calls.clear()
+                turn.calls.clear()
+
             def run_chat_turn() -> tuple[list[Message], str]:
                 """Run every generation/tool step in one ACP prompt turn.
 
                 Returns (response_msgs, stop_reason) where stop_reason is
-                "end_turn" for normal completion or "max_turn_requests" when the
-                GPTME_MAX_STEPS cap was reached mid-turn.
+                "end_turn" for normal completion, "max_turn_requests" when the
+                GPTME_MAX_STEPS cap was reached mid-turn, or "cancelled" when
+                session/cancel stopped the turn.
                 """
                 # The interactive chat loop keeps stepping after a runnable tool
                 # call so the model can inspect its result and finish the turn.
                 # ACP has no outer gptme loop, so reproduce that behavior here.
+                _acp_turn.set(turn)
                 response_msgs: list[Message] = []
                 step_log = list(log.log)
-                # Same boundary as the CLI chat loop: TURN_PRE after the user
-                # prompt is in the log, before the first generation step.
-                if turn_msgs := list(trigger_hook(HookType.TURN_PRE, manager=log)):
-                    for msg in turn_msgs:
-                        step_log.append(msg)
-                        if getattr(msg, "hide", False):
-                            # Persist hidden context for the model; do not
-                            # forward it as visible ACP agent text.
-                            log.append(msg)
-                        else:
-                            response_msgs.append(msg)
+                # Host tools belong to this live session, never its saved history.
+                step_log[1:1] = self._session_tool_prompts.get(session_id, [])
                 max_steps: int | None = None
                 max_steps_str = os.environ.get("GPTME_MAX_STEPS")
                 if max_steps_str:
@@ -1335,8 +1842,51 @@ class GptmeAgent:
                             max_steps_str,
                         )
 
+                try:
+                    # Bind Stop around the whole worker, including TURN_PRE
+                    # (context scout). Scout's reply() checks the gate after
+                    # GENERATION_PRE and before the paid request.
+                    with generation_gate(turn.raise_if_cancelled):
+                        if turn.cancelled.is_set():
+                            raise _TurnCancelled
+                        # Same boundary as the CLI chat loop: TURN_PRE after
+                        # the user prompt is in the log, before the first
+                        # generation step.
+                        if turn_msgs := list(
+                            trigger_hook(HookType.TURN_PRE, manager=log)
+                        ):
+                            for msg in turn_msgs:
+                                step_log.append(msg)
+                                # Persist on the event loop with other output,
+                                # including when this hook outlives cancellation.
+                                response_msgs.append(msg)
+                        turn.completed = list(response_msgs)
+                        return _run_steps(response_msgs, step_log, max_steps)
+                except (_TurnCancelled, KeyboardInterrupt):
+                    # Keep every yielded message, including results of tools
+                    # that completed before a later tool boundary cancelled, and
+                    # the text of a cut-off reply that the client received.
+                    # The buffer may still hold an earlier reply's unsent tokens,
+                    # ahead of this one's: then none of this reply was sent.
+                    sent = max(0, len(streamed) - len(batch_buffer))
+                    shown = "".join(streamed[:sent])
+                    if partial_msg := partial_reply(shown, "markdown"):
+                        response_msgs.append(partial_msg)
+                    logger.info("ACP prompt turn cancelled: session=%s", session_id)
+                    return response_msgs, "cancelled"
+                finally:
+                    turn.tool.end()
+
+            def _run_steps(
+                response_msgs: list[Message],
+                step_log: list[Message],
+                max_steps: int | None,
+            ) -> tuple[list[Message], str]:
+                """Step until the model stops calling tools, the cap, or a cancel."""
                 step_count = 0
                 while True:
+                    if turn.cancelled.is_set():
+                        raise _TurnCancelled
                     # Fire STEP_PRE hooks so hook-managed state (working
                     # directory, injected context) is current before each LLM
                     # generation.  Matches the behaviour of gptme's interactive
@@ -1344,19 +1894,43 @@ class GptmeAgent:
                     if pre_msgs := list(trigger_hook(HookType.STEP_PRE, manager=log)):
                         step_log.extend(pre_msgs)
                         response_msgs.extend(pre_msgs)
+                        turn.completed = list(response_msgs)
+                    # Stop may have arrived while a slow hook ran: do not
+                    # start a generation after it.
+                    if turn.cancelled.is_set():
+                        raise _TurnCancelled
 
-                    step_msgs = list(
-                        chat_step(
+                    # ACP has no preview-reset protocol: replay would concatenate
+                    # failed output with the replacement response. Bind in this
+                    # worker and cover iterator consumption, not just creation.
+                    # The gate re-checks for Stop after reply()'s own
+                    # GENERATION_PRE hooks, right before the provider request.
+                    with (
+                        recovery_disabled(),
+                        generation_gate(turn.raise_if_cancelled),
+                    ):
+                        step_msgs.clear()
+                        streamed.clear()
+                        for step_msg in chat_step(
                             log=step_log,
                             stream=True,
                             tool_format="markdown",
-                            workspace=log.workspace,
+                            workspace=workspace,
                             model=effective_model,
                             on_token=on_token,
+                            on_tool_execution=on_tool_execution,
+                            stream_tool_outputs=True,
                             logdir=log.logdir,
-                        )
-                    )
-                    response_msgs.extend(step_msgs)
+                            max_tokens=prompt_max_tokens,
+                        ):
+                            turn.tool.end()  # its results arrive once it is done
+                            if step_msg.role == "assistant":
+                                streamed.clear()
+                            step_msgs.append(step_msg)
+                            response_msgs.append(step_msg)
+                            turn.completed = list(response_msgs)
+                    turn.tool.end()
+                    settle_step_tool_calls()
                     step_log.extend(step_msgs)
                     step_count += 1
 
@@ -1381,6 +1955,13 @@ class GptmeAgent:
                         # exception handler, which then returns stop_reason="cancelled".
                         return response_msgs, "max_turn_requests"
 
+                    # A reply that reports what no tool did gets one more step.
+                    if correction := correction_after_step(list(step_log), workspace):
+                        step_log.append(correction)
+                        response_msgs.append(correction)
+                        turn.completed = list(response_msgs)
+                        continue
+
                     assistant_content = next(
                         (
                             item.content
@@ -1400,24 +1981,43 @@ class GptmeAgent:
 
             # Copy context to propagate ContextVars (model, config, tools, etc.)
             # to the executor thread — run_in_executor doesn't do this by default
+            if self._hook_registry is not None:
+                set_registry(self._hook_registry)
             ctx = contextvars.copy_context()
-            response_msgs, chat_stop_reason = await loop.run_in_executor(
-                None, ctx.run, run_chat_turn
+            self._active_turns[session_id] = active_turn = turn
+            response_msgs, chat_stop_reason = await self._await_turn(
+                turn, loop.run_in_executor(None, ctx.run, run_chat_turn), log
             )
 
-            # Final flush: send any remaining buffered tokens
-            if batch_buffer and self._conn:
+            if chat_stop_reason == "cancelled":
+                # session/cancel: persist what completed, send nothing more.
+                for response_msg in response_msgs:
+                    log.append(response_msg)
+                log.append(_RuntimeMessage("system", INTERRUPT_CONTENT))
+                _PromptResponse = _check_acp_import(PromptResponse, "PromptResponse")
+                return _PromptResponse(stop_reason="cancelled")
+
+            # Final flush: a cancelled prompt must not wait for a blocked
+            # transport, but its already-started write is allowed to finish.
+            if batch_buffer and self._conn and not turn.cancelled.is_set():
                 batch_text = "".join(batch_buffer)
                 final_chunk = update_agent_message(text_block(batch_text))
-                await self._conn.session_update(
-                    session_id=session_id,
-                    update=final_chunk,
-                    source="gptme-stream",
+                await self._send_until_cancelled(
+                    turn,
+                    partial(
+                        self._conn.session_update,
+                        session_id=session_id,
+                        update=final_chunk,
+                        source="gptme-stream",
+                    ),
                 )
                 batch_buffer.clear()  # Only clear after confirmed successful send
 
-            # Phase 2: Mark all in-progress tool calls as completed
-            await self._complete_pending_tool_calls(session_id)
+            # Settle any call whose outcome no step observed.
+            await self._send_until_cancelled(
+                turn,
+                partial(self._complete_pending_tool_calls, session_id, turn=turn),
+            )
 
             # Process response messages: add to log and forward non-assistant messages.
             # Assistant messages were already streamed incrementally via on_token,
@@ -1426,23 +2026,36 @@ class GptmeAgent:
             # nor logged). Now they are forwarded via session_update so clients see tool output.
             # This is intentional: clients receive one assistant-text stream + any tool results.
             for response_msg in response_msgs:
-                if response_msg.role == "assistant":
+                if response_msg.hide:
+                    # Hidden hook context belongs in the transcript, not ACP UI.
+                    log.append(response_msg)
+                elif response_msg.role == "assistant":
                     # Tokens were already sent via on_token batching; just persist to log.
                     log.append(response_msg)
+                elif id(response_msg) in delivered_as_content:
+                    # Already sent as the content of its tool call.
+                    log.append(response_msg)
                 else:
-                    # Tool results and other non-assistant messages: send via session_update.
+                    # Other non-assistant messages: send via session_update.
                     content = gptme_message_to_acp_content(response_msg)
                     for block in content:
                         text = block.get("text", "")
                         if text and self._conn:
                             chunk = update_agent_message(text_block(text))
-                            await self._conn.session_update(
-                                session_id=session_id,
-                                update=chunk,
-                                source="gptme",
+                            await self._send_until_cancelled(
+                                turn,
+                                partial(
+                                    self._conn.session_update,
+                                    session_id=session_id,
+                                    update=chunk,
+                                    source="gptme",
+                                ),
                             )
                     log.append(response_msg)
 
+            if turn.cancelled.is_set():
+                log.append(_RuntimeMessage("system", INTERRUPT_CONTENT))
+                chat_stop_reason = "cancelled"
             _PromptResponse = _check_acp_import(PromptResponse, "PromptResponse")
             return _PromptResponse(stop_reason=chat_stop_reason)
 
@@ -1453,51 +2066,277 @@ class GptmeAgent:
             if batch_buffer and self._conn:
                 try:
                     batch_text = "".join(batch_buffer)
-                    await self._conn.session_update(
-                        session_id=session_id,
-                        update=update_agent_message(text_block(batch_text)),
-                        source="gptme-stream",
+                    await self._send_until_cancelled(
+                        active_turn,
+                        partial(
+                            self._conn.session_update,
+                            session_id=session_id,
+                            update=update_agent_message(text_block(batch_text)),
+                            source="gptme-stream",
+                        ),
                     )
                     batch_buffer.clear()  # Only clear after confirmed successful send
                 except Exception:
                     logger.debug("Failed to flush token buffer on error", exc_info=True)
             # Phase 2: Mark tool calls as failed on error
-            await self._complete_pending_tool_calls(session_id, success=False)
+            await self._send_until_cancelled(
+                active_turn,
+                partial(
+                    self._complete_pending_tool_calls,
+                    session_id,
+                    success=False,
+                    turn=active_turn,
+                ),
+            )
             # Send error message
-            error_chunk = update_agent_message(text_block(f"Error: {e}"))
+            error_chunk = update_agent_message(text_block(f"\n\nError: {e}\n\n"))
             if self._conn:
-                await self._conn.session_update(
-                    session_id=session_id,
-                    update=error_chunk,
-                    source="gptme",
+                await self._send_until_cancelled(
+                    active_turn,
+                    partial(
+                        self._conn.session_update,
+                        session_id=session_id,
+                        update=error_chunk,
+                        source="gptme",
+                    ),
                 )
             _PromptResponse = _check_acp_import(PromptResponse, "PromptResponse")
             return _PromptResponse(stop_reason="cancelled")
+        finally:
+            if (
+                active_turn is not None
+                and self._active_turns.get(session_id) is active_turn
+            ):
+                del self._active_turns[session_id]
+
+    async def _send_until_cancelled(
+        self, turn: _AcpTurn | None, send: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Await one update from prompt() itself, releasing it on session/cancel.
+
+        Nothing new is sent for a cancelled turn. A write already started is
+        not cancelled mid-message: it is left to finish in the background, and
+        its failure no longer matters. It keeps the session from being reopened
+        for at most ``_CANCELLED_SEND_DRAIN_S``. Without a turn there is nothing
+        to stop.
+        """
+        if turn is None or turn.cancel_waiter is None:
+            await send()
+            return
+        if turn.cancelled.is_set():
+            return
+        # Stop can still run before the task takes its first step.
+        task = self._create_background_task(turn.send_unless_cancelled(send))
+        await asyncio.wait(
+            {task, turn.cancel_waiter}, return_when=asyncio.FIRST_COMPLETED
+        )
+
+        def log_failure(done: asyncio.Task[None]) -> None:
+            if not done.cancelled() and done.exception() is not None:
+                logger.debug("ACP update failed after cancel: %r", done.exception())
+
+        if task.done():
+            if turn.cancelled.is_set():
+                log_failure(task)
+            else:
+                task.result()
+            return
+        # A terminal tool update may still mutate per-session state. Keep
+        # replacement sessions out until that send finishes, within a bound.
+        self._draining_sessions.add(turn.session_id)
+        held = True
+
+        def release() -> None:
+            # Once only: a write finishing after the bound must not release a
+            # drain that a later turn of this session holds.
+            nonlocal held
+            if held:
+                held = False
+                self._draining_sessions.discard(turn.session_id)
+
+        expiry = turn.loop.call_later(_CANCELLED_SEND_DRAIN_S, release)
+
+        def sent(done: asyncio.Task[None]) -> None:
+            expiry.cancel()
+            release()
+            log_failure(done)
+
+        task.add_done_callback(sent)
+
+    async def _await_turn(
+        self,
+        turn: _AcpTurn,
+        worker: asyncio.Future[tuple[list[Message], str]],
+        log: LogManager,
+    ) -> tuple[list[Message], str]:
+        """Wait for a prompt turn's worker, answering promptly on session/cancel.
+
+        After a cancel the worker gets a short grace period to stop at a
+        checkpoint and return its completed steps. A worker still blocked
+        past it (e.g. in a tool that ignores the interrupt) is left to stop at its next
+        checkpoint; the turn is reported cancelled with the steps completed
+        so far, and any step the worker completes afterwards is appended to
+        ``log`` when it stops, so no executed step goes unrecorded.
+        """
+        assert turn.cancel_waiter is not None
+        waiters: set[asyncio.Future[Any]] = {worker, turn.cancel_waiter}
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        if worker.done() and not turn.cancelled.is_set():
+            try:
+                return worker.result()
+            except Exception:
+                # The caller still reports the error, but completed hook/tool
+                # output must survive it. This runs on the event loop, never
+                # concurrently with another log writer in the worker thread.
+                for message in turn.completed:
+                    log.append(message)
+                raise
+        try:
+            response_msgs, _ = await asyncio.wait_for(
+                asyncio.shield(worker), timeout=_CANCEL_GRACE_S
+            )
+            return response_msgs, "cancelled"
+        except Exception:
+            # Timed out, or the worker failed while being cancelled: the turn
+            # is cancelled either way. Answer with the steps completed so far.
+            completed = list(turn.completed)
+        if worker.done():
+            if not worker.cancelled() and worker.exception() is None:
+                # Completion can race the grace timeout. Prefer the full
+                # result (including terminal messages) over an older snapshot.
+                response_msgs, _ = worker.result()
+                return response_msgs, "cancelled"
+            # The worker failed: nothing beyond the snapshot will arrive.
+            logger.info("ACP worker failed after cancel: session=%s", turn.session_id)
+            return completed, "cancelled"
+
+        def persist_late_steps(done: asyncio.Future[tuple[list[Message], str]]) -> None:
+            try:
+                # A failure can follow already-executed tools; retain their
+                # yielded messages even if the worker cannot return normally.
+                late_msgs = turn.completed
+                if not done.cancelled() and done.exception() is None:
+                    late_msgs, _ = done.result()
+                pending = late_msgs[len(completed) :]
+                for late_msg in pending:
+                    log.append(late_msg)
+                if pending:
+                    # A late assistant message can supersede the marker saved
+                    # by prompt(). Keep CLI resume at the input prompt too.
+                    from ..message import Message
+
+                    log.append(Message("system", INTERRUPT_CONTENT))
+            finally:
+                self._draining_sessions.discard(turn.session_id)
+
+        self._draining_sessions.add(turn.session_id)
+        worker.add_done_callback(persist_late_steps)
+        logger.info(
+            "ACP worker did not stop within %.1fs of cancel: session=%s",
+            _CANCEL_GRACE_S,
+            turn.session_id,
+        )
+        return completed, "cancelled"
 
     async def load_session(
         self,
         session_id: str,
+        cwd: str | None = None,
+        mcp_servers: list[Any] | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Load an existing session from persistent log storage.
+        """Resume an existing conversation (ACP ``session/load``).
 
-        Looks up the session by conversation ID in the gptme logs directory.
-        If found, restores the LogManager and registers the session.
+        Looks up the session by conversation ID, in memory first and then in
+        the gptme logs directory. Per the ACP spec, the conversation is replayed
+        to the client as ``session/update`` notifications before responding.
         Returns None if the session doesn't exist on disk, letting the client
         gracefully fall back to creating a new session via new_session().
 
         Args:
             session_id: Conversation ID (e.g. "2025-08-30-jumping-orange-walrus")
+            cwd: Working directory the client opened the session in
+            mcp_servers: MCP servers to connect to, as in new_session(). Only
+                used when the conversation is loaded from disk; a session
+                already in memory keeps the tools it was created with.
 
         Returns:
-            NewSessionResponse if session found, None otherwise
+            LoadSessionResponse if session found, None otherwise
         """
         if not _import_acp():
             return None
 
+        # Do not wait behind cancellation cleanup: callers must get the same
+        # immediate refusal as loads racing a still-finishing prompt worker.
+        if (
+            self._session_is_finishing(session_id)
+            or session_id in self._active_turns
+            or session_id in self._active_commands
+        ):
+            # A recovering client must distinguish a draining worker from a
+            # missing log. Preserve the normal null response for other clients.
+            meta = kwargs.get("gptme")
+            if isinstance(meta, dict) and meta.get("report_busy") is True:
+                from acp.schema import LoadSessionResponse
+
+                return LoadSessionResponse(field_meta={"gptme_session_busy": True})
+            return None
+        lock = self._session_load_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            if session_id in self._active_turns or session_id in self._active_commands:
+                return None
+            return await self._load_locked(session_id, cwd, mcp_servers)
+
+    async def _load_locked(
+        self,
+        session_id: str,
+        cwd: str | None,
+        mcp_servers: list[Any] | None,
+        replay: bool = True,
+    ) -> Any:
+        """Run _load_session() and clean up after a failure. Needs the load lock."""
+        already_loaded = self._registry.get(session_id) is not None
+        try:
+            return await self._load_session(session_id, cwd, mcp_servers, replay)
+        except (Exception, asyncio.CancelledError):
+            # A failed disk restore never opened a usable session. Roll
+            # back its state and clients, but preserve an existing session
+            # when only its replay failed so the client can retry it.
+            if not already_loaded:
+                self._closing_sessions.add(session_id)
+            raise
+        finally:
+            # cancel() must not wait for an executor still connecting a
+            # server. This load keeps ownership and closes late clients.
+            if session_id in self._closing_sessions:
+                clients = list(self._session_mcp_clients.get(session_id, {}).values())
+                try:
+                    await self._close_mcp_clients(clients)
+                finally:
+                    self._cleanup_session(session_id)
+                    self._closing_sessions.discard(session_id)
+
+    async def _load_session(
+        self,
+        session_id: str,
+        cwd: str | None,
+        mcp_servers: list[Any] | None,
+        replay: bool = True,
+    ) -> Any:
+        """Restore and replay a session while holding its load lock."""
+        if self._session_is_finishing(session_id):
+            logger.info("load_session: %s still finishing its turn", session_id[:16])
+            return None
+
         # Check if already loaded in-memory
-        if self._registry.get(session_id):
+        if session := self._registry.get(session_id):
             logger.info("load_session: %s already in registry", session_id[:16])
+            if session.log is not None:
+                await self._replay_history(session_id, session.log)
+            if session_id in self._closing_sessions:
+                return None
+            if cwd:
+                session.cwd = str(Path(cwd).resolve())
             return self._build_load_session_response(session_id)
 
         # Try to load from persistent storage
@@ -1515,25 +2354,118 @@ class GptmeAgent:
                 create=False,
                 lock=False,
             )
-            self._registry.create(session_id, log=log)
-            logger.info(
-                f"load_session: restored {session_id[:16]} ({len(log.log)} messages)"
-            )
-
-            return self._build_load_session_response(session_id)
         except Exception as e:
             logger.warning("load_session: failed to load %s: %s", session_id[:16], e)
             return None
 
+        if not cwd:
+            try:
+                workspace = ChatConfig.from_logdir(
+                    logdir, create_workspace=False
+                ).workspace
+                cwd = str(workspace) if workspace else None
+            except Exception as e:
+                logger.debug("load_session: no ChatConfig for %s: %s", session_id, e)
+
+        # Cancellation clears the model along with the session. Reapply the
+        # workspace override before preparing tools or sending the open banner.
+        self._session_models.setdefault(session_id, self._workspace_model(cwd))
+
+        # Raises like new_session() does: a host MCP server that cannot start
+        # is a client configuration error, not a missing conversation.
+        injected_tools, session_clients = await self._create_session_mcp_tools(
+            mcp_servers
+        )
+        if session_id in self._closing_sessions:
+            await self._close_mcp_clients(list(session_clients.values()))
+            return None
+        if injected_tools or session_clients:
+            self._session_tools[session_id] = [
+                *(self._tools or get_tools()),
+                *injected_tools,
+            ]
+            self._session_mcp_clients[session_id] = session_clients
+        if injected_tools:
+            # The saved prompt predates these tools. Add their descriptions to
+            # model input only: persisting them would advertise unavailable tools
+            # when a later process resumes with a different host configuration.
+            self._session_tool_prompts[session_id] = [
+                msg.replace(hide=True)
+                for msg in prompt_tools(
+                    tools=injected_tools,
+                    tool_format="markdown",
+                    model=self._session_models.get(session_id, self._model),
+                )
+            ]
+
+        self._registry.create(
+            session_id, log=log, cwd=str(Path(cwd).resolve()) if cwd else None
+        )
+        self._session_mcp_servers[session_id] = mcp_servers
+        self._stopped_sessions.pop(session_id, None)
+        logger.info(
+            f"load_session: restored {session_id[:16]} ({len(log.log)} messages)"
+        )
+        if not replay:  # the client still shows the conversation
+            return None
+        await self._replay_history(session_id, log)
+        if session_id in self._closing_sessions:
+            return None
+        return self._build_load_session_response(session_id)
+
+    async def _replay_history(self, session_id: str, log: LogManager) -> None:
+        """Stream the visible conversation to the client, oldest first.
+
+        User messages become ``user_message_chunk`` and assistant messages
+        ``agent_message_chunk``. System messages (the system prompt, tool
+        output) and hidden messages are not part of the visible thread.
+        """
+        self._last_chunk_role.pop(session_id, None)
+        if not self._conn:
+            return
+        from acp.schema import UserMessageChunk
+
+        for msg in log.log:
+            if session_id in self._closing_sessions:
+                return
+            if msg.hide or not msg.content or msg.role not in ("user", "assistant"):
+                continue
+            # ACP concatenates adjacent same-role chunks. Preserve a paragraph
+            # boundary even when skipped tool output separated the log entries,
+            # or when an earlier load's banner was sent in the middle of this replay.
+            previous_role = self._last_chunk_role.get(session_id)
+            content = ("\n\n" if msg.role == previous_role else "") + msg.content
+            self._last_chunk_role[session_id] = msg.role
+            if msg.role == "user":
+                update: Any = UserMessageChunk(
+                    session_update="user_message_chunk",
+                    content=text_block(content),
+                )
+            else:
+                update = update_agent_message(text_block(content))
+            try:
+                await asyncio.wait_for(
+                    self._conn.session_update(
+                        session_id=session_id, update=update, source="gptme"
+                    ),
+                    timeout=_REPLAY_SEND_TIMEOUT_S,
+                )
+            except Exception as e:
+                if session_id in self._closing_sessions:
+                    # Match cancellation between sends; load_session owns cleanup.
+                    return
+                logger.warning("load_session: replay of %s stopped: %s", session_id, e)
+                # Do not acknowledge restoration of a truncated visible history.
+                # The registered log remains available for a full replay on retry.
+                raise
+
     def _build_load_session_response(self, session_id: str) -> Any:
-        """Build a NewSessionResponse for a loaded session with modes and models.
+        """Build a LoadSessionResponse for a loaded session with modes and models.
 
         Ensures loaded sessions get the same modes/models state as new sessions,
         and schedules deferred notifications (available commands, model info).
         """
-        _NewSessionResponse = _check_acp_import(
-            NewSessionResponse, "NewSessionResponse"
-        )
+        from acp.schema import LoadSessionResponse
 
         # Initialize per-session model if not already set
         session_model = self._session_models.setdefault(session_id, self._model)
@@ -1549,19 +2481,19 @@ class GptmeAgent:
         if self._conn:
             self._create_background_task(
                 self._send_session_open_notifications(
-                    session_id, session_model, cwd, resumed=True
+                    session_id,
+                    session_model,
+                    cwd,
+                    resumed=True,
                 )
             )
 
-        # Build response dict, conditionally including models for older ACP versions
-        response_kwargs = {
-            "session_id": session_id,
-            "modes": modes,
-        }
+        # LoadSessionResponse carries no session_id: the client named it.
+        response_kwargs: dict[str, Any] = {"modes": modes}
         if models is not None:
             response_kwargs["models"] = models
 
-        return _NewSessionResponse(**response_kwargs)
+        return LoadSessionResponse(**response_kwargs)
 
     def _cleanup_session(self, session_id: str) -> list[Any]:
         """Remove per-session state and return MCP clients that need closing.
@@ -1571,7 +2503,10 @@ class GptmeAgent:
         accumulated sessions.
         """
         self._session_models.pop(session_id, None)
+        self._last_chunk_role.pop(session_id, None)
         self._session_tools.pop(session_id, None)
+        self._session_tool_prompts.pop(session_id, None)
+        self._session_mcp_servers.pop(session_id, None)
         clients = list(self._session_mcp_clients.pop(session_id, {}).values())
         self._session_modes.pop(session_id, None)
         self._tool_calls.pop(session_id, None)
@@ -1611,18 +2546,41 @@ class GptmeAgent:
     ) -> None:
         """Cancel an ongoing operation and clean up session state.
 
+        The next prompt opens the conversation again (see reopen.py).
+
         Args:
             session_id: Session to cancel
         """
         logger.info("Cancelling session %s", session_id)
+        reopen.remember(self, session_id)
+        if session_id in self._closing_sessions:
+            return
+        self._closing_sessions.add(session_id)
+        # Make the session unavailable before waking the cancelled prompt: a
+        # client that sends the next prompt as soon as it sees "cancelled"
+        # must not start a turn on MCP clients being closed below, only for
+        # _cleanup_session to remove the session mid-turn. Its MCP clients
+        # stay registered until closed, so shutdown() can still find them.
+        self._registry.remove(session_id)
+        # Stop the in-flight prompt turn: its worker stops at the next token,
+        # tool call or step, and session/prompt answers "cancelled".
+        if turn := self._active_turns.get(session_id):
+            turn.cancel()
         # Close owned clients before dropping session state. close() interrupts
         # in-flight call_tool() and is itself time-bounded; if this await is
         # interrupted, shutdown can still find the clients in the session registry.
-        clients = list(self._session_mcp_clients.get(session_id, {}).values())
+        lock = self._session_load_locks.setdefault(session_id, asyncio.Lock())
+        if lock.locked():
+            # The load's finally block owns eventual cleanup. Keep the closing
+            # marker so neither another load nor prompt can reuse this session.
+            return
         try:
-            await self._close_mcp_clients(clients)
+            async with lock:
+                clients = list(self._session_mcp_clients.get(session_id, {}).values())
+                await self._close_mcp_clients(clients)
         finally:
             self._cleanup_session(session_id)
+            self._closing_sessions.discard(session_id)
 
     async def list_sessions(
         self,
@@ -1643,14 +2601,20 @@ class GptmeAgent:
         )
         from acp.schema import SessionInfo
 
-        # Get persistent conversations from disk
-        conversations = list_conversations(limit=50)
+        # Filter the complete metadata stream: a global limit before the cwd
+        # filter hides older workspaces. Listing doesn't need token/cost scans.
+        conversations = get_conversations(detail=False, include_test=False)
+        workspace_filter = Path(cwd).resolve() if cwd else None
+        # Preserve the unfiltered listing's existing disk-conversation bound.
+        listed_conversations = (
+            conversations if workspace_filter else islice(conversations, 50)
+        )
 
         # Build session list, merging disk metadata with in-memory state
         active_ids = set(self._registry.list_sessions())
         sessions: list[Any] = []
 
-        for conv in conversations:
+        for conv in listed_conversations:
             # Prefer in-memory cwd (set at session creation) over disk workspace
             in_memory = self._registry.get(conv.id)
             session_cwd = (
@@ -1659,8 +2623,10 @@ class GptmeAgent:
                 else (conv.workspace if conv.workspace != "." else "")
             )
 
-            # Apply cwd filter if specified
-            if cwd and session_cwd != cwd:
+            # Compare canonical paths, including legacy in-memory cwd values.
+            if workspace_filter and (
+                not session_cwd or Path(session_cwd).resolve() != workspace_filter
+            ):
                 active_ids.discard(conv.id)
                 continue
 
@@ -1680,7 +2646,9 @@ class GptmeAgent:
         for sid in active_ids:
             in_memory = self._registry.get(sid)
             session_cwd = (in_memory.cwd or "") if in_memory else ""
-            if cwd and session_cwd != cwd:
+            if workspace_filter and (
+                not session_cwd or Path(session_cwd).resolve() != workspace_filter
+            ):
                 continue
             sessions.append(
                 SessionInfo(
@@ -1712,6 +2680,8 @@ class GptmeAgent:
         """Set the model for a specific session."""
         logger.info("set_session_model: session=%s, model=%s", session_id, model_id)
         self._session_models[session_id] = model_id
+        if stopped := self._stopped_sessions.get(session_id):
+            stopped.model = model_id
         return
 
     async def set_session_mode(
@@ -1735,6 +2705,8 @@ class GptmeAgent:
             return
         logger.info("set_session_mode: session=%s, mode=%s", session_id, mode_id)
         self._session_modes[session_id] = mode_id
+        if stopped := self._stopped_sessions.get(session_id):
+            stopped.mode = mode_id
 
     async def ext_method(
         self,

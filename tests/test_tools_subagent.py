@@ -1,4 +1,5 @@
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,44 @@ def _wait_for_new_subagent_threads(initial_count: int, timeout: float = 30.0) ->
             assert not sa.thread.is_alive(), (
                 f"subagent {sa.agent_id!r} thread still alive after {timeout}s join"
             )
+
+
+@pytest.fixture
+def offline_agent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
+    """Make it safe to start a real subagent: returns the model to pass to it.
+
+    A subagent runs with every tool and no confirmation. Without this it works in
+    the checkout the suite was started from, on whatever model the developer has
+    configured. conftest's ``isolate_user_config`` does not reach a subprocess
+    subagent, which reads the config file itself.
+    """
+    for var in ("CONFIG", "DATA", "STATE"):
+        monkeypatch.setenv(f"XDG_{var}_HOME", str(tmp_path / var.lower()))
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
+    monkeypatch.setenv("MODEL", "mock/echo")
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parent.parent))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    return "mock/echo"
+
+
+@pytest.fixture
+def developer_logs_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Stand in for a developer who relocated their logs with GPTME_LOGS_HOME."""
+    path = tmp_path / "developer-logs"
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(path))
+    return path
+
+
+def test_offline_agent_overrides_developer_logs_home(
+    developer_logs_home: Path, offline_agent: str, tmp_path: Path
+):
+    """A developer's GPTME_LOGS_HOME must not receive the test agent's logs."""
+    from gptme.dirs import get_logs_dir
+
+    assert get_logs_dir() == tmp_path / "logs"
+    assert not developer_logs_home.exists()
 
 
 def _new_subagents(initial_count: int):
@@ -101,7 +140,7 @@ def test_executor_mode_still_works(mock_create_thread: MagicMock):
     """Test that default executor mode still works as before."""
     initial_count = len(_subagents)
 
-    subagent(agent_id="test-executor", prompt="Simple task")
+    assert subagent(agent_id="test-executor", prompt="Simple task") is None
     _wait_for_new_subagent_threads(initial_count)
 
     # Should spawn 1 executor
@@ -563,26 +602,21 @@ def test_subagent_wait_short_result_not_truncated(
 
 
 @pytest.mark.slow
-@pytest.mark.eval
-def test_subagent_wait_basic():
+def test_subagent_wait_basic(offline_agent):
     """Test that subagent_wait can wait for completion."""
     from gptme.tools.subagent import subagent, subagent_wait
 
     # Create a simple subagent
-    subagent(agent_id="test-wait-agent", prompt="Simple quick task")
+    subagent(
+        agent_id="test-wait-agent", prompt="Simple quick task", model=offline_agent
+    )
 
-    # Wait with a short timeout (subagent should complete quickly for simple prompt)
-    # Note: This test may take up to timeout seconds
+    # mock/echo replies once and never calls `complete`, so a finished agent is a
+    # `failure`. Pinning it means a still-running agent fails the test instead of
+    # outliving the isolation that offline_agent restores on teardown.
     result = subagent_wait("test-wait-agent", timeout=30)
     assert isinstance(result, dict)
-    # Status should be a valid subagent status (including clarification_needed)
-    assert result.get("status") in [
-        "success",
-        "failure",
-        "running",
-        "timeout",
-        "clarification_needed",
-    ]
+    assert result.get("status") == "failure", result
 
 
 @pytest.mark.slow
@@ -761,7 +795,7 @@ def test_subprocess_mode_completion_stored():
 
 
 @pytest.mark.slow
-def test_subprocess_actual_process_creation():
+def test_subprocess_actual_process_creation(offline_agent):
     """Test that _run_subagent_subprocess creates a real subprocess.Popen object."""
     import subprocess
     import tempfile
@@ -777,8 +811,9 @@ def test_subprocess_actual_process_creation():
         process = _run_subagent_subprocess(
             prompt="Say hello",
             logdir=logdir,
-            model=None,
+            model=offline_agent,
             workspace=Path(tmpdir),
+            parent_allow_hosts=None,
         )
 
         try:
@@ -832,12 +867,103 @@ def test_subprocess_control_hook_delivers_queued_steer(
         logdir=logdir,
         model="mock/echo",
         workspace=tmp_path,
+        parent_allow_hosts=None,
     )
     assert process.wait(timeout=30) == 0
 
     conversation = (logdir / "conversation.jsonl").read_text()
     assert "STEER-WAS-DELIVERED" in conversation
     assert drain_steer_prompts(logdir) == []
+
+
+@pytest.mark.slow
+def test_subagent_wait_uses_monitor_outcome_after_process_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gptme.tools.subagent import Subagent, execution, subagent_wait
+
+    finalizing = threading.Event()
+    allow_completion = threading.Event()
+    waiter_started = threading.Event()
+    result_published = threading.Event()
+    allow_notification = threading.Event()
+
+    def hold_cleanup(_subagent: Subagent) -> None:
+        finalizing.set()
+        allow_completion.wait(timeout=10)
+
+    monkeypatch.setattr(execution, "_cleanup_isolation", hold_cleanup)
+
+    def hold_notification(*args: object, **kwargs: object) -> None:
+        result_published.set()
+        allow_notification.wait(timeout=15)
+
+    monkeypatch.setattr(execution, "notify_completion", hold_notification)
+    with (
+        (tmp_path / "stderr.log").open("wb") as stderr,
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, time; print('child diagnostic', file=sys.stderr); "
+                    "print('ready', flush=True); time.sleep(30)"
+                ),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            start_new_session=True,
+        ) as process,
+    ):
+        assert process.stdout is not None
+        assert process.stdout.readline() == b"ready\n"
+        monitor = threading.Thread(target=lambda: execution._monitor_subprocess(sa))
+        sa = Subagent(
+            agent_id="wait-for-monitor",
+            prompt="Test",
+            thread=monitor,
+            logdir=tmp_path,
+            model=None,
+            process=process,
+            execution_mode="subprocess",
+            timeout=1,
+        )
+        is_alive = monitor.is_alive
+
+        def observe_wait() -> bool:
+            if threading.current_thread() is not threading.main_thread():
+                waiter_started.set()  # the pool's subagent_wait
+            return is_alive()
+
+        monkeypatch.setattr(monitor, "is_alive", observe_wait)
+        _subagents.append(sa)
+        monitor.start()
+        try:
+            assert finalizing.wait(timeout=10)
+            assert process.poll() is not None
+            assert subagent_wait(sa.agent_id, timeout=0)["status"] == "running"
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                wait = pool.submit(subagent_wait, sa.agent_id, 10)
+                try:
+                    assert waiter_started.wait(timeout=5)
+                    allow_completion.set()
+                    assert result_published.wait(timeout=5)
+                    result = wait.result(timeout=3)
+                    assert result["status"] == "timeout"
+                    assert "child diagnostic" in result["result"]
+                    assert monitor.is_alive()
+                finally:
+                    allow_completion.set()
+                    allow_notification.set()
+        finally:
+            allow_completion.set()
+            allow_notification.set()
+            monitor.join(timeout=10)
+            assert not monitor.is_alive()
 
 
 @pytest.mark.slow
@@ -864,6 +990,7 @@ def test_subprocess_crash_surfaces_real_stderr_tail(monkeypatch, tmp_path):
         logdir=logdir,
         model="mock/does-not-exist",
         workspace=tmp_path,
+        parent_allow_hosts=None,
     )
     subagent = Subagent(
         agent_id="crash-test",
@@ -915,6 +1042,7 @@ def test_subprocess_command_includes_required_flags():
                 logdir=logdir,
                 model="test-model",
                 workspace=Path(tmpdir),
+                parent_allow_hosts=None,
             )
         stderr_path = Path(captured_kwargs["stderr"].name)
 
@@ -931,7 +1059,7 @@ def test_subprocess_command_includes_required_flags():
     assert "--model" in cmd
     assert "test-model" in cmd
     assert "--tools" in cmd
-    assert cmd[cmd.index("--tools") + 1] == "+complete,+clarify,+progress"
+    assert cmd[cmd.index("--tools") + 1] == "+complete,+clarify,+progress,+yield"
     assert "Test task" not in cmd  # Prompt passed via stdin, not argv
     assert stderr_path == Path(tmpdir) / "logs" / "stderr.log"
 
@@ -964,13 +1092,14 @@ def test_subprocess_profile_preserves_profile_tools_and_adds_clarify():
                 model=None,
                 workspace=Path(tmpdir),
                 profile="explorer",
+                parent_allow_hosts=None,
             )
 
     assert "--agent-profile" in captured_cmd
     assert captured_cmd[captured_cmd.index("--agent-profile") + 1] == "explorer"
     assert "--tools" in captured_cmd
     assert captured_cmd[captured_cmd.index("--tools") + 1] == (
-        "read,chats,complete,clarify,progress"
+        "read,chats,complete,clarify,progress,yield"
     )
 
 
@@ -1002,12 +1131,13 @@ def test_subprocess_no_profile_includes_complete_and_clarify():
                 model=None,
                 workspace=Path(tmpdir),
                 profile=None,
+                parent_allow_hosts=None,
             )
 
     assert "--tools" in captured_cmd
     assert (
         captured_cmd[captured_cmd.index("--tools") + 1]
-        == "+complete,+clarify,+progress"
+        == "+complete,+clarify,+progress,+yield"
     )
 
 
@@ -1049,12 +1179,13 @@ def test_subprocess_profile_without_toollist_includes_complete_and_clarify():
                 model=None,
                 workspace=Path(tmpdir),
                 profile="custom",
+                parent_allow_hosts=None,
             )
 
     assert "--tools" in captured_cmd
     assert (
         captured_cmd[captured_cmd.index("--tools") + 1]
-        == "+complete,+clarify,+progress"
+        == "+complete,+clarify,+progress,+yield"
     )
 
 
@@ -1084,6 +1215,7 @@ def test_subprocess_sets_progress_env_vars():
                 logdir=logdir,
                 model=None,
                 workspace=Path(tmpdir),
+                parent_allow_hosts=None,
             )
 
     assert "GPTME_SUBAGENT_AGENT_ID" in captured_env
@@ -1106,11 +1238,9 @@ def test_progress_tool_file_delivery(tmp_path):
         "GPTME_PROGRESS_FILE": str(progress_file),
     }
 
-    # Patch at the source so execute_progress's local import resolves to None
-    with (
-        patch.dict(os.environ, env, clear=False),
-        patch("gptme.tools.subagent.execution.get_current_agent_id", return_value=None),
-    ):
+    # No get_current_agent_id patch: the env identity must not be mistaken for
+    # thread-mode ownership (#4910), which a patch to None would hide.
+    with patch.dict(os.environ, env, clear=False):
         messages = list(execute_progress("Phase 1 done, starting phase 2", None, None))
 
     assert len(messages) == 1
@@ -1140,29 +1270,160 @@ def test_progress_tool_no_env_gives_graceful_message():
         if k not in ("GPTME_SUBAGENT_AGENT_ID", "GPTME_PROGRESS_FILE")
     }
 
-    with (
-        patch.dict(os.environ, clean_env, clear=True),
-        patch("gptme.tools.subagent.execution.get_current_agent_id", return_value=None),
-    ):
+    with patch.dict(os.environ, clean_env, clear=True):
         messages = list(execute_progress("some progress", None, None))
 
     assert len(messages) == 1
     assert "not" in messages[0].content.lower()
 
 
+def test_progress_tool_subprocess_env_does_not_queue_locally(tmp_path, monkeypatch):
+    """Subprocess env identity must write the file channel, not the local queue.
+
+    Regression for #4910: get_current_agent_id() also returns
+    GPTME_SUBAGENT_AGENT_ID, so execute_progress treated subprocess children as
+    thread-mode and enqueued into the child's private in-memory queue.
+    """
+    from gptme.tools.progress import execute_progress
+    from gptme.tools.subagent.types import _progress_queue
+
+    while not _progress_queue.empty():
+        _progress_queue.get_nowait()
+    progress_file = tmp_path / "progress.jsonl"
+    from gptme.tools.subagent import execution
+
+    monkeypatch.delattr(execution._thread_local, "agent_id", raising=False)
+    monkeypatch.setenv("GPTME_SUBAGENT_AGENT_ID", "probe-child")
+    monkeypatch.setenv("GPTME_PROGRESS_FILE", str(progress_file))
+
+    messages = list(execute_progress(None, None, {"message": "probe update"}))
+
+    assert _progress_queue.empty()
+    assert progress_file.exists()
+    assert "file channel" in messages[0].content
+
+
+def test_progress_tool_subprocess_env_without_file_reports_nondelivery(monkeypatch):
+    """An env identity without a progress file is not a deliverable channel."""
+    from gptme.tools.progress import execute_progress
+    from gptme.tools.subagent.types import _progress_queue
+
+    while not _progress_queue.empty():
+        _progress_queue.get_nowait()
+    from gptme.tools.subagent import execution
+
+    monkeypatch.delattr(execution._thread_local, "agent_id", raising=False)
+    monkeypatch.setenv("GPTME_SUBAGENT_AGENT_ID", "orphan-child")
+    monkeypatch.delenv("GPTME_PROGRESS_FILE", raising=False)
+
+    messages = list(execute_progress("lost update", None, None))
+
+    assert _progress_queue.empty()
+    assert "NOT delivered" in messages[0].content
+
+
+def test_progress_tool_unwritable_file_reports_nondelivery(tmp_path, monkeypatch):
+    """A failed file write must not produce a success receipt."""
+    from gptme.tools.progress import execute_progress
+    from gptme.tools.subagent import execution
+
+    monkeypatch.delattr(execution._thread_local, "agent_id", raising=False)
+    monkeypatch.setenv("GPTME_SUBAGENT_AGENT_ID", "broken-child")
+    monkeypatch.setenv("GPTME_PROGRESS_FILE", str(tmp_path / "missing" / "p.jsonl"))
+
+    messages = list(execute_progress("lost update", None, None))
+
+    assert "NOT delivered" in messages[0].content
+
+
+def test_progress_from_real_subprocess_reaches_parent(tmp_path, monkeypatch):
+    """End-to-end across a real process boundary (#4910).
+
+    A separate Python process runs the progress tool with the env the parent
+    sets at spawn time. The parent's poller must then deliver the update to the
+    parent queue and the run's latest-progress snapshot. A local-queue entry or
+    a success receipt in the child alone cannot satisfy this test.
+    """
+    import os
+    import subprocess
+    import threading
+
+    from gptme.tools.subagent.execution import _poll_subprocess_progress
+    from gptme.tools.subagent.types import Subagent, _progress_queue
+
+    parent = tmp_path / "parent"
+    run = Subagent(
+        agent_id="real-child",
+        prompt="p",
+        thread=None,
+        logdir=tmp_path / "subagent-real-child",
+        model=None,
+        parent_logdir=parent,
+        parent_branch="main",
+    )
+    run.logdir.mkdir()
+    monkeypatch.setattr("gptme.tools.subagent.hooks._subagents", [run])
+    while not _progress_queue.empty():
+        _progress_queue.get_nowait()
+
+    child_code = (
+        "from gptme.tools.progress import execute_progress\n"
+        "from gptme.tools.subagent.types import _progress_queue\n"
+        "msgs = list(execute_progress('halfway: parsed inputs', None, None))\n"
+        "print(msgs[0].content)\n"
+        "print('local_qsize', _progress_queue.qsize())\n"
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GPTME_SUBAGENT_AGENT_ID", "GPTME_PROGRESS_FILE")
+    }
+    # Mirror the env _run_subagent_subprocess sets for a managed child.
+    env["GPTME_SUBAGENT_AGENT_ID"] = "real-child"
+    env["GPTME_PROGRESS_FILE"] = str(run.logdir / "progress.jsonl")
+    result = subprocess.run(
+        [sys.executable, "-c", child_code],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "local_qsize 0" in result.stdout
+
+    try:
+        stop = threading.Event()
+        stop.set()
+        _poll_subprocess_progress(run, stop)
+
+        assert _progress_queue.get_nowait() == (
+            parent,
+            "real-child",
+            "halfway: parsed inputs",
+            "main",
+        )
+        assert run.latest_progress == "halfway: parsed inputs"
+    finally:
+        while not _progress_queue.empty():
+            _progress_queue.get_nowait()
+
+
 def test_poll_subprocess_progress_delivers_via_notify(tmp_path):
     """_poll_subprocess_progress reads progress.jsonl and calls notify_progress."""
     import json
     import threading
+    from pathlib import Path
     from unittest.mock import MagicMock, patch
 
     from gptme.tools.subagent.execution import _poll_subprocess_progress
 
     progress_file = tmp_path / "progress.jsonl"
-    delivered: list[tuple[str, str]] = []
+    parent_logdir = tmp_path / "parent"
+    delivered: list[tuple[str, str, Path | None, str | None]] = []
 
-    def fake_notify(agent_id, message):
-        delivered.append((agent_id, message))
+    def fake_notify(agent_id, message, *, parent_logdir=None, parent_branch=None):
+        delivered.append((agent_id, message, parent_logdir, parent_branch))
 
     # Write a progress entry to the file before polling starts
     entry = json.dumps({"agent_id": "poll-agent", "message": "Step 1 done"})
@@ -1174,6 +1435,8 @@ def test_poll_subprocess_progress_delivers_via_notify(tmp_path):
     mock_sa = MagicMock()
     mock_sa.agent_id = "poll-agent"
     mock_sa.logdir = tmp_path
+    mock_sa.parent_logdir = parent_logdir
+    mock_sa.parent_branch = "origin-branch"
 
     with patch("gptme.tools.subagent.execution.notify_progress", fake_notify):
         # Set stop immediately so the loop exits after the final drain
@@ -1181,7 +1444,55 @@ def test_poll_subprocess_progress_delivers_via_notify(tmp_path):
         _poll_subprocess_progress(mock_sa, stop_event)
 
     assert len(delivered) >= 1
-    assert delivered[0] == ("poll-agent", "Step 1 done")
+    assert delivered[0] == ("poll-agent", "Step 1 done", parent_logdir, "origin-branch")
+
+
+def test_subprocess_progress_keeps_reused_run_branch(tmp_path, monkeypatch):
+    """A poller must use its captured run, not an ambiguous agent-ID lookup."""
+    import threading
+
+    from gptme.tools.subagent.execution import _poll_subprocess_progress
+    from gptme.tools.subagent.types import Subagent, _progress_queue
+
+    parent = tmp_path / "parent"
+    old_run = Subagent(
+        agent_id="reused-poller",
+        prompt="old",
+        thread=None,
+        logdir=tmp_path / "old",
+        model=None,
+        parent_logdir=parent,
+        parent_branch="old-branch",
+    )
+    new_run = Subagent(
+        agent_id="reused-poller",
+        prompt="new",
+        thread=None,
+        logdir=tmp_path / "new",
+        model=None,
+        parent_logdir=parent,
+        parent_branch="new-branch",
+    )
+    monkeypatch.setattr("gptme.tools.subagent.hooks._subagents", [old_run, new_run])
+    while not _progress_queue.empty():
+        _progress_queue.get_nowait()
+    try:
+        for run in (old_run, new_run):
+            run.logdir.mkdir()
+            (run.logdir / "progress.jsonl").write_text('{"message": "Step 1 done"}\n')
+            stop = threading.Event()
+            stop.set()
+            _poll_subprocess_progress(run, stop)
+            assert _progress_queue.get_nowait() == (
+                parent,
+                run.agent_id,
+                "Step 1 done",
+                run.parent_branch,
+            )
+        assert _progress_queue.empty()
+    finally:
+        while not _progress_queue.empty():
+            _progress_queue.get_nowait()
 
 
 def test_drain_progress_file_partial_write_retry(tmp_path):
@@ -1225,7 +1536,7 @@ def test_drain_progress_file_partial_write_retry(tmp_path):
 
 
 @pytest.mark.slow
-def test_subprocess_working_directory():
+def test_subprocess_working_directory(offline_agent):
     """Test that subprocess runs in the specified working directory."""
     import subprocess
     import tempfile
@@ -1242,8 +1553,9 @@ def test_subprocess_working_directory():
         process = _run_subagent_subprocess(
             prompt="Test task",
             logdir=logdir,
-            model=None,
+            model=offline_agent,
             workspace=workspace,
+            parent_allow_hosts=None,
         )
 
         try:
@@ -1262,7 +1574,7 @@ def test_subprocess_working_directory():
 
 
 @pytest.mark.slow
-def test_subprocess_full_flow_with_subagent_function():
+def test_subprocess_full_flow_with_subagent_function(offline_agent):
     """Test the full subprocess flow using the subagent() function."""
     import tempfile
     import time
@@ -1289,6 +1601,7 @@ def test_subprocess_full_flow_with_subagent_function():
                 agent_id="subprocess-test",
                 prompt="Print hello",
                 use_subprocess=True,
+                model=offline_agent,
             )
 
             # Verify subagent was created
@@ -1316,7 +1629,7 @@ def test_subprocess_full_flow_with_subagent_function():
 
 
 @pytest.mark.slow
-def test_subprocess_monitor_thread_started():
+def test_subprocess_monitor_thread_started(offline_agent):
     """Test that subprocess mode starts a monitor thread."""
     import tempfile
     import threading
@@ -1343,6 +1656,7 @@ def test_subprocess_monitor_thread_started():
                 agent_id="monitor-test",
                 prompt="Test",
                 use_subprocess=True,
+                model=offline_agent,
             )
 
             # Give the monitor thread time to start
@@ -1365,9 +1679,9 @@ def test_subprocess_monitor_thread_started():
 
 
 def test_subprocess_monitor_timeout():
-    """Test that _monitor_subprocess kills the process on timeout."""
+    """Test that timeout cleanup escalates when the process ignores SIGTERM."""
     import subprocess
-    from unittest.mock import MagicMock, patch
+    from unittest.mock import MagicMock, call, patch
 
     from gptme.tools.subagent.execution import _monitor_subprocess
     from gptme.tools.subagent.types import (
@@ -1380,7 +1694,8 @@ def test_subprocess_monitor_timeout():
     mock_process = MagicMock(spec=subprocess.Popen)
     mock_process.wait.side_effect = [
         subprocess.TimeoutExpired(cmd="gptme", timeout=2),  # first call: timeout
-        None,  # second call (after kill): reap succeeds
+        subprocess.TimeoutExpired(cmd="gptme", timeout=5),  # grace period expires
+        None,  # after kill: reap succeeds
     ]
     mock_process.returncode = -9  # SIGKILL
 
@@ -1398,14 +1713,22 @@ def test_subprocess_monitor_timeout():
     with patch("gptme.tools.subagent.execution.notify_completion"):
         _monitor_subprocess(sa)
 
-    # Verify: process was killed
+    # Verify: graceful cleanup was attempted before escalating and reaping.
+    mock_process.terminate.assert_called_once()
     mock_process.kill.assert_called_once()
+    assert mock_process.wait.call_args_list == [
+        call(timeout=2),
+        call(timeout=5),
+        call(),
+    ]
 
-    # Verify: result was cached as failure with timeout message
+    # Verify: result was cached as timeout (not failure) with timeout message.
+    # The wall-clock deadline path must agree with the max_time watchdog and
+    # the batch deadline, both of which already report "timeout".
     with _subagent_results_lock:
         result = _subagent_results.get("timeout-test")
     assert result is not None
-    assert result.status == "failure"
+    assert result.status == "timeout"
     assert result.result is not None
     assert isinstance(result.result, str)
     assert "timeout" in result.result.lower()
@@ -1451,8 +1774,7 @@ def test_subprocess_timeout_passed_to_subagent():
 
 
 @pytest.mark.slow
-@pytest.mark.eval
-def test_subprocess_mode_execution_basic():
+def test_subprocess_mode_execution_basic(offline_agent):
     """Test that subprocess mode actually executes and completes a subagent.
 
     This test creates a real subagent in subprocess mode and waits for completion,
@@ -1468,6 +1790,7 @@ def test_subprocess_mode_execution_basic():
         agent_id="test-subprocess-exec",
         prompt="Reply with exactly: SUBPROCESS_TEST_SUCCESS",
         use_subprocess=True,
+        model=offline_agent,
     )
 
     # Verify the subagent was created with subprocess execution mode
@@ -1481,13 +1804,14 @@ def test_subprocess_mode_execution_basic():
     # Wait for completion with a reasonable timeout
     result = subagent_wait("test-subprocess-exec", timeout=60)
     assert isinstance(result, dict)
-    # Status should be either success or failure (not running if we waited enough)
-    assert result.get("status") in ["success", "failure", "timeout"]
+    # mock/echo replies but never calls `complete`, which is reported as a failure
+    assert result["status"] == "failure", result
+    assert "did not complete properly" in str(result["result"])
+    assert "Echo: " in (sa.logdir / "conversation.jsonl").read_text()
 
 
 @pytest.mark.slow
-@pytest.mark.eval
-def test_subprocess_mode_read_log():
+def test_subprocess_mode_read_log(offline_agent):
     """Test that we can read logs from a subprocess mode subagent."""
     from gptme.tools.subagent import (
         _subagents,
@@ -1503,6 +1827,7 @@ def test_subprocess_mode_read_log():
         agent_id="test-subprocess-log",
         prompt="Say hello",
         use_subprocess=True,
+        model=offline_agent,
     )
 
     # Wait for it to complete (or timeout)
@@ -1764,6 +2089,7 @@ def test_profile_hard_tool_enforcement():
             context_include=None,
             workspace=Path("/tmp"),
             profile_name="explorer",
+            parent_allow_hosts=None,
         )
 
     # set_tools should have been called with only allowed tools
@@ -1823,6 +2149,7 @@ def test_profile_no_restriction_skips_set_tools():
             context_include=None,
             workspace=Path("/tmp"),
             profile_name="developer",
+            parent_allow_hosts=None,
         )
 
     # set_tools should NOT have been called (no restrictions to enforce)
@@ -1876,18 +2203,21 @@ def test_create_subagent_thread_loads_signal_tools_for_default_profile(tmp_path)
             context_include=None,
             workspace=tmp_path,
             profile_name=None,
+            parent_allow_hosts=None,
         )
 
     assert [call.args[0] for call in mock_load_tool.call_args_list] == [
         "complete",
         "clarify",
         "progress",
+        "yield",
     ]
     assert {tool.name for tool in loaded_tools} == {
         "shell",
         "complete",
         "clarify",
         "progress",
+        "yield",
     }
 
 
@@ -1969,6 +2299,7 @@ def test_create_subagent_thread_warns_on_unknown_profile_tools(tmp_path):
             context_include=None,
             workspace=tmp_path,
             profile_name="test",
+            parent_allow_hosts=None,
         )
 
     mock_warn.assert_called_once()
@@ -2034,6 +2365,7 @@ def test_create_subagent_thread_profile_glob_filters_tools(tmp_path):
             context_include=None,
             workspace=tmp_path,
             profile_name="discord-reader",
+            parent_allow_hosts=None,
         )
 
     mock_warn.assert_not_called()
@@ -2069,12 +2401,15 @@ def test_acp_mode_creates_subagent():
     mock_client = AsyncMock()
     mock_result = MagicMock()
     mock_result.stop_reason = "end_turn"
-    mock_client.run = AsyncMock(return_value=mock_result)
+    mock_client.new_session = AsyncMock(return_value="session-1")
+    mock_client.prompt = AsyncMock(return_value=mock_result)
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=None)
 
     with (
-        patch("gptme.acp.client.GptmeAcpClient", return_value=mock_client),
+        patch(
+            "gptme.acp.client.GptmeAcpClient", return_value=mock_client
+        ) as client_cls,
         patch("gptme.tools.subagent.notify_completion"),
     ):
         subagent(
@@ -2096,6 +2431,9 @@ def test_acp_mode_creates_subagent():
         # GptmeAcpClient after the mock is removed.
         sa.thread.join(timeout=10)
 
+        # A model-written "/mcp load" prompt must not pass for a user's.
+        assert client_cls.call_args.kwargs["env"] == {"GPTME_MCP_IMPORT": "0"}
+
 
 def test_acp_mode_stores_result():
     """Test that ACP mode stores completion result."""
@@ -2115,7 +2453,8 @@ def test_acp_mode_stores_result():
     mock_client = AsyncMock()
     mock_result = MagicMock()
     mock_result.stop_reason = "end_turn"
-    mock_client.run = AsyncMock(return_value=mock_result)
+    mock_client.new_session = AsyncMock(return_value="session-1")
+    mock_client.prompt = AsyncMock(return_value=mock_result)
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=None)
 
@@ -2157,8 +2496,8 @@ def test_acp_mode_preserves_clarification_status():
         _subagent_results.clear()
 
     class FakeAcpClient:
-        def __init__(self, *args, on_update=None, **kwargs):
-            self.on_update = on_update
+        def __init__(self, *args, client_factory, **kwargs):
+            self.handler = client_factory()
 
         async def __aenter__(self):
             return self
@@ -2166,13 +2505,17 @@ def test_acp_mode_preserves_clarification_status():
         async def __aexit__(self, *args):
             return None
 
-        async def run(self, prompt, cwd=None):
-            chunk = MagicMock()
-            chunk.text = "```clarify\nWhich format should I use?\n```"
-            update = MagicMock()
-            update.type = "agent_message_chunk"
-            update.chunk = chunk
-            self.on_update("session-1", update)
+        async def new_session(self, cwd):
+            return "session-1"
+
+        async def prompt(self, session_id, message):
+            content = MagicMock(
+                type="text", text="```clarify\nWhich format should I use?\n```"
+            )
+            await self.handler.session_update(
+                session_id,
+                MagicMock(session_update="agent_message_chunk", content=content),
+            )
             result = MagicMock()
             result.stop_reason = "end_turn"
             return result
@@ -2257,7 +2600,7 @@ def test_cancelled_queued_acp_does_not_launch_after_slot_frees():
     assert sem.acquire(timeout=0)
 
     mock_client = AsyncMock()
-    mock_client.run = AsyncMock()
+    mock_client.prompt = AsyncMock()
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=None)
     cleanup_calls: list[str] = []
@@ -2289,7 +2632,7 @@ def test_cancelled_queued_acp_does_not_launch_after_slot_frees():
         assert not sa.thread.is_alive()
 
         mock_client.__aenter__.assert_not_awaited()
-        mock_client.run.assert_not_awaited()
+        mock_client.prompt.assert_not_awaited()
         mock_notify.assert_not_called()
         assert cleanup_calls == ["test-acp-cancelled"]
 
@@ -2319,7 +2662,8 @@ def test_acp_mode_subagent_batch():
     mock_client = AsyncMock()
     mock_result = MagicMock()
     mock_result.stop_reason = "end_turn"
-    mock_client.run = AsyncMock(return_value=mock_result)
+    mock_client.new_session = AsyncMock(return_value="session-1")
+    mock_client.prompt = AsyncMock(return_value=mock_result)
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=None)
 
@@ -2473,6 +2817,7 @@ def test_role_implement_does_not_set_use_subprocess(mock_create_thread: MagicMoc
     assert sa.isolated is False
 
 
+@pytest.mark.slow
 @patch("gptme.tools.subagent.execution._run_subagent_subprocess")
 def test_role_verify_subprocess_has_verifier_profile(
     mock_run_subprocess: MagicMock,
@@ -2563,6 +2908,7 @@ def test_role_verify_explicit_false_subprocess_opts_out(
     )
 
 
+@pytest.mark.slow
 @patch("gptme.tools.subagent.execution._run_subagent_subprocess")
 @patch("gptme.tools.subagent.execution._create_subagent_thread")
 def test_planner_subtask_role_passthrough(
@@ -3051,6 +3397,7 @@ def test_hint_allowlist_filters_subagent_tools(
             context_include=None,
             workspace=tmp_path,
             profile_name="readonly",
+            parent_allow_hosts=None,
         )
 
     # set_tools must have been called with the hint-filtered tool list
@@ -3130,11 +3477,12 @@ def test_subagent_list_structure(mock_create_thread: MagicMock):
             _subagents[:] = [s for s in _subagents if s.agent_id != "test-list-1"]
 
 
-def test_subagent_list_prompt_truncation():
+def test_subagent_list_prompt_truncation(monkeypatch):
     """Test that long prompts are truncated in the preview."""
     import threading
     from pathlib import Path
 
+    from gptme.logmanager import LogManager
     from gptme.tools.subagent import (
         Subagent,
         _subagents,
@@ -3142,6 +3490,7 @@ def test_subagent_list_prompt_truncation():
         subagent_list,
     )
 
+    monkeypatch.setattr(LogManager, "get_current_log", staticmethod(lambda: None))
     long_prompt = "x" * 200
     sa = Subagent(
         agent_id="test-truncate",
@@ -3339,6 +3688,7 @@ def test_subagent_pipeline_stage_failure_skips_remaining():
     with (
         patch("gptme.tools.subagent.batch.subagent"),
         patch("gptme.tools.subagent.batch.subagent_wait") as mock_wait,
+        patch("gptme.tools.subagent.batch.subagent_cancel") as cancel,
     ):
         mock_wait.return_value = {"status": "failure", "result": "error msg"}
 
@@ -3353,6 +3703,7 @@ def test_subagent_pipeline_stage_failure_skips_remaining():
     assert results[0][0]["status"] == "failure"
     assert results[0][1]["status"] == "skipped"
     assert results[0][2]["status"] == "skipped"
+    cancel.assert_not_called()
 
 
 def test_subagent_pipeline_stage_callable_exception_reported_as_failure():
@@ -3363,8 +3714,9 @@ def test_subagent_pipeline_stage_callable_exception_reported_as_failure():
         raise RuntimeError("bad lambda")
 
     with (
-        patch("gptme.tools.subagent.batch.subagent"),
+        patch("gptme.tools.subagent.batch.subagent") as spawn,
         patch("gptme.tools.subagent.batch.subagent_wait"),
+        patch("gptme.tools.subagent.batch.subagent_cancel") as cancel,
     ):
         results = subagent_pipeline(
             [("item", "prompt")],
@@ -3376,6 +3728,79 @@ def test_subagent_pipeline_stage_callable_exception_reported_as_failure():
     assert results[0][0]["status"] == "failure"
     assert "bad lambda" in results[0][0]["result"]
     assert results[0][1]["status"] == "skipped"
+    spawn.assert_not_called()
+    cancel.assert_not_called()
+
+
+@pytest.fixture
+def join_pipeline_cleanup(monkeypatch):
+    """Wait for mocked cancellation before inspecting it or undoing patches."""
+    import threading
+
+    from gptme.tools.subagent.batch import _PipelineStage
+
+    workers: list[threading.Thread] = []
+    schedule = _PipelineStage.cancel_in_background
+
+    def track(stage: _PipelineStage) -> threading.Thread:
+        worker = schedule(stage)
+        workers.append(worker)
+        return worker
+
+    def join() -> None:
+        for worker in workers:
+            threading.Thread.join(worker, timeout=5)
+            assert not worker.is_alive()
+        workers.clear()
+
+    monkeypatch.setattr(_PipelineStage, "cancel_in_background", track)
+    yield join
+    join()
+
+
+@pytest.mark.parametrize(
+    "spawn_fails", [False, True], ids=["wait-error", "spawn-error"]
+)
+def test_subagent_pipeline_raised_error_only_cancels_spawned_stage(
+    spawn_fails: bool,
+    join_pipeline_cleanup,
+) -> None:
+    """Cancelling a stage whose spawn failed could instead cancel a previous run."""
+    from gptme.tools.subagent import batch, subagent_pipeline
+
+    with (
+        patch.object(
+            batch,
+            "subagent",
+            side_effect=OSError("spawn failed") if spawn_fails else None,
+        ) as spawn,
+        patch.object(
+            batch, "subagent_wait", side_effect=OSError("wait failed")
+        ) as wait,
+        patch.object(batch, "subagent_cancel") as cancel,
+    ):
+        results = subagent_pipeline(
+            [("item", "task")],
+            lambda item, prev: item,
+            lambda item, prev: prev,
+            timeout=10,
+        )
+
+    assert results[0] == [
+        {
+            "status": "failure",
+            "result": "spawn failed" if spawn_fails else "wait failed",
+        },
+        {"status": "skipped", "result": "Skipped: stage 0 failed"},
+    ]
+    join_pipeline_cleanup()
+    spawn.assert_called_once()
+    if spawn_fails:
+        wait.assert_not_called()
+        cancel.assert_not_called()
+    else:
+        wait.assert_called_once()
+        cancel.assert_called_once_with("item-s0", _attempt=spawn.return_value)
 
 
 def test_subagent_pipeline_multiple_items_independent():
@@ -3416,6 +3841,9 @@ def test_subagent_pipeline_timeout_is_total_deadline():
 
     from gptme.tools.subagent import subagent_pipeline
 
+    # Once per item the timeout adds up to 4 s, once in total it stays at 0.1 s. That
+    # leaves a slow machine plenty of time below the limit of 2 s.
+    items = [(f"item{i}", f"task {i}") for i in range(40)]
     release_waits = threading.Event()
     created_threads = []
     real_thread = threading.Thread
@@ -3426,7 +3854,7 @@ def test_subagent_pipeline_timeout_is_total_deadline():
         return thread
 
     def slow_wait(agent_id, **kwargs):
-        release_waits.wait(timeout=1)
+        release_waits.wait(timeout=10)
         return {"status": "success", "result": f"late {agent_id}"}
 
     try:
@@ -3437,9 +3865,9 @@ def test_subagent_pipeline_timeout_is_total_deadline():
         ):
             started = time.perf_counter()
             results = subagent_pipeline(
-                [("a", "task A"), ("b", "task B"), ("c", "task C")],
+                items,
                 lambda item, prev: item,
-                timeout=0.05,
+                timeout=0.1,
             )
             elapsed = time.perf_counter() - started
     finally:
@@ -3447,12 +3875,8 @@ def test_subagent_pipeline_timeout_is_total_deadline():
         for thread in created_threads:
             thread.join(timeout=1)
 
-    assert elapsed < 0.12
-    assert [item[0]["status"] for item in results] == [
-        "timeout",
-        "timeout",
-        "timeout",
-    ]
+    assert elapsed < 2
+    assert [item[0]["status"] for item in results] == ["timeout"] * len(items)
 
 
 def test_subagent_pipeline_timeout_result_is_stable_snapshot():
@@ -3501,6 +3925,647 @@ def test_subagent_pipeline_timeout_result_is_stable_snapshot():
 
     assert results[0][1]["status"] == "timeout"
     assert "timed out" in results[0][1]["result"]
+
+
+def test_subagent_pipeline_does_not_spawn_next_stage_after_timeout(
+    join_pipeline_cleanup,
+) -> None:
+    """A late result must not start the next stage (gptme/gptme#6155)."""
+    import threading
+    from types import SimpleNamespace
+
+    from gptme.tools.subagent import batch, subagent_pipeline
+
+    now = 0.0
+    stage_1_wait = threading.Event()
+    release_stage_1 = threading.Event()
+    workers: list[threading.Thread] = []
+
+    class DeadlineThread(threading.Thread):
+        def join(self, timeout: float | None = None) -> None:
+            nonlocal now
+            assert stage_1_wait.wait(timeout=5)
+            now = 10.0
+
+    def wait(agent_id: str, **kwargs: object) -> dict[str, str]:
+        if agent_id == "item-s1":
+            workers.append(threading.current_thread())
+            stage_1_wait.set()
+            assert release_stage_1.wait(timeout=5)
+        return {"status": "success", "result": agent_id}
+
+    with (
+        patch.object(batch, "time", SimpleNamespace(monotonic=lambda: now)),
+        patch.object(
+            batch,
+            "threading",
+            SimpleNamespace(
+                Thread=DeadlineThread, Lock=threading.Lock, Event=threading.Event
+            ),
+        ),
+        patch.object(batch, "subagent") as spawn,
+        patch.object(batch, "subagent_wait", side_effect=wait),
+        patch.object(batch, "subagent_cancel") as cancel,
+    ):
+        try:
+            results = subagent_pipeline(
+                [("item", "do work")],
+                lambda item, prev: item,
+                lambda item, prev: prev,
+                lambda item, prev: prev,
+                timeout=10,
+            )
+            assert [r["status"] for r in results[0]] == [
+                "success",
+                "timeout",
+                "timeout",
+            ]
+        finally:
+            release_stage_1.set()
+            for worker in workers:
+                threading.Thread.join(worker, timeout=5)
+                assert not worker.is_alive()
+
+    join_pipeline_cleanup()
+    assert [call.kwargs["agent_id"] for call in spawn.call_args_list] == [
+        "item-s0",
+        "item-s1",
+    ]
+    cancel.assert_called_once_with("item-s1", _attempt=spawn.return_value)
+
+
+def test_subagent_pipeline_repolls_running_stage_within_deadline():
+    """A fractional remaining timeout and a running reply must not cut a stage short."""
+    from types import SimpleNamespace
+
+    from gptme.tools.subagent import batch, subagent_pipeline
+
+    now = 0.0
+    waits: list[tuple[str, int]] = []
+
+    def first_stage(item, prev):
+        nonlocal now
+        now = 0.25
+        return item
+
+    def wait_for_stage(agent_id, *, timeout, max_result_chars, _attempt):
+        nonlocal now
+        waits.append((agent_id, timeout))
+        if len(waits) == 1:
+            now = 1.0
+            return {"status": "running", "result": None}
+        if agent_id == "item-s0":
+            now = 9.5
+        return {"status": "success", "result": agent_id}
+
+    with (
+        patch.object(batch, "time", SimpleNamespace(monotonic=lambda: now)),
+        patch.object(batch, "subagent") as spawn,
+        patch.object(batch, "subagent_wait", side_effect=wait_for_stage),
+        patch.object(batch, "subagent_cancel") as cancel,
+    ):
+        results = subagent_pipeline(
+            [("item", "task")],
+            first_stage,
+            lambda item, prev: f"next: {prev}",
+            timeout=10,
+        )
+
+    assert [r["status"] for r in results[0]] == ["success", "success"]
+    assert waits == [("item-s0", 10), ("item-s0", 9), ("item-s1", 1)]
+    assert spawn.call_args.kwargs["prompt"] == "next: item-s0"
+    cancel.assert_not_called()
+
+
+def test_subagent_pipeline_cancels_running_stage_at_deadline(join_pipeline_cleanup):
+    """A running stage stays tracked when the worker notices the deadline first."""
+    from types import SimpleNamespace
+
+    from gptme.tools.subagent import batch, subagent_pipeline
+
+    now = 0.0
+
+    def wait_until_deadline(*args, **kwargs):
+        nonlocal now
+        now = 10.0
+        return {"status": "running", "result": None}
+
+    with (
+        patch.object(batch, "time", SimpleNamespace(monotonic=lambda: now)),
+        patch.object(batch, "subagent") as spawn,
+        patch.object(batch, "subagent_wait", side_effect=wait_until_deadline) as wait,
+        patch.object(batch, "subagent_cancel") as cancel,
+    ):
+        results = subagent_pipeline(
+            [("item", "task")],
+            lambda item, prev: item,
+            lambda item, prev: item,
+            timeout=10,
+        )
+
+    assert [r["status"] for r in results[0]] == ["timeout", "timeout"]
+    join_pipeline_cleanup()
+    spawn.assert_called_once()
+    wait.assert_called_once()
+    cancel.assert_called_once_with("item-s0", _attempt=spawn.return_value)
+
+
+@pytest.mark.parametrize(
+    "state", ["live", "reused-id", "reused-id-cached", "continuation"]
+)
+def test_subagent_pipeline_accounts_for_running_stage_at_deadline(
+    tmp_path: Path,
+    state: str,
+    join_pipeline_cleanup,
+) -> None:
+    """Use the original attempt's persisted usage, never the ID's new holder."""
+    import threading
+    from types import SimpleNamespace
+
+    from gptme.tools.subagent import SubagentBudget, api, batch, subagent_pipeline
+    from gptme.tools.subagent.types import (
+        ReturnType,
+        Subagent,
+        _subagents,
+        _subagents_lock,
+        set_subagent_result_if_absent,
+    )
+
+    now = 0.0
+    replace_id = state != "live"
+    continued = state == "continuation"
+    original, replacement = (
+        Subagent(
+            agent_id="item-s0",
+            prompt=run,
+            thread=MagicMock(spec=threading.Thread),
+            logdir=tmp_path / ("original" if continued else run),
+            started_at=1 if run == "original" else 2,
+            model=None,
+        )
+        for run in ("original", "replacement")
+    )
+
+    def write_usage(attempt: Subagent, usage: int) -> None:
+        attempt.logdir.mkdir(exist_ok=True)
+        (attempt.logdir / "conversation.jsonl").write_text(
+            f'{{"metadata": {{"usage": {{"output_tokens": {usage}}}}}}}\n'
+        )
+
+    write_usage(original, 8)
+    if not continued:
+        write_usage(replacement, 999)
+
+    def spawn(**kwargs: object) -> Subagent:
+        with _subagents_lock:
+            _subagents.append(original)
+        return original
+
+    def wait(*args: object, **kwargs: object) -> dict[str, str]:
+        nonlocal now
+        if replace_id:
+            with _subagents_lock:
+                if continued:
+                    _subagents.remove(original)
+                _subagents.append(replacement)
+            if continued:
+                write_usage(replacement, 999)
+            if state == "reused-id-cached":
+                assert set_subagent_result_if_absent(
+                    "item-s0",
+                    ReturnType("success", "replacement done", output_tokens=999),
+                    attempt=replacement,
+                )
+        now = 10.0
+        return {"status": "running"}
+
+    budget = SubagentBudget(total=10)
+    budget.record(2)
+    try:
+        with (
+            patch.object(batch, "time", SimpleNamespace(monotonic=lambda: now)),
+            patch.object(batch, "subagent", side_effect=spawn) as spawn_mock,
+            patch.object(batch, "subagent_wait", side_effect=wait),
+            patch.object(api, "_find_subagent", wraps=api._find_subagent) as lookup,
+        ):
+            result = subagent_pipeline(
+                [("item", "task")], lambda item, prev: item, timeout=10, budget=budget
+            )
+            assert result[0][0]["status"] == "timeout"
+            assert budget.spent() == (2 if continued else 10)
+            join_pipeline_cleanup()
+            lookup.assert_not_called()
+            assert not (replacement.logdir / "control.jsonl").exists()
+            assert (original.logdir / "control.jsonl").exists() is not replace_id
+            if not continued:
+                next_result = subagent_pipeline(
+                    [("item", "task")],
+                    lambda item, prev: item,
+                    timeout=10,
+                    budget=budget,
+                )
+                assert next_result[0][0]["status"] == "budget_exceeded"
+            spawn_mock.assert_called_once()
+    finally:
+        with _subagents_lock:
+            _subagents[:] = [
+                s for s in _subagents if s is not original and s is not replacement
+            ]
+
+
+def test_pipeline_spawns_and_waits_using_its_internal_handle() -> None:
+    """Exercise actual spawn/wait and the public API using only a fake worker."""
+    from inspect import signature
+
+    from gptme.tools.base import callable_signature
+    from gptme.tools.subagent import (
+        SubagentBudget,
+        api,
+        subagent_cancel,
+        subagent_pipeline,
+        subagent_wait,
+        tool,
+    )
+    from gptme.tools.subagent.types import ReturnType, set_subagent_result_if_absent
+
+    def fake_executor(*, agent_id: str, **kwargs: object) -> None:
+        set_subagent_result_if_absent(
+            agent_id, ReturnType("success", "done", output_tokens=7)
+        )
+
+    budget = SubagentBudget(total=10)
+    with (
+        patch.object(api._exec, "_create_subagent_thread", side_effect=fake_executor),
+        patch.object(api, "_find_subagent", wraps=api._find_subagent) as lookup,
+    ):
+        rows = subagent_pipeline(
+            [("item", "task")], lambda item, prev: item, timeout=10, budget=budget
+        )
+        lookup.assert_not_called()
+
+    assert rows[0][0]["status"] == "success"
+    assert budget.spent() == 7
+    # IPython renders the public signature from runtime annotations rather
+    # than inspect.signature(), which the native tool registry uses.
+    assert callable_signature(subagent).startswith(
+        "subagent(agent_id: str, prompt: str,"
+    )
+    assert subagent.__doc__ == api._spawn_subagent.__doc__
+    assert tool.functions is not None
+    for public in (subagent, subagent_cancel, subagent_wait):
+        function = next(f for f in tool.functions if f.name == public.__name__)
+        assert [p.name for p in function.parameters] == list(
+            signature(public).parameters
+        )
+        assert all(not p.name.startswith("_") for p in function.parameters)
+
+
+@pytest.mark.parametrize(
+    ("status", "later"), [("success", "timeout"), ("failure", "skipped")]
+)
+def test_subagent_pipeline_accounts_for_terminal_stage_racing_stop(
+    tmp_path: Path, status: str, later: str
+) -> None:
+    """The worker has a terminal outcome but has not yet committed its budget.
+
+    The sweep counts its usage and reports the outcome, not "timeout".
+    """
+    import threading
+    from types import SimpleNamespace
+
+    from gptme.tools.subagent import SubagentBudget, batch, subagent_pipeline
+    from gptme.tools.subagent.types import Subagent
+
+    main = threading.current_thread()
+    ready = threading.Event()
+    release = threading.Event()
+    workers: list[threading.Thread] = []
+    attempt = Subagent("item-s0", "task", None, tmp_path, None)
+
+    class TerminalResult(dict):
+        def get(self, key: str, default: object = None) -> object:
+            if key == "output_tokens" and threading.current_thread() is not main:
+                workers.append(threading.current_thread())
+                ready.set()
+                assert release.wait(timeout=5)
+            return super().get(key, default)
+
+    class DeadlineThread(threading.Thread):
+        def join(self, timeout: float | None = None) -> None:
+            assert ready.wait(timeout=5)
+
+    budget = SubagentBudget(total=10)
+    finished = TerminalResult(status=status, result="done", output_tokens=7)
+
+    with (
+        patch.object(
+            batch,
+            "threading",
+            SimpleNamespace(
+                Thread=DeadlineThread, Lock=threading.Lock, Event=threading.Event
+            ),
+        ),
+        patch.object(batch, "subagent", return_value=attempt) as spawn,
+        patch.object(batch, "subagent_wait", return_value=finished),
+        patch.object(batch, "subagent_cancel") as cancel,
+    ):
+        try:
+            result = subagent_pipeline(
+                [("item", "task")],
+                lambda item, prev: item,
+                lambda item, prev: prev,
+                timeout=10,
+                budget=budget,
+            )
+            assert [r["status"] for r in result[0]] == [status, later]
+            assert budget.spent() == 7
+            cancel.assert_not_called()
+        finally:
+            release.set()
+            for worker in workers:
+                threading.Thread.join(worker, timeout=5)
+                assert not worker.is_alive()
+
+    assert budget.spent() == 7
+    assert [r["status"] for r in result[0]] == [status, later]
+    assert result[0][0]["result"] == "done"
+    spawn.assert_called_once()
+
+
+def test_subagent_pipeline_publishes_result_committed_as_stop_races(
+    tmp_path: Path,
+) -> None:
+    """A stage committed just before the stop sweep keeps its result.
+
+    Force the worker's next lock acquisition after its budget commit to wait
+    until the caller's sweep has taken its second lock. If the stage could
+    leave ``pending`` before being published, the sweep would report it as
+    "timeout" even though its tokens were charged.
+    """
+    import threading
+    from types import SimpleNamespace
+
+    from gptme.tools.subagent import SubagentBudget, batch, subagent_pipeline
+    from gptme.tools.subagent.types import Subagent
+
+    main = threading.current_thread()
+    committed = threading.Event()
+    swept = threading.Event()
+    main_acquires: list[object] = []
+    worker_waited: list[bool] = []
+    workers: list[threading.Thread] = []
+    attempt = Subagent("item-s0", "task", None, tmp_path, None)
+
+    class RacingLock:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+
+        def __enter__(self) -> "RacingLock":
+            if committed.is_set():
+                if threading.current_thread() is main:
+                    main_acquires.append(self)
+                    if len(main_acquires) == 2:
+                        swept.set()
+                elif not worker_waited:
+                    # Bounded: if the worker holds a lock the sweep needs,
+                    # the sweep cannot advance and this wait times out.
+                    worker_waited.append(swept.wait(timeout=0.5))
+            self._lock.acquire()
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._lock.release()
+
+    class CommitBudget(SubagentBudget):
+        def record(self, tokens: int) -> None:
+            super().record(tokens)
+            if threading.current_thread() is not main:
+                workers.append(threading.current_thread())
+                committed.set()
+
+    class DeadlineThread(threading.Thread):
+        def join(self, timeout: float | None = None) -> None:
+            assert committed.wait(timeout=5)
+
+    budget = CommitBudget(total=10)
+    with (
+        patch.object(
+            batch,
+            "threading",
+            SimpleNamespace(
+                Thread=DeadlineThread, Lock=RacingLock, Event=threading.Event
+            ),
+        ),
+        patch.object(batch, "subagent", return_value=attempt),
+        patch.object(
+            batch,
+            "subagent_wait",
+            return_value={"status": "success", "result": "done", "output_tokens": 7},
+        ),
+        patch.object(batch, "subagent_cancel") as cancel,
+    ):
+        result = subagent_pipeline(
+            [("item", "task")], lambda item, prev: item, timeout=10, budget=budget
+        )
+        for worker in workers:
+            threading.Thread.join(worker, timeout=5)
+            assert not worker.is_alive()
+
+    assert worker_waited, "worker never reached the post-commit publish"
+    assert result[0][0]["status"] == "success"
+    assert budget.spent() == 7
+    cancel.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("use_subprocess", "use_acp", "registered"),
+    [(False, False, False), (True, False, True), (True, True, False)],
+)
+def test_subagent_pipeline_sets_registration_hook_only_for_subprocess(
+    use_subprocess: bool, use_acp: bool, registered: bool
+) -> None:
+    """Thread/ACP stages must not expose the hook to nested subprocess spawns."""
+    from gptme.tools.subagent import api, batch, subagent_pipeline
+
+    seen: list[object] = []
+    after_spawn: list[object] = []
+
+    def spawn(**kwargs: object) -> MagicMock:
+        seen.append(api._pipeline_subprocess_registration.get())
+        return MagicMock()
+
+    def wait(*args: object, **kwargs: object) -> dict[str, str]:
+        # Same worker context as the spawn: the hook must be reset by now.
+        after_spawn.append(api._pipeline_subprocess_registration.get())
+        return {"status": "success", "result": "ok"}
+
+    with (
+        patch.object(batch, "subagent", side_effect=spawn),
+        patch.object(batch, "subagent_wait", side_effect=wait),
+    ):
+        results = subagent_pipeline(
+            [("item", "task")],
+            lambda item, prev: item,
+            timeout=10,
+            use_subprocess=use_subprocess,
+            use_acp=use_acp,
+        )
+
+    assert results[0][0]["status"] == "success"
+    assert len(seen) == 1
+    assert (seen[0] is not None) is registered
+    assert after_spawn == [None]
+
+
+def test_subagent_pipeline_does_not_spawn_after_prompt_crosses_deadline():
+    """A stage that has not spawned by the deadline must stay unstarted."""
+    from types import SimpleNamespace
+
+    from gptme.tools.subagent import batch, subagent_pipeline
+
+    now = 0.0
+
+    def build_prompt(item, prev):
+        nonlocal now
+        now = 10.0
+        return item
+
+    with (
+        patch.object(batch, "time", SimpleNamespace(monotonic=lambda: now)),
+        patch.object(batch, "subagent") as spawn,
+        patch.object(batch, "subagent_wait") as wait,
+        patch.object(batch, "subagent_cancel") as cancel,
+    ):
+        results = subagent_pipeline([("item", "task")], build_prompt, timeout=10)
+
+    assert results[0][0]["status"] == "timeout"
+    spawn.assert_not_called()
+    wait.assert_not_called()
+    cancel.assert_not_called()
+
+
+def test_subagent_pipeline_cancels_late_spawn_once():
+    """The caller must not cancel an ID until the worker has spawned it."""
+    import threading
+    from types import SimpleNamespace
+
+    from gptme.tools.subagent import batch, subagent_pipeline
+
+    spawning = threading.Event()
+    release_spawn = threading.Event()
+    worker_threads: list[threading.Thread] = []
+
+    class DeadlineThread(threading.Thread):
+        def join(self, timeout=None):
+            # Simulate the caller's join expiring in the middle of spawn.
+            assert spawning.wait(timeout=5)
+
+    def fake_spawn(**kwargs):
+        worker_threads.append(threading.current_thread())
+        spawning.set()
+        assert release_spawn.wait(timeout=5)
+
+    with (
+        patch.object(
+            batch,
+            "threading",
+            SimpleNamespace(
+                Thread=DeadlineThread, Lock=threading.Lock, Event=threading.Event
+            ),
+        ),
+        patch.object(batch, "subagent", side_effect=fake_spawn),
+        patch.object(batch, "subagent_wait") as wait,
+        patch.object(batch, "subagent_cancel") as cancel,
+    ):
+        try:
+            results = subagent_pipeline(
+                [("item", "task")], lambda item, prev: item, timeout=10
+            )
+            assert results[0][0]["status"] == "timeout"
+            cancel.assert_not_called()
+        finally:
+            release_spawn.set()
+            for worker in worker_threads:
+                threading.Thread.join(worker, timeout=5)
+
+        cancel.assert_called_once_with("item-s0", _attempt=None)
+        wait.assert_not_called()
+
+
+def test_subagent_pipeline_late_wait_error_does_not_cancel_reused_id(
+    tmp_path: Path,
+    join_pipeline_cleanup,
+) -> None:
+    """A timed-out worker must not cancel a newer run after the caller's sweep."""
+    import threading
+    from types import SimpleNamespace
+
+    from gptme.tools.subagent import batch, subagent_pipeline
+    from gptme.tools.subagent.types import Subagent
+
+    wait_started = threading.Event()
+    release_wait = threading.Event()
+    old_workers: list[threading.Thread] = []
+    cancelled_runs: list[str] = []
+    current_run = ""
+
+    class DeadlineThread(threading.Thread):
+        def join(self, timeout: float | None = None) -> None:
+            # Let the caller's join expire deterministically during the wait.
+            assert wait_started.wait(timeout=5)
+
+    def spawn(agent_id: str, prompt: str, **kwargs: object) -> Subagent:
+        nonlocal current_run
+        assert agent_id == "item-s0"
+        current_run = prompt
+        return Subagent(agent_id, prompt, None, tmp_path / prompt, None)
+
+    def wait(agent_id: str, **kwargs: object) -> dict[str, str]:
+        if current_run == "original":
+            old_workers.append(threading.current_thread())
+            wait_started.set()
+            assert release_wait.wait(timeout=5)
+            raise OSError("late wait error")
+        release_wait.set()
+        threading.Thread.join(old_workers[0], timeout=5)
+        assert not old_workers[0].is_alive()
+        return {"status": "success", "result": "new run finished"}
+
+    def cancel(agent_id: str, **kwargs: object) -> None:
+        assert agent_id == "item-s0"
+        cancelled_runs.append(current_run)
+
+    with (
+        patch.object(batch, "subagent", spawn),
+        patch.object(batch, "subagent_wait", wait),
+        patch.object(batch, "subagent_cancel", cancel),
+    ):
+        try:
+            with patch.object(
+                batch,
+                "threading",
+                SimpleNamespace(
+                    Thread=DeadlineThread, Lock=threading.Lock, Event=threading.Event
+                ),
+            ):
+                original = subagent_pipeline(
+                    [("item", "original")], lambda item, prev: item, timeout=10
+                )
+            assert original[0][0]["status"] == "timeout"
+            join_pipeline_cleanup()
+            assert cancelled_runs == ["original"]
+
+            replacement = subagent_pipeline(
+                [("item", "replacement")], lambda item, prev: item, timeout=10
+            )
+            assert replacement == [
+                [{"status": "success", "result": "new run finished"}]
+            ]
+            assert cancelled_runs == ["original"]
+        finally:
+            release_wait.set()
+            for worker in old_workers:
+                threading.Thread.join(worker, timeout=5)
 
 
 def test_subagent_pipeline_uses_full_agent_id_format():
@@ -3610,6 +4675,62 @@ def test_subagent_wait_any_raises_on_empty_list():
         subagent_wait_any([])
 
 
+def test_subagent_wait_any_raises_on_unknown_id(tmp_path: Path):
+    """An unknown ID must raise before waiting instead of winning as a failure."""
+    import threading
+
+    from gptme.tools.subagent import Subagent, _subagents_lock, subagent_wait_any
+
+    release = threading.Event()
+    logdir = tmp_path / "real"
+    logdir.mkdir()
+    thread = threading.Thread(target=release.wait, daemon=True)
+    real = Subagent(
+        agent_id="wait-any-real",
+        prompt="real task",
+        thread=thread,
+        logdir=logdir,
+        model=None,
+    )
+    with _subagents_lock:
+        _subagents.append(real)
+    thread.start()
+    try:
+        with pytest.raises(ValueError, match="not found"):
+            subagent_wait_any(["wait-any-real", "wait-any-reall"], timeout=5)
+        assert real.is_running()
+    finally:
+        release.set()
+        thread.join(timeout=5)
+        with _subagents_lock:
+            _subagents.remove(real)
+
+
+@contextmanager
+def _registered_wait_agents(*agent_ids: str):
+    """Register lightweight agents so wait_any's up-front ID check succeeds."""
+    from gptme.tools.subagent import Subagent, _subagents_lock
+
+    agents = [
+        Subagent(
+            agent_id=aid,
+            prompt="test",
+            thread=None,
+            logdir=Path("/tmp"),
+            model=None,
+        )
+        for aid in agent_ids
+    ]
+    with _subagents_lock:
+        _subagents.extend(agents)
+    try:
+        yield
+    finally:
+        with _subagents_lock:
+            for sa in agents:
+                _subagents.remove(sa)
+
+
 def test_subagent_wait_any_returns_first_completed():
     """subagent_wait_any should return the first agent that completes."""
     from unittest.mock import patch
@@ -3625,13 +4746,17 @@ def test_subagent_wait_any_returns_first_completed():
         # "slow" blocks longer — in practice the thread pool handles it
         return {"status": "success", "result": "slow result"}
 
-    with patch("gptme.tools.subagent.batch.subagent_wait", side_effect=fake_wait):
+    with (
+        _registered_wait_agents("fast", "slow"),
+        patch("gptme.tools.subagent.batch.subagent_wait", side_effect=fake_wait),
+    ):
         first_id, result = subagent_wait_any(["fast", "slow"], timeout=10)
 
     assert first_id in ("fast", "slow")
     assert result["status"] == "success"
 
 
+@pytest.mark.slow
 def test_subagent_wait_any_timeout_raises():
     """subagent_wait_any should raise TimeoutError when all agents keep running."""
     from unittest.mock import patch
@@ -3647,6 +4772,7 @@ def test_subagent_wait_any_timeout_raises():
         return {"status": "running", "result": None}
 
     with (
+        _registered_wait_agents("a", "b"),
         patch(
             "gptme.tools.subagent.batch.subagent_wait", side_effect=still_running_wait
         ),
@@ -3676,6 +4802,50 @@ def test_batch_job_wait_any_returns_first():
     assert first_id in ("a", "b", "c")
     assert result["status"] == "success"
     assert f"result from {first_id}" in result["result"]
+
+
+def test_batch_job_wait_any_returns_child_timeout():
+    """A child's deadline is a completed result, not the caller's wait expiry."""
+    from unittest.mock import patch
+
+    from gptme.tools.subagent.batch import BatchJob
+
+    job = BatchJob(agent_ids=["expired"])
+    with patch(
+        "gptme.tools.subagent.batch.subagent_wait",
+        return_value={"status": "timeout", "result": "Process killed after 1s timeout"},
+    ):
+        first_id, result = job.wait_any(timeout=1)
+
+    assert first_id == "expired"
+    assert result["status"] == "timeout"
+    assert result["result"] == "Process killed after 1s timeout"
+    assert job.results["expired"].status == "timeout"
+    # A subsequent wait must return the same cached terminal outcome.
+    assert job.wait_any(timeout=1) == (first_id, result)
+
+
+def test_subagent_wait_any_returns_child_timeout():
+    """The public wrapper also returns a completed child's timeout result."""
+    from unittest.mock import patch
+
+    from gptme.tools.subagent import subagent_wait_any
+
+    with (
+        _registered_wait_agents("expired"),
+        patch(
+            "gptme.tools.subagent.batch.subagent_wait",
+            return_value={
+                "status": "timeout",
+                "result": "Process killed after 1s timeout",
+            },
+        ),
+    ):
+        first_id, result = subagent_wait_any(["expired"], timeout=1)
+
+    assert first_id == "expired"
+    assert result["status"] == "timeout"
+    assert result["result"] == "Process killed after 1s timeout"
 
 
 def test_batch_job_wait_any_already_done():
@@ -4139,3 +5309,156 @@ def test_session_end_teardown_cancels_planner_executors():
         _subagents[:] = _subagents[:init_count]
     with _subagent_results_lock:
         _subagent_results.clear()
+
+
+def _run_child_thread_capturing_tools(tmp_path, **kwargs) -> set[str]:
+    """Run _create_subagent_thread in a fresh thread; return the advertised tools.
+
+    A fresh ``threading.Thread`` starts with an empty ContextVar context, like a
+    real subagent child, so this exercises the child-side tool initialization
+    instead of resolving tools in the parent (the gap in the #3974 test).
+    """
+    import threading
+
+    import gptme.chat  # noqa: F401 — must import before patch.object
+    from gptme.tools.subagent.execution import _create_subagent_thread
+
+    captured: list[set[str]] = []
+
+    def fake_get_prompt(tools, *args, **kw):
+        captured.append({t.name for t in tools})
+        return []
+
+    errors: list[BaseException] = []
+
+    def run():
+        try:
+            _create_subagent_thread(
+                prompt="test",
+                logdir=tmp_path,
+                model=None,
+                context_mode="full",
+                context_include=None,
+                workspace=tmp_path,
+                parent_allow_hosts=None,
+                **kwargs,
+            )
+        except BaseException as e:  # pragma: no cover - surfaced below
+            errors.append(e)
+
+    with (
+        patch("gptme.prompts.get_prompt", side_effect=fake_get_prompt),
+        patch.object(sys.modules["gptme.chat"], "chat", MagicMock()),
+    ):
+        t = threading.Thread(target=run)
+        t.start()
+        t.join(timeout=60)
+    assert not errors, errors
+    assert captured, "child never built its prompt"
+    return captured[0]
+
+
+def test_thread_child_profile_cannot_escape_parent_allowlist(tmp_path):
+    """A profile must not re-grant tools the parent's --tools excluded (#5247 item 1).
+
+    Parent ``-t ipython,subagent,complete`` + ``profile="verifier"`` used to
+    advertise shell and read to the child.
+    """
+    names = _run_child_thread_capturing_tools(
+        tmp_path,
+        profile_name="verifier",
+        parent_tool_allowlist=["ipython", "subagent", "complete"],
+    )
+    assert "shell" not in names
+    assert "read" not in names
+    assert "complete" in names
+
+
+def test_thread_child_without_profile_keeps_parent_allowlist(tmp_path):
+    """Without a profile the child starts with the parent's tool list (#5192 item 2)."""
+    names = _run_child_thread_capturing_tools(
+        tmp_path,
+        parent_tool_allowlist=["ipython", "subagent", "complete"],
+    )
+    assert "shell" not in names
+    assert "save" not in names
+    assert {"ipython", "complete"} <= names
+
+
+def _subprocess_tools_value(tmp_path, **kwargs) -> str:
+    from gptme.tools.subagent.execution import _run_subagent_subprocess
+
+    captured_cmd: list[str] = []
+
+    def fake_popen(cmd, **kw):
+        captured_cmd[:] = cmd
+        mock = MagicMock()
+        mock.poll.return_value = None
+        mock.args = cmd
+        return mock
+
+    logdir = tmp_path / "logs"
+    logdir.mkdir()
+    with patch("gptme.tools.subagent.execution.subprocess.Popen", fake_popen):
+        _run_subagent_subprocess(
+            prompt="task",
+            logdir=logdir,
+            model=None,
+            workspace=tmp_path,
+            parent_allow_hosts=None,
+            **kwargs,
+        )
+    return captured_cmd[captured_cmd.index("--tools") + 1]
+
+
+def test_subprocess_profile_filtered_by_parent_allowlist(tmp_path):
+    """Subprocess --tools must honor both parent and read-only profile limits."""
+    value = _subprocess_tools_value(
+        tmp_path,
+        profile="verifier",
+        parent_tool_allowlist=["ipython", "chats", "subagent", "complete"],
+    )
+    tools = value.split(",")
+    assert "shell" not in tools
+    assert "read" not in tools
+    assert "ipython" not in tools
+    assert "chats" in tools
+    assert {"complete", "clarify", "progress", "yield"} <= set(tools)
+
+
+def test_subprocess_without_profile_uses_parent_allowlist(tmp_path):
+    value = _subprocess_tools_value(
+        tmp_path, parent_tool_allowlist=["ipython", "subagent", "complete"]
+    )
+    assert value == "ipython,subagent,complete,clarify,progress,yield"
+
+
+def test_subprocess_parent_glob_allowlist_expanded_to_names(tmp_path):
+    """The CLI --tools rejects globs, so parent patterns are expanded."""
+    value = _subprocess_tools_value(tmp_path, parent_tool_allowlist=["ipy*"])
+    assert value.split(",")[0] == "ipython"
+    assert "*" not in value
+
+
+def test_subagent_passes_parent_allowlist_to_child(monkeypatch):
+    """subagent() captures the allowlist in the parent context, before the thread."""
+    import threading
+
+    from gptme.tools import set_session_allowlist
+    from gptme.tools.subagent import api as subagent_api
+
+    seen: list[list[str] | None] = []
+    done = threading.Event()
+
+    def fake_thread(**kwargs):
+        seen.append(kwargs.get("parent_tool_allowlist"))
+        done.set()
+
+    monkeypatch.setattr(subagent_api._exec, "_create_subagent_thread", fake_thread)
+    set_session_allowlist(["ipython", "subagent", "complete"])
+    try:
+        subagent(agent_id="allowlist-capture", prompt="x")
+        assert done.wait(10)
+    finally:
+        set_session_allowlist(None)
+    assert seen == [["ipython", "subagent", "complete"]]

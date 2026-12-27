@@ -365,6 +365,66 @@ class TestSkillMatching:
         # Should have no matches
         assert len(results) == 0
 
+    @staticmethod
+    def _skill(name: str) -> Lesson:
+        return Lesson(
+            title=f"{name} skill",
+            category="skills",
+            description="",
+            body="content",
+            metadata=LessonMetadata(name=name),
+            path=Path(f"/skills/{name}/SKILL.md"),
+        )
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "send the email",
+            "the backend is down",
+            "this will depend on CI",
+            "the PR is pending review",
+            "end",
+            "we reached the end of the file",
+            "path/to/end",
+            "use /endpoint here",
+        ],
+    )
+    def test_short_skill_name_needs_explicit_invocation(self, message):
+        """A short common-word name never matches as a substring or plain word (#4869)."""
+        results = LessonMatcher().match([self._skill("end")], MatchContext(message))
+        assert results == []
+
+    @pytest.mark.parametrize(
+        "message",
+        ["/end", "please /end now", "/skill:end", "skill:end", "run the end skill"],
+    )
+    def test_short_skill_name_explicit_invocation_matches(self, message):
+        results = LessonMatcher().match([self._skill("end")], MatchContext(message))
+        assert len(results) == 1
+        assert results[0].matched_by == ["skill:end"]
+
+    @pytest.mark.parametrize(
+        ("name", "message"),
+        [
+            ("ship", "a long relationship"),
+            ("spec", "inspect the logs"),
+            ("auth", "the commit author"),
+            ("plan", "an explanation"),
+            ("python-repl", "mypython-repl wrapper"),
+            ("python-repl", "notpythonrepl"),
+            ("debugging", "the debuggingtools package"),
+        ],
+    )
+    def test_skill_name_not_matched_inside_words(self, name, message):
+        results = LessonMatcher().match([self._skill(name)], MatchContext(message))
+        assert results == []
+
+    def test_long_skill_name_matches_on_word_boundary(self):
+        results = LessonMatcher().match(
+            [self._skill("debugging")], MatchContext("start debugging, please")
+        )
+        assert len(results) == 1
+
     def test_deduplication_by_resolved_path(self, tmp_path):
         """Test that duplicate lessons (same resolved path) are deduplicated.
 
@@ -535,3 +595,135 @@ class TestToolMatching:
         results = matcher.match(lessons, context)
 
         assert len(results) == 0
+
+
+# --- realpath resolver (dedupe without per-file realpath) ---------------------
+
+
+def _tree(tmp_path):
+    import os
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "a.md").write_text("a")
+    (real / "b.md").write_text("b")
+    (tmp_path / "dirlink").symlink_to(real, target_is_directory=True)
+    (tmp_path / "filelink.md").symlink_to(real / "a.md")
+    (tmp_path / "dangling.md").symlink_to(tmp_path / "missing.md")
+    os.makedirs(tmp_path / "x" / "..", exist_ok=True)
+    return [
+        real / "a.md",
+        real / "b.md",
+        tmp_path / "dirlink" / "a.md",  # via directory symlink
+        tmp_path / "filelink.md",  # file symlink
+        tmp_path / "dangling.md",  # dangling link
+        tmp_path / "x" / ".." / "real" / "a.md",  # non-normalized
+        tmp_path / "real" / "nonexistent.md",
+    ]
+
+
+def test_realpath_resolver_equals_os_realpath(tmp_path):
+    import os
+
+    from gptme.lessons.matcher import _RealpathResolver
+
+    resolve = _RealpathResolver()
+    for path in _tree(tmp_path):
+        assert resolve(path) == os.path.realpath(path), path
+        assert resolve(str(path)) == os.path.realpath(path), path
+
+
+def test_realpath_resolver_resolves_each_directory_once(tmp_path, monkeypatch):
+    import os
+
+    from gptme.lessons.matcher import _RealpathResolver
+
+    d = tmp_path / "lessons"
+    d.mkdir()
+    files = []
+    for i in range(50):
+        (d / f"l{i}.md").write_text("x")
+        files.append(d / f"l{i}.md")
+    calls: list[str] = []
+    real = os.path.realpath
+
+    def counting_realpath(p, **kw):
+        calls.append(p)
+        return real(p, **kw)
+
+    monkeypatch.setattr(os.path, "realpath", counting_realpath)
+    resolve = _RealpathResolver()
+    for f in files:
+        resolve(f)
+    assert len(calls) == 1
+
+
+def test_match_dedupes_symlinked_duplicates(tmp_path):
+    from gptme.lessons.matcher import LessonMatcher, MatchContext
+    from gptme.lessons.parser import Lesson, LessonMetadata
+
+    paths = _tree(tmp_path)[:4]
+
+    def mk(p):
+        return Lesson(
+            path=p,
+            metadata=LessonMetadata(keywords=["alpha"]),
+            title="t",
+            description="",
+            category="c",
+            body="",
+        )
+
+    lessons = [mk(p) for p in paths]
+    results = LessonMatcher().match(lessons, MatchContext(message="alpha"))
+    # a.md (3 aliases) and b.md -> two distinct physical files
+    assert len(results) == 2
+    assert [r.lesson.path for r in results] == [paths[0], paths[1]]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["end", "spec", "python-repl", "code-review", "Pre-Commit", "İstanbul", "straße"],
+)
+@pytest.mark.parametrize(
+    "message",
+    [
+        "",
+        "please /end now",
+        "use skill:end please",
+        "the end skill",
+        "send the backend",
+        "run python repl here",
+        "run pythonrepl here",
+        "run python-repl here",
+        "do a code review of this",
+        "xcode-review",
+        "code-reviews",
+        "pre commit hook",
+        "precommit",
+        "/skill:spec and /spec",
+        "spec",
+        "i̇stanbul trip",
+        "STRASSE and straße",
+    ],
+)
+def test_skill_name_mentioned_equals_regex(name, message):
+    """The literal prefilter must never change the regex result."""
+    from gptme.lessons.matcher import _skill_name_mentioned, _skill_name_pattern
+
+    lowered = message.lower()
+    assert _skill_name_mentioned(name, lowered) == bool(
+        _skill_name_pattern(name).search(lowered)
+    )
+
+
+def test_skill_name_mentioned_literals_cover_every_form():
+    from gptme.lessons.matcher import _skill_name_literals, _skill_name_pattern
+
+    for name in ["end", "python-repl", "Code-Review"]:
+        for literal in _skill_name_literals(name):
+            assert literal in name.lower() or literal in {
+                name.lower().replace("-", " "),
+                name.lower().replace("-", ""),
+            }
+    assert _skill_name_pattern("python-repl").search("python repl")

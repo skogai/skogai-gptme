@@ -13,7 +13,7 @@ from gptme.prompts import (
     prompt_tools,
     prompt_user,
 )
-from gptme.tools import ToolFormat, clear_tools, init_tools
+from gptme.tools import ToolFormat, ToolSpec, clear_tools, get_tools, init_tools
 
 
 @pytest.mark.parametrize(
@@ -70,9 +70,10 @@ from gptme.tools import ToolFormat, clear_tools, init_tools
             True,
             [
                 "Executes shell commands",
+            ],
+            [
                 "### Examples",
             ],
-            [],
         ),
         (
             "tool",
@@ -142,26 +143,48 @@ def test_prompt_tools_reasoning_model_keeps_examples_xml():
     assert "<description>Executes shell commands" in prompt
 
 
-def test_prompt_tools_non_reasoning_model_includes_examples():
-    """Non-reasoning models should still get tool examples."""
+def test_prompt_tools_non_reasoning_model_skips_examples_native_format():
+    """Native tool-calling format skips redundant text examples for all models."""
     clear_tools()
     tools = init_tools(allowlist=["shell", "read"])
 
     prompt_without_reasoning = next(
         prompt_tools(tools, "tool", examples=True, model="openai/gpt-4o")
     ).content
-    assert "### Examples" in prompt_without_reasoning
+    assert "### Examples" not in prompt_without_reasoning
+    assert "Executes shell commands" in prompt_without_reasoning
 
 
-def test_prompt_tools_no_model_includes_examples():
-    """When no model is specified, examples should be included by default."""
+def test_prompt_tools_no_model_skips_examples_native_format():
+    """Native tool-calling format skips examples even when no model is specified."""
     clear_tools()
     tools = init_tools(allowlist=["shell", "read"])
 
     prompt_no_model = next(
         prompt_tools(tools, "tool", examples=True, model=None)
     ).content
-    assert "### Examples" in prompt_no_model
+    assert "### Examples" not in prompt_no_model
+    assert "Executes shell commands" in prompt_no_model
+
+
+def test_prompt_tools_renders_the_same_without_loaded_tools(monkeypatch):
+    """A server request thread builds the prompt with no tools loaded.
+
+    `{% if tools: X %}` sections were kept there whether or not X was described.
+    Native examples, which lost their arguments (`@shell: {}`), are left out now.
+    """
+    monkeypatch.setattr("gptme.tools.python.registered_functions", {})
+    clear_tools()
+    tools = init_tools(allowlist=["shell", "save", "patch", "ipython", "vision"])
+    loaded = next(prompt_tools(tools, "tool")).content
+
+    clear_tools()
+    unloaded = next(prompt_tools(tools, "tool")).content
+    assert get_tools() == []
+
+    assert unloaded == loaded
+    assert "@shell: {}" not in unloaded
+    assert "@save: {}" not in unloaded
 
 
 def test_prompt_tools_reasoning_model_respects_explicit_no_examples():
@@ -173,6 +196,67 @@ def test_prompt_tools_reasoning_model_respects_explicit_no_examples():
         prompt_tools(tools, "tool", examples=False, model="openai/o3")
     ).content
     assert "### Examples" not in prompt
+
+
+@pytest.mark.parametrize("tool_format", ["markdown", "xml", "tool"])
+def test_prompt_tools_describes_direct_calls_without_ipython(
+    tool_format: ToolFormat,
+):
+    """Without ipython, subagent is called directly through its own tool (#4964)."""
+    clear_tools()
+    tools = init_tools(allowlist=["shell", "subagent"])
+    assert "subagent" in {tool.name for tool in tools}
+
+    prompt = next(prompt_tools(tools, tool_format, examples=True)).content
+    clear_tools()
+    assert "Executes shell commands" in prompt
+    assert "subagent" in prompt
+    assert "call these functions directly through the 'subagent' tool" in prompt
+
+
+@pytest.mark.parametrize("tool_format", ["markdown", "xml", "tool"])
+def test_prompt_tools_omits_uncallable_function_only_tools(
+    tool_format: ToolFormat,
+):
+    """A function-only tool with no ipython and no direct call path is not described (#4953)."""
+
+    def ping() -> None:
+        """Do nothing."""
+
+    tool = ToolSpec(name="fnonly", desc="Function-only test tool", functions=[ping])
+    assert tool.is_function_only
+
+    prompt = next(prompt_tools([tool], tool_format, examples=True)).content
+    assert "fnonly" not in prompt
+
+
+def test_prompt_tools_describes_function_only_tools_with_ipython(monkeypatch):
+    # ipython registers loaded tools' functions in a module-global that
+    # clear_tools() does not reset; keep subagent's out of later tests.
+    monkeypatch.setattr("gptme.tools.python.registered_functions", {})
+    clear_tools()
+    tools = init_tools(allowlist=["shell", "subagent", "ipython"])
+
+    prompt = next(prompt_tools(tools, "markdown", examples=True)).content
+    clear_tools()
+    assert "## subagent" in prompt
+
+
+def test_function_only_examples_call_through_ipython(monkeypatch):
+    """With ipython loaded, a function-only tool's own block does nothing (#5192 item 9).
+
+    Its examples must use the ipython block: a ```chats block would get
+    "No tool call detected".
+    """
+    monkeypatch.setattr("gptme.tools.python.registered_functions", {})
+    clear_tools()
+    tools = init_tools(allowlist=["ipython", "chats", "subagent"])
+    function_only = [tool for tool in tools if tool.is_function_only]
+    assert {tool.name for tool in function_only} >= {"chats", "subagent"}
+    for tool in function_only:
+        examples = tool.get_examples("markdown")
+        assert f"```{tool.name}\n" not in examples, tool.name
+    clear_tools()
 
 
 # --- Tests for XML-sectioned system prompt sections ---
@@ -334,3 +418,25 @@ def test_prompt_project_xml_escapes_project_info(tmp_path: Path):
     # Raw special chars must not appear unescaped in the project_info portion
     assert "<template>" not in content
     assert "C++ &amp; Python" in content or "&amp;" in content
+
+
+@pytest.mark.parametrize("tool_format", ["markdown", "xml"])
+def test_shell_prompt_explains_how_to_show_commands_without_running(
+    tool_format: ToolFormat,
+):
+    """Examples-as-text requests must not be run (#6545): the prompt has to say how."""
+    from gptme.tools.shell import tool as shell_tool
+
+    prompt = shell_tool.get_tool_prompt(False, tool_format)
+    assert "runs as soon as the message ends" in prompt
+    assert "do not run them afterwards" in prompt
+    assert "never executed" in prompt
+    # "don't create files" alone must not ban read-only shell use
+    assert "create files" not in prompt
+
+
+def test_shell_prompt_native_tool_format_unchanged():
+    """Native tool-calling has no stray-codeblock hazard; keep its schema text lean."""
+    from gptme.tools.shell import tool as shell_tool
+
+    assert "runs as soon as" not in shell_tool.get_tool_prompt(False, "tool")

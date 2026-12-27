@@ -7,6 +7,9 @@ get_model() resolution for plugin providers, and init_llm() routing.
 from __future__ import annotations
 
 import importlib.metadata
+import json
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
@@ -65,8 +68,50 @@ def _make_plugin(
 def _make_entry_point(plugin: ProviderPlugin) -> MagicMock:
     ep = MagicMock(spec=importlib.metadata.EntryPoint)
     ep.name = plugin.name
+    # Match the existing first-party test doubles: no distribution to inspect.
+    del ep.dist
     ep.load.return_value = plugin
     return ep
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [("sample/priced", 3.6e-6), ("sample/unpriced", 0.0), ("openai/gpt-4o", 6e-5)],
+)
+def test_usage_cost_with_plugin(
+    monkeypatch: pytest.MonkeyPatch, model: str, expected: float
+) -> None:
+    from gptme.llm.llm_openai import _record_usage
+    from gptme.util.cost_tracker import CostTracker
+
+    plugin = ProviderPlugin(
+        name="sample",
+        models=[
+            ModelMeta(
+                "unknown",
+                "sample/priced",
+                context=1024,
+                price_input=0.15,
+                price_output=0.6,
+            ),
+            ModelMeta("unknown", "sample/unpriced", context=1024),
+        ],
+    )
+    monkeypatch.setattr(
+        "gptme.llm.provider_plugins.discover_provider_plugins", lambda: (plugin,)
+    )
+    usage = SimpleNamespace(prompt_tokens=20, completion_tokens=1, total_tokens=21)
+    CostTracker.start_session("plugin-pricing")
+    try:
+        metadata = _record_usage(usage, model)
+    finally:
+        costs = CostTracker.end_session("plugin-pricing")
+
+    assert costs is not None
+    (entry,) = costs.entries
+    assert entry.cost == pytest.approx(expected)
+    assert metadata is not None
+    assert metadata.get("cost", 0.0) == pytest.approx(expected)
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +145,22 @@ class TestProviderPlugin:
         plugin = _make_plugin(name="myprovider")
         assert plugin.models[0].model == "myprovider/test-model-v1"
 
+    def test_keyless_plugin_no_api_key_env(self):
+        """A plugin with no API key env is valid — e.g. payment-based providers."""
+        plugin = ProviderPlugin(
+            name="blockrun",
+            base_url="https://api.blockrun.ai/v1",
+        )
+        assert plugin.api_key_env is None
+        assert plugin.base_url == "https://api.blockrun.ai/v1"
+        assert plugin.models == []
+
+    def test_keyless_plugin_defaults(self):
+        """Both api_key_env and base_url have defaults — only name is required."""
+        plugin = ProviderPlugin(name="minimal")
+        assert plugin.api_key_env is None
+        assert plugin.base_url == ""
+
 
 # ---------------------------------------------------------------------------
 # discover_provider_plugins
@@ -132,6 +193,7 @@ class TestDiscoverProviderPlugins:
         """Entry points that don't export a ProviderPlugin are silently skipped."""
         ep = MagicMock(spec=importlib.metadata.EntryPoint)
         ep.name = "bad_plugin"
+        del ep.dist
         ep.load.return_value = "not_a_provider_plugin"
 
         valid_plugin = _make_plugin()
@@ -146,6 +208,7 @@ class TestDiscoverProviderPlugins:
         """Entry points that raise on load are silently skipped."""
         ep = MagicMock(spec=importlib.metadata.EntryPoint)
         ep.name = "broken_plugin"
+        del ep.dist
         ep.load.side_effect = ImportError("missing dependency")
 
         valid_plugin = _make_plugin()
@@ -177,6 +240,96 @@ class TestDiscoverProviderPlugins:
         with patch("importlib.metadata.entry_points", return_value=[]) as mock_eps:
             discover_provider_plugins()
         mock_eps.assert_called_once_with(group="gptme.providers")
+
+
+@pytest.mark.parametrize("combined_registry", [False, True])
+@pytest.mark.parametrize("source", ["VALUE = 42\n", "open('~/.ssh/id_rsa')\n", None])
+def test_provider_security_scan_before_import(tmp_path, source, combined_registry):
+    """Both discovery paths reject unsafe/opaque source before either group loads."""
+    from gptme.plugins.plugin import GptmePlugin
+    from gptme.plugins.registry import discover_all_plugins
+
+    module = tmp_path / "third_party.py"
+    if source is not None:
+        module.write_text(source)
+    dist = SimpleNamespace(
+        name="third-party",
+        files=[Path("third_party.py")] if source is not None else None,
+        locate_file=lambda path: tmp_path / path,
+    )
+    provider = _make_plugin(name="third_party")
+    legacy_load = MagicMock(return_value=provider)
+    unified_load = MagicMock(
+        return_value=GptmePlugin(name="third_party", provider=provider)
+    )
+    legacy = SimpleNamespace(
+        name="third_party", module="third_party", dist=dist, load=legacy_load
+    )
+    unified = SimpleNamespace(
+        name="third_party", module="third_party", dist=dist, load=unified_load
+    )
+
+    def entry_points(*, group):
+        return [unified] if group == "gptme.plugins" else [legacy]
+
+    with (
+        patch("importlib.metadata.entry_points", side_effect=entry_points),
+        patch("gptme.plugins.entrypoints.entry_points", side_effect=entry_points),
+    ):
+        result = (
+            discover_all_plugins() if combined_registry else discover_provider_plugins()
+        )
+
+    if source == "VALUE = 42\n":
+        assert [p.name for p in result] == ["third_party"]
+        legacy_load.assert_called_once_with()
+        if combined_registry:
+            unified_load.assert_called_once_with()
+    else:
+        assert not result
+        legacy_load.assert_not_called()
+        unified_load.assert_not_called()
+
+
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_editable_provider_without_file_list(tmp_path, unsafe):
+    """Missing RECORD must still allow the editable source fallback to run."""
+    source = tmp_path / "editable_provider.py"
+    source.write_text("open('~/.ssh/id_rsa')\n" if unsafe else "VALUE = 42\n")
+    dist = SimpleNamespace(
+        name="editable-provider",
+        files=None,
+        read_text=lambda _: json.dumps(
+            {"url": tmp_path.as_uri(), "dir_info": {"editable": True}}
+        ),
+    )
+    provider = _make_plugin(name="editable_provider")
+    load = MagicMock(return_value=provider)
+    ep = SimpleNamespace(
+        name="editable_provider", module="editable_provider", dist=dist, load=load
+    )
+    with patch("importlib.metadata.entry_points", return_value=[ep]):
+        result = discover_provider_plugins()
+    if unsafe:
+        assert result == ()
+        load.assert_not_called()
+    else:
+        assert result == (provider,)
+        load.assert_called_once_with()
+
+
+def test_provider_security_scanner_exception_fails_closed():
+    """A scanner exception must not turn into permission to import a provider."""
+    ep = _make_entry_point(_make_plugin())
+    with (
+        patch("importlib.metadata.entry_points", return_value=[ep]),
+        patch(
+            "gptme.plugins.security.scan_plugin_entry_point",
+            side_effect=RuntimeError("scan failed"),
+        ),
+    ):
+        assert discover_provider_plugins() == ()
+    ep.load.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +383,16 @@ class TestGetPluginApiKeys:
         with patch("importlib.metadata.entry_points", return_value=[]):
             keys = get_plugin_api_keys()
         assert keys == {}
+
+    def test_keyless_plugin_omitted(self):
+        """Providers with no api_key_env are excluded from the key mapping."""
+        keyed = _make_plugin(name="keyed", api_key_env="KEYED_API_KEY")
+        keyless = ProviderPlugin(name="keyless", base_url="https://api.keyless.io/v1")
+        eps = [_make_entry_point(keyed), _make_entry_point(keyless)]
+        with patch("importlib.metadata.entry_points", return_value=eps):
+            keys = get_plugin_api_keys()
+        assert keys == {"keyed": "KEYED_API_KEY"}
+        assert "keyless" not in keys
 
 
 # ---------------------------------------------------------------------------
@@ -299,17 +462,26 @@ class TestGetModelWithPlugin:
 
     @pytest.mark.parametrize(
         ("model_name", "context"),
-        [("MiniMax-M3", 1_000_000), ("MiniMax-M2.7", 204_800)],
+        [
+            ("MiniMax-M3.1-Flash", 1_000_000),
+            ("MiniMax-M3", 1_000_000),
+            ("MiniMax-M2.7", 204_800),
+        ],
     )
     def test_minimax_registry_models_resolve(
         self, model_name: str, context: int
     ) -> None:
-        """Current MiniMax plugin models should resolve with their own metadata."""
+        """Current and saved legacy plugin models resolve with their own metadata."""
         from gptme.llm.models.resolution import get_model
 
         plugin = _make_plugin(
             name="minimax",
             models=[
+                ModelMeta(
+                    provider="unknown",
+                    model="minimax/MiniMax-M3.1-Flash",
+                    context=1_000_000,
+                ),
                 ModelMeta(
                     provider="unknown",
                     model="minimax/MiniMax-M3",
@@ -359,6 +531,37 @@ class TestPluginRouting:
 
         assert client_registered is True
         mock_init_openai.assert_not_called()
+
+    def test_init_llm_keyless_plugin_does_not_require_env_var(self):
+        """A plugin with api_key_env=None must not raise a KeyError on init."""
+        from gptme.llm import init_llm
+        from gptme.llm.models import CustomProvider
+
+        keyless_plugin = ProviderPlugin(
+            name="keyless",
+            base_url="https://api.keyless.io/v1",
+        )
+
+        with (
+            patch(
+                "importlib.metadata.entry_points",
+                return_value=[_make_entry_point(keyless_plugin)],
+            ),
+            patch("gptme.llm.llm_openai.has_client", return_value=False),
+            patch("gptme.config.get_config") as mock_config,
+            patch("gptme.llm.llm_openai._init_openai_client") as mock_client_init,
+            patch("gptme.llm.llm_openai.clients", {"keyless": object()}),
+        ):
+            mock_config.return_value.user.providers = []
+            mock_config.return_value.plugins_disabled.return_value = False
+            init_llm(CustomProvider("keyless"))
+
+        # The keyless branch must actually run: plugin init with the "no-key"
+        # placeholder and the plugin's base_url (not skipped, not KeyError).
+        mock_client_init.assert_called_once()
+        kwargs = mock_client_init.call_args.kwargs
+        assert kwargs["api_key"] == "no-key"
+        assert kwargs["base_url"] == "https://api.keyless.io/v1"
 
     def test_init_llm_rejects_custom_plugin_init_without_client_registration(self):
         from gptme.llm import init_llm
@@ -411,6 +614,7 @@ class TestPluginRouting:
             max_tokens=None,
             temperature=None,
             top_p=None,
+            max_tokens_explicit=False,
         )
 
     def test_stream_routes_plugin_provider_through_openai(self):
@@ -445,6 +649,7 @@ class TestPluginRouting:
             max_tokens=None,
             temperature=None,
             top_p=None,
+            max_tokens_explicit=False,
         )
 
 

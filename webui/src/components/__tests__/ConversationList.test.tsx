@@ -1,5 +1,7 @@
 import { render, screen, fireEvent, act } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { ConversationList } from '../ConversationList';
+import { EmbeddedContextProvider } from '@/contexts/EmbeddedContext';
 import '@testing-library/jest-dom';
 import { observable } from '@legendapp/state';
 import type { ConversationSummary } from '@/types/conversation';
@@ -9,6 +11,7 @@ import { conversations$ } from '@/stores/conversations';
 
 // Mock the ApiContext
 const mockDeleteConversation = jest.fn().mockResolvedValue(undefined);
+let mockBaseUrl = 'http://localhost:5700';
 const mockGetChatConfig = jest.fn().mockResolvedValue({
   chat: {
     name: 'Test Chat',
@@ -31,9 +34,14 @@ jest.mock('@/contexts/ApiContext', () => ({
       getChatConfig: mockGetChatConfig,
       updateChatConfig: mockUpdateChatConfig,
     },
-    connectionConfig: { baseUrl: 'http://localhost:5700', apiKey: '' },
+    connectionConfig: { baseUrl: mockBaseUrl, apiKey: '' },
     isConnected$: observable(true),
   }),
+}));
+
+const mockConnectionStatus = jest.fn(() => 'connected');
+jest.mock('@/hooks/useConnectionStatus', () => ({
+  useConnectionStatus: () => mockConnectionStatus(),
 }));
 
 // Mock sonner toast
@@ -96,6 +104,7 @@ describe('ConversationList', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockBaseUrl = 'http://localhost:5700';
     conversations$.set(new Map());
   });
 
@@ -135,6 +144,39 @@ describe('ConversationList', () => {
     const item = screen.getByTestId('conversation-title');
     fireEvent.click(item);
     expect(defaultProps.onSelect).toHaveBeenCalledWith('test-conv-1', undefined);
+  });
+
+  it('leaves disconnected guidance to the embedded host when configured', () => {
+    mockConnectionStatus.mockReturnValue('disconnected');
+    try {
+      const view = renderWithProviders(<ConversationList {...defaultProps} conversations={[]} />);
+      expect(screen.getByText(/pick a server from the selector/i)).toBeInTheDocument();
+      view.unmount();
+
+      renderWithProviders(
+        <EmbeddedContextProvider hideLocalConnectionHelp>
+          <ConversationList {...defaultProps} conversations={[]} />
+        </EmbeddedContextProvider>
+      );
+      expect(screen.queryByText(/pick a server from the selector/i)).not.toBeInTheDocument();
+    } finally {
+      mockConnectionStatus.mockReturnValue('connected');
+    }
+  });
+
+  it('keeps disconnected guidance for a custom server inside an embedded host', () => {
+    mockBaseUrl = 'https://remote.example.test';
+    mockConnectionStatus.mockReturnValue('disconnected');
+    try {
+      renderWithProviders(
+        <EmbeddedContextProvider hideLocalConnectionHelp>
+          <ConversationList {...defaultProps} conversations={[]} />
+        </EmbeddedContextProvider>
+      );
+      expect(screen.getByText(/pick a server from the selector/i)).toBeInTheDocument();
+    } finally {
+      mockConnectionStatus.mockReturnValue('connected');
+    }
   });
 
   it('strips date prefix from conversation id', () => {
@@ -177,6 +219,7 @@ describe('ConversationList', () => {
       connectionError: null,
       loadError: null,
       pendingTool: null,
+      pendingElicitation: null,
       executingTool: null,
       lastCompletedTool: null,
       showInitialSystem: false,
@@ -276,9 +319,70 @@ describe('ConversationList', () => {
     document.body.removeChild(messageInput);
   });
 
-  it('shows end-of-list message when no more pages', () => {
+  const END_MESSAGE = "You've reached the end of your conversations.";
+  const manyConversations = (n: number) =>
+    Array.from({ length: n }, (_, i) =>
+      createConversation({ id: `conv-${i}`, name: `Conversation ${i}` })
+    );
+
+  it('shows end-of-list message for a long list with no more pages', () => {
+    renderWithProviders(
+      <ConversationList
+        {...defaultProps}
+        conversations={manyConversations(51)}
+        hasNextPage={false}
+      />
+    );
+    expect(screen.getByText(END_MESSAGE)).toBeInTheDocument();
+  });
+
+  it('hides end-of-list message when the list fits on one page', () => {
     renderWithProviders(<ConversationList {...defaultProps} hasNextPage={false} />);
-    expect(screen.getByText("You've reached the end of your conversations.")).toBeInTheDocument();
+    expect(screen.queryByText(END_MESSAGE)).not.toBeInTheDocument();
+  });
+
+  it('hides end-of-list message at the 50-conversation page boundary', () => {
+    renderWithProviders(
+      <ConversationList
+        {...defaultProps}
+        conversations={manyConversations(50)}
+        hasNextPage={false}
+      />
+    );
+    expect(screen.queryByText(END_MESSAGE)).not.toBeInTheDocument();
+  });
+
+  it('hides end-of-list message in a long starred-only list', () => {
+    renderWithProviders(
+      <ConversationList
+        {...defaultProps}
+        conversations={manyConversations(51).map((conv) => ({ ...conv, starred: true }))}
+        hasNextPage={false}
+      />
+    );
+    expect(screen.getByText(END_MESSAGE)).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('All: show starred only'));
+    expect(screen.getAllByTestId('conversation-title')).toHaveLength(51);
+    expect(screen.queryByText(END_MESSAGE)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('Starred: show all conversations'));
+    expect(screen.getByText(END_MESSAGE)).toBeInTheDocument();
+  });
+
+  it('hides end-of-list message while more pages exist', () => {
+    const originalObserver = globalThis.IntersectionObserver;
+    globalThis.IntersectionObserver = class {
+      observe = jest.fn();
+      unobserve = jest.fn();
+      disconnect = jest.fn();
+    } as unknown as typeof IntersectionObserver;
+    try {
+      renderWithProviders(
+        <ConversationList {...defaultProps} conversations={manyConversations(51)} hasNextPage />
+      );
+      expect(screen.queryByText(END_MESSAGE)).not.toBeInTheDocument();
+    } finally {
+      globalThis.IntersectionObserver = originalObserver;
+    }
   });
 
   it('shows fetching indicator for infinite scroll', () => {
@@ -364,52 +468,37 @@ describe('ConversationList', () => {
   // is already tested elsewhere (DeleteConversationConfirmationDialog, exportConversation utils).
 
   describe('keyboard accessibility', () => {
-    // Resolve the clickable row (role="button") from the nested title element.
-    const getRow = () => {
-      const row = screen.getByTestId('conversation-title').closest('[role="button"]');
-      expect(row).not.toBeNull();
-      return row as HTMLElement;
-    };
+    const getOpenButton = () => screen.getByRole('button', { name: 'Test Conversation' });
 
-    it('exposes the conversation row as a focusable button', () => {
+    it('opens the conversation with its title, a real button, once', async () => {
       renderWithProviders(<ConversationList {...defaultProps} />);
-      const row = getRow();
-      expect(row).toHaveAttribute('role', 'button');
-      expect(row).toHaveAttribute('tabindex', '0');
-    });
-
-    it('selects the conversation on Enter', () => {
-      renderWithProviders(<ConversationList {...defaultProps} />);
-      const row = getRow();
-      fireEvent.keyDown(row, { key: 'Enter' });
+      const user = userEvent.setup();
+      getOpenButton().focus();
+      await user.keyboard('{Enter}');
+      expect(defaultProps.onSelect).toHaveBeenCalledTimes(1);
       expect(defaultProps.onSelect).toHaveBeenCalledWith('test-conv-1', undefined);
+      await user.keyboard(' ');
+      expect(defaultProps.onSelect).toHaveBeenCalledTimes(2);
     });
 
-    it('selects the conversation on Space', () => {
+    it('still opens with a click anywhere on the row', () => {
       renderWithProviders(<ConversationList {...defaultProps} />);
-      const row = getRow();
-      fireEvent.keyDown(row, { key: ' ' });
+      fireEvent.click(screen.getByTestId('conversation-row'));
       expect(defaultProps.onSelect).toHaveBeenCalledWith('test-conv-1', undefined);
     });
 
     it('reflects selection state via aria-pressed', () => {
       const selectedId$ = observable<string | null>('test-conv-1');
       renderWithProviders(<ConversationList {...defaultProps} selectedId$={selectedId$} />);
-      expect(getRow()).toHaveAttribute('aria-pressed', 'true');
+      expect(getOpenButton()).toHaveAttribute('aria-pressed', 'true');
     });
 
-    it('does not select when Enter is pressed on a nested child element', () => {
+    it('has no button inside a button, and only title and star as Tab stops', () => {
       renderWithProviders(<ConversationList {...defaultProps} />);
-      const title = screen.getByTestId('conversation-title');
-      fireEvent.keyDown(title, { key: 'Enter' });
-      expect(defaultProps.onSelect).not.toHaveBeenCalled();
-    });
-
-    it('does not select when Space is pressed on a nested child element', () => {
-      renderWithProviders(<ConversationList {...defaultProps} />);
-      const title = screen.getByTestId('conversation-title');
-      fireEvent.keyDown(title, { key: ' ' });
-      expect(defaultProps.onSelect).not.toHaveBeenCalled();
+      const row = screen.getByTestId('conversation-row');
+      expect(row.closest('button, [role="button"]')).toBeNull();
+      expect(row.querySelector('button button')).toBeNull();
+      expect(row.querySelectorAll('button, [tabindex="0"]')).toHaveLength(2);
     });
   });
 

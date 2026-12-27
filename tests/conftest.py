@@ -1,21 +1,27 @@
 """Test configuration and shared fixtures."""
 
+import copy
 import http.server
 import json
 import logging
 import os
 import queue
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+import kill_guard
 import pytest
 import requests
+import slow_budget
 
 # Hook implementation lives in its own module so the regression test can load
 # the exact shipped code via `-p retry_compat` instead of a copy.
@@ -36,6 +42,9 @@ from gptme.tools import clear_tools
 from gptme.tools import shell as shell_module
 from gptme.tools.rag import _has_gptme_rag
 from gptme.tools.subagent import (
+    _completion_queue,
+    _progress_queue,
+    _shadowed_subagents,
     _subagent_results,
     _subagent_results_lock,
     _subagents,
@@ -44,6 +53,9 @@ from gptme.tools.subagent import (
 from gptme.tools.subagent.concurrency import _reset_slot_sem
 
 logger = logging.getLogger(__name__)
+
+# From here on no test can signal a process that this test run didn't start.
+kill_guard.install()
 
 # Set at session start if Anthropic API quota is exhausted or API key is invalid
 _anthropic_quota_exhausted = False
@@ -90,14 +102,15 @@ def requires_symlinks():
 
 
 def has_api_key() -> bool:
-    """Check if any API key is configured."""
-    config = get_config()
-    # Check for any configured API keys
-    return bool(
-        config.get_env("OPENAI_API_KEY", "")
-        or config.get_env("ANTHROPIC_API_KEY", "")
-        or config.get_env("OPENROUTER_API_KEY", "")
-        or config.get_env("DEEPSEEK_API_KEY", "")
+    """Check process credentials, not the user config isolated by test fixtures."""
+    return any(
+        os.environ.get(key) or os.environ.get(f"GPTME_{key}")
+        for key in (
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "DEEPSEEK_API_KEY",
+        )
     )
 
 
@@ -108,8 +121,9 @@ def _check_anthropic_quota_exhausted() -> bool:
     False if the API is available or ANTHROPIC_API_KEY is not configured.
     Runs whenever ANTHROPIC_API_KEY is configured, regardless of MODEL env var.
     """
-    config = get_config()
-    api_key = config.get_env("ANTHROPIC_API_KEY", "")
+    api_key = os.environ.get("GPTME_ANTHROPIC_API_KEY") or os.environ.get(
+        "ANTHROPIC_API_KEY", ""
+    )
     if not api_key:
         return False
     try:
@@ -157,6 +171,9 @@ def pytest_configure(config):
         "markers",
         "requires_api: mark test as requiring an API key",
     )
+    # Lists unmarked slow tests when GPTME_UNMARKED_SLOW_SECONDS is set (#5622).
+    if not config.pluginmanager.is_registered(slow_budget):
+        config.pluginmanager.register(slow_budget, "slow_budget")
     # Disable pre-commit checks during tests to avoid interference
     os.environ["GPTME_CHECK"] = "false"
     # Disable chat history context during tests for predictable prompts
@@ -315,9 +332,28 @@ def download_model():
 
 
 @pytest.fixture
+def manual_approval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the server ask about every tool, including read-only ones."""
+    monkeypatch.setenv("GPTME_TOOL_AUTO_APPROVE", "off")
+
+
+@pytest.fixture
 def auth_headers():
     """Provide authentication headers for HTTP requests to test server."""
     return {"Authorization": "Bearer test-token-for-server-thread"}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolated_ipython_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Give IPython shells a per-worker profile dir instead of ``~/.ipython``.
+
+    Otherwise every xdist worker (and the developer's own IPython) shares one
+    ``history.sqlite``; a busy machine then sees it locked and a test fails
+    while IPython cleans up.
+    """
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("IPYTHONDIR", str(tmp_path_factory.mktemp("ipython")))
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -325,16 +361,126 @@ def restore_cwd():
     """Restore the process cwd after every test.
 
     Several code paths still do a process-wide ``os.chdir()`` with no matching
-    restore (e.g. ``session_step.py``'s legacy fallback for tools that still use
-    ``Path.cwd()``). Under pytest-xdist a leaked cwd survives to the next test on
-    the same worker, making an unrelated test like ``test_shell_cd_chdir`` fail
-    deterministically depending on run order (gptme/gptme#3850). Defined first
-    among the autouse fixtures so its teardown runs last, undoing a chdir made
-    during another fixture's teardown too.
+    restore (e.g. CLI ``chat()`` and thread-mode subagents). Under pytest-xdist
+    a leaked cwd survives to the next test on the same worker, making an
+    unrelated test like ``test_shell_cd_chdir`` fail deterministically depending
+    on run order (gptme/gptme#3850). Defined first among the autouse fixtures
+    so its teardown runs last, undoing a chdir made during another fixture's
+    teardown too.
     """
     original_cwd = os.getcwd()
     yield
     os.chdir(original_cwd)
+
+
+def _is_pytest_log_handler(handler: logging.Handler) -> bool:
+    # pytest attaches and detaches its own capture handlers around each phase.
+    return type(handler).__module__ == "_pytest.logging"
+
+
+@pytest.fixture(autouse=True)
+def restore_root_log_handlers() -> Iterator[None]:
+    """Undo root-logger handler changes a test leaves behind.
+
+    CLI tests that run ``gptme.cli.main`` call ``init_logging``, which installs
+    a Rich handler on the root logger with ``basicConfig(force=True)``. In
+    interactive mode that handler writes to the shared Rich console, which
+    resolves ``sys.stdout`` at emit time. Left installed, it sends every later
+    warning on the same xdist worker to whatever stdout is current, so a
+    later ``CliRunner`` test that asserts clean JSONL stdout fails depending on
+    run order. Restore the non-pytest handlers to the pre-test set and the root
+    level that ``basicConfig(level=...)`` changes; pytest's own capture handlers
+    are managed by pytest and left alone.
+    """
+    root = logging.getLogger()
+    before = [h for h in root.handlers if not _is_pytest_log_handler(h)]
+    level = root.level
+    yield
+    root.setLevel(level)
+    for handler in list(root.handlers):
+        if not _is_pytest_log_handler(handler) and handler not in before:
+            root.removeHandler(handler)
+    for handler in before:
+        if handler not in root.handlers:
+            root.addHandler(handler)
+
+
+@pytest.fixture(autouse=True)
+def letters_answer_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Don't wait in TUI dialogs for a letter to turn out to be a message.
+
+    ``test_tui_dialog_first_letter.py`` tests that wait. This doesn't import the
+    TUI for tests without one: a test that imports it itself and presses letters
+    in a dialog has to set the delay there.
+    """
+    if tui := sys.modules.get("gptme.tui.app"):
+        monkeypatch.setattr(tui.DialogScreen, "ANSWER_DELAY", 0)
+
+
+@pytest.fixture(autouse=True)
+def fresh_rich_console(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let each test create rich's global console itself.
+
+    ``rich.print`` keeps one console per process and decides about colours when
+    it is created. A test that printed first with colours on left them on for
+    every later test on the same xdist worker, so assertions on plain output
+    failed depending on run order.
+    """
+    monkeypatch.setattr("rich._console", None)
+
+
+@pytest.fixture(autouse=True)
+def clear_session_deadline_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the host's session-deadline configuration out of every test.
+
+    Runners that enforce a wall-clock limit export ``GPTME_SESSION_START`` and
+    ``GPTME_SESSION_DEADLINE`` (gptme/gptme#4890). When the suite itself runs
+    inside such a session, the time-awareness hook switches to deadline mode
+    and elapsed-time assertions fail, or a test gets an unexpected deadline
+    notice once the host session passes 70% of its budget. Tests that exercise
+    deadline mode set these variables explicitly with ``monkeypatch.setenv``.
+    """
+    from gptme.hooks.time_awareness import DEADLINE_ENV_VARS
+
+    for name in DEADLINE_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def clear_lesson_dropout_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the host's randomized lesson-dropout rate out of every test.
+
+    Agent hosts that measure lesson effects export ``LESSON_DROPOUT_EPSILON``
+    (and ``LESSON_DROPOUT_EPSILON_VALIDATED_CORE``). Inherited by the suite,
+    ``auto_include_lessons`` withholds a random share of matched lessons, so
+    tests that count included lessons fail intermittently. Tests that exercise
+    dropout set these variables explicitly with ``monkeypatch.setenv``.
+    """
+    for name in ("LESSON_DROPOUT_EPSILON", "LESSON_DROPOUT_EPSILON_VALIDATED_CORE"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def reset_session_allow_hosts() -> Iterator[None]:
+    """Clear the web-tool host allowlist around every test.
+
+    ``set_session_allow_hosts`` writes a module-level ``ContextVar`` that
+    outlives the test that set it on the same xdist worker. A test that installs
+    an explicit allowlist — e.g. the empty ``[]`` in ``test_url_safety.py``,
+    which means "block every host" — otherwise leaks it to every later test on
+    that worker, so an unrelated browser test fails deterministically depending
+    on run order with ``Host 'example.com' is not in the session's
+    allowed-hosts list ()``. Reset to ``None`` (unrestricted, the default)
+    before and after each test so no test can observe or leave a stale list.
+
+    ``tests/test_session_allowlist_isolation.py`` drives this fixture's own
+    generator directly, so the guard fails if the reset wiring is ever removed.
+    """
+    from gptme.tools._url_safety import set_session_allow_hosts
+
+    set_session_allow_hosts(None)
+    yield
+    set_session_allow_hosts(None)
 
 
 #: nodeid -> leaked thread names, collected across the session for the summary.
@@ -396,9 +542,15 @@ def trust_project_shell_in_tests(monkeypatch):
 
     ``get_prompt()`` defaults to ``interactive=True``, which would otherwise
     call ``input()`` (pytest OSError) or skip ``context_cmd`` (false denials).
-    Gate-unit tests in ``test_config_trust.py`` unset this env var.
+    Gate-unit tests in ``test_config_trust.py`` turn this off again.
+    The env var covers subprocesses; this process already read it at import.
     """
+    from gptme.config import trust
+
     monkeypatch.setenv("GPTME_TRUST_PROJECT_SHELL", "1")
+    monkeypatch.setattr(trust, "_launcher_trusts_all", True)
+    # Server tests call create_app(), which disables prompts process-wide.
+    monkeypatch.setattr(trust, "_prompts_disabled", False)
 
 
 @pytest.fixture(autouse=True)
@@ -415,10 +567,154 @@ def reduce_anthropic_retries(monkeypatch):
     """
     # Set environment variable to limit retries during tests
     monkeypatch.setenv("GPTME_TEST_MAX_RETRIES", "2")
+    # A limit the developer exported for their own gptme must not decide a test.
+    monkeypatch.delenv("GPTME_LLM_MAX_RETRIES", raising=False)
 
 
 @pytest.fixture(autouse=True)
-def clear_tools_before():
+def isolate_user_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[Path]:
+    """Keep default config reads/writes (including OAuth threads) off real HOME."""
+    import gptme.config as config_module
+    import gptme.config.trust as trust_module
+    import gptme.config.user as user_module
+    from gptme.config.core import _config_var
+
+    # Keep fixture-owned files outside tmp_path: some tests audit every entry
+    # there to prove config loading did not create or mutate files.
+    config_file = tmp_path_factory.mktemp("user-config") / "config.toml"
+    monkeypatch.setattr(user_module, "config_path", str(config_file))
+    monkeypatch.setattr(config_module, "config_path", str(config_file))
+    # The trust db is located separately from config_path, so a recorded decision
+    # would otherwise land in the developer's real ~/.config/gptme.
+    trust_db = config_file.with_name("project-trust.toml")
+    monkeypatch.setattr(trust_module, "_trust_db_path", lambda: trust_db)
+    # Config is context-local and can have been loaded during collection or by
+    # the preceding test. Do not reuse it after changing the on-disk location.
+    token = _config_var.set(None)
+    try:
+        yield config_file
+    finally:
+        _config_var.reset(token)
+
+
+@pytest.fixture(autouse=True)
+def isolate_output_format() -> Iterator[None]:
+    """Start each test with text output and undo any format a test switched to.
+
+    In-process callers such as ``gptme hooks run`` set the output format to
+    JSON on the current context; without a reset that leaks to every later
+    test on the same xdist worker.
+    """
+    from gptme.message import _output_format
+
+    token = _output_format.set("text")
+    try:
+        yield
+    finally:
+        _output_format.reset(token)
+
+
+@pytest.fixture(autouse=True)
+def no_mcp_client_imports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's Claude Code/Codex/Cursor MCP servers out of tests.
+
+    tests/test_mcp_imports.py unsets this on an isolated HOME.
+    """
+    monkeypatch.setenv("GPTME_MCP_IMPORT", "0")
+
+
+@pytest.fixture(autouse=True)
+def no_memory_lessons(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[None]:
+    """Keep tests off the developer's real memory dirs (CC project dir, user dir).
+
+    Lesson auto-inclusion of memories is disabled, and memory roots point at an
+    empty per-test dir, so tests that mock ``get_config`` (which defeats the
+    env opt-out) still cannot read personal memories. Tests that exercise
+    memories set their own ``GPTME_MEMORY_DIRS``; tests of default root
+    resolution unset it. The memory-lesson cache is reset around each test.
+    """
+    from gptme.tools.lessons import _memory_lessons_var
+
+    monkeypatch.setenv("GPTME_LESSONS_INCLUDE_MEMORIES", "false")
+    # Outside tmp_path: some tests audit every entry there.
+    monkeypatch.setenv("GPTME_MEMORY_DIRS", str(tmp_path_factory.mktemp("no-memories")))
+    token = _memory_lessons_var.set(None)
+    try:
+        yield
+    finally:
+        _memory_lessons_var.reset(token)
+
+
+@pytest.fixture(autouse=True)
+def isolate_logs_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Keep conversation/subagent logdirs out of the developer's real logs dir.
+
+    Without this, tests that start subagents or conversations without an
+    explicit logdir (e.g. ``subagent-test-*``) write into ``get_logs_dir()``,
+    which is the live logs dir when the suite runs inside an agent session.
+    Tests that need a specific root override ``GPTME_LOGS_HOME`` themselves.
+    Created outside ``tmp_path`` because some tests audit every entry there.
+    """
+    # Numbered mktemp scans the whole pytest root on every call. Keep these
+    # per-test directories in a separate subtree and allocate without a scan.
+    root = tmp_path_factory.getbasetemp() / "logs-home"
+    root.mkdir(exist_ok=True)
+    monkeypatch.setenv("GPTME_LOGS_HOME", tempfile.mkdtemp(dir=root))
+
+
+@pytest.fixture(autouse=True)
+def isolate_worktree_base(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[None]:
+    """Keep even retained or mock-cleaned test worktrees out of the live base."""
+    from gptme.util import git_worktree
+
+    # Separate from tmp_path: some tests inspect all entries in that directory.
+    root = tmp_path_factory.getbasetemp() / "worktree-bases"
+    root.mkdir(exist_ok=True)
+    base = Path(tempfile.mkdtemp(dir=root))
+    monkeypatch.setattr(git_worktree, "DEFAULT_WORKTREE_BASE", base)
+    try:
+        yield
+    finally:
+        # Tests may retain worktrees or mock the execution layer's cleanup.
+        # Remove git registrations as well as directories, but only in our base.
+        try:
+            for worktree in base.iterdir():
+                # Failed creation can leave a plain directory; don't let Git
+                # walk up and mistake an enclosing checkout for its owner.
+                if not (worktree / ".git").is_file():
+                    continue
+                try:
+                    common_dir = subprocess.run(
+                        ["git", "rev-parse", "--git-common-dir"],
+                        cwd=worktree,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=10,
+                    ).stdout.strip()
+                    # The worktree disappears before branch deletion; use its
+                    # stable common Git directory for both cleanup operations.
+                    repo_path = (worktree / common_dir).resolve()
+                    git_worktree.cleanup_worktree(worktree, repo_path=repo_path)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    logger.warning(
+                        "Could not unregister test worktree %s: %s", worktree, exc
+                    )
+        finally:
+            # Orphaned worktrees can point to an already-deleted temporary repo.
+            shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def clear_tools_before(isolate_user_config):
     # Clear all tools and cache to prevent test conflicts
     clear_tools()
     # Reset init state so tools are fully re-registered on next init() call.
@@ -443,6 +739,13 @@ def cleanup_shell_after():
     This is critical for CI where orphaned bash processes can cause
     the test runner to hang during cleanup (Issue #910).
     """
+    from gptme.util.workspace import (
+        _promoted_next_cwd,
+        _promoted_next_state,
+        _sandbox_root,
+    )
+
+    sandbox_token = _sandbox_root.set(None)
     yield
     # Close shell if it exists (using ContextVar API)
     shell = shell_module._shell_var.get()
@@ -460,23 +763,56 @@ def cleanup_shell_after():
     # synchronously in one thread/context, so a bare `ContextVar.set()` with
     # no matching `.reset()` persists past the test that made it.
     shell_module._workspace_cwd.set(None)
+    # Foreground promotion seeds the next shell's cwd/state here; a leaked
+    # seed makes `get_workspace_cwd()` resolve later tests' relative paths
+    # into the promoting test's tmp_path.
+    _promoted_next_cwd.set(None)
+    _promoted_next_state.set(None)
+    _sandbox_root.reset(sandbox_token)
 
 
 @pytest.fixture(autouse=True)
-def cleanup_acp_health_monitor():
-    """Stop the ACP health monitor and clear SessionManager state after each test.
+def reset_allow_hosts_after():
+    """Reset the URL host allowlist ContextVar after each test.
 
-    The health monitor is a module-level singleton thread. Without this fixture
-    the first test that starts it leaks the thread for the rest of the xdist
-    worker's life, racing with any test that writes to SessionManager._sessions
-    directly and causing RuntimeError: dictionary changed size during iteration.
+    ``set_session_allow_hosts()`` stores policy in a ContextVar.  pytest runs
+    tests synchronously in one thread/context, so a bare ``ContextVar.set()``
+    with no matching ``.reset()`` persists past the test that made it.  Without
+    this fixture, ``test_url_safety.py::test_empty_allowlist_blocks_all_hosts``
+    leaves ``_allow_hosts_var`` set to ``[]`` for every subsequent test on the
+    same xdist worker, causing ``TestPlaywrightMarkdownResponse`` (and others)
+    to fail with "Host 'x' is not in the session's allowed-hosts list ()".
+    """
+    yield
+    from gptme.tools._url_safety import set_session_allow_hosts
+
+    set_session_allow_hosts(None)
+
+
+@pytest.fixture(autouse=True)
+def cleanup_session_health_monitor(detect_leaked_threads):
+    """Stop the session health monitor and clear SessionManager state after each test.
+
+    The health monitor is a module-level singleton thread, started by every
+    ``create_app()``. Without this fixture the thread leaks for the rest of the
+    xdist worker's life, racing with any test that writes to
+    ``SessionManager._sessions`` directly and causing
+    ``RuntimeError: dictionary changed size during iteration``.
+
+    Depends on ``detect_leaked_threads`` so this teardown is guaranteed to run
+    *before* the leak check, regardless of autouse fixture instantiation order:
+    a stopped thread must not be reported as a leak.
     """
     yield
     try:
         try:
-            from gptme.server.session_step import stop_acp_health_monitor
+            from gptme.server.session_step import (
+                stop_peer_wake_monitor,
+                stop_session_health_monitor,
+            )
 
-            stop_acp_health_monitor()
+            stop_peer_wake_monitor()
+            stop_session_health_monitor()
         except ImportError:
             pass
         try:
@@ -489,11 +825,11 @@ def cleanup_acp_health_monitor():
         except ImportError:
             pass
     except Exception as e:
-        logger.warning(f"Error during ACP health monitor cleanup: {e}")
+        logger.warning(f"Error during session health monitor cleanup: {e}")
 
 
 @pytest.fixture(autouse=True)
-def cleanup_subagents_after():
+def cleanup_subagents_after(isolate_worktree_base):
     """Clean up subagent threads and subprocesses after each test.
 
     Subagent threads are daemon threads that should die with the parent,
@@ -553,11 +889,21 @@ def cleanup_subagents_after():
         # even if the join/terminate phase above was interrupted.
         with _subagents_lock:
             _subagents.clear()
+            _shadowed_subagents.clear()
         # Clear cached terminal results too; many tests intentionally reuse agent IDs
         # like "explorer"/"checker", and the queued-cancel guards now treat a stale
         # cached result as "already completed" and skip the new launch.
         with _subagent_results_lock:
             _subagent_results.clear()
+        # Drain stale subagent notification queues so leftover completions or
+        # progress events from one test cannot short-circuit background-wait
+        # tests running later on the same xdist worker.
+        for subagent_queue in (_completion_queue, _progress_queue):
+            while True:
+                try:
+                    subagent_queue.get_nowait()
+                except queue.Empty:
+                    break
         # Reset the concurrency semaphore so monitor threads from this test
         # don't starve the next test when running under xdist.  Monitor threads
         # capture the old semaphore object in their closure, so they release the
@@ -565,12 +911,40 @@ def cleanup_subagents_after():
         _reset_slot_sem()
 
 
+@pytest.fixture(autouse=True)
+def no_leaked_current_log():
+    """Start without a current conversation: file writes are recorded for it."""
+    from gptme.logmanager.manager import _current_log_var
+
+    _current_log_var.set(None)
+
+
+@pytest.fixture(autouse=True)
+def cleanup_confirm_hooks():
+    """Clear leaked interactive confirmation hooks before and after each test.
+
+    ``gptme/hooks/tests/test_cli_confirm.py`` lives outside ``tests/`` and
+    registers ``cli_confirm`` on ``HookType.TOOL_CONFIRM``.  When it runs
+    before ``tests/test_guardrail_hook.py`` on the same xdist worker, the
+    leaked interactive hook prompts stdin and fails with ``EOFError``.
+    """
+    from gptme.hooks import HookType, unregister_hook
+
+    for name in ("cli_confirm", "server_confirm"):
+        unregister_hook(name, HookType.TOOL_CONFIRM)
+    yield
+    for name in ("cli_confirm", "server_confirm"):
+        unregister_hook(name, HookType.TOOL_CONFIRM)
+
+
 @pytest.fixture
 def temp_file():
     @contextmanager
     def _temp_file(content):
         # Create a temporary file with the given content
-        temporary_file = tempfile.NamedTemporaryFile(delete=False, mode="w+")
+        temporary_file = tempfile.NamedTemporaryFile(
+            encoding="utf-8", delete=False, mode="w+"
+        )
         try:
             temporary_file.write(content)
             temporary_file.flush()
@@ -598,7 +972,31 @@ def cleanup_logged_warnings():
 
 
 @pytest.fixture(autouse=True)
-def init_(monkeypatch):
+def exclude_gh_tool(monkeypatch, clear_tools_before):
+    """Keep the gh tool out of the default test toolchain.
+
+    Autouse init_ loads every available tool before the CLI can pass --tools,
+    and init() ignores a second call, so `--tools` cannot unload a tool loaded
+    there. A requires_api CLI test then starts a live in-process agent; with gh
+    in that toolchain it can talk to GitHub from the pytest worker.
+
+    Mark the spec disabled_by_default instead of trimming the loaded registry:
+    get_toolchain() skips disabled-by-default specs unless they are named in an
+    allowlist, so the exclusion lives in tool discovery, nothing is mutated
+    after init(), no test depends on load order, and an explicit
+    init_tools(["gh"]) still loads gh.
+    """
+    from gptme.tools import gh as gh_tool_module
+
+    # ToolSpec is a frozen dataclass, so swap the module-level spec for a copy
+    # rather than mutating it in place.
+    spec = copy.copy(gh_tool_module.tool)
+    object.__setattr__(spec, "disabled_by_default", True)
+    monkeypatch.setattr(gh_tool_module, "tool", spec)
+
+
+@pytest.fixture(autouse=True)
+def init_(monkeypatch, isolate_user_config, exclude_gh_tool):
     # Pass MODEL from env explicitly to avoid picking up stale config.chat.model
     # values left by server tests. When _init_done is reset per-test, init_model()
     # re-runs and would otherwise read the contaminated config instead of the test
@@ -610,7 +1008,17 @@ def init_(monkeypatch):
     # leak into subsequent tests that use a non-local provider.
     if model and model.startswith("local/") and not os.environ.get("OPENAI_BASE_URL"):
         monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:666")
-    init(model, interactive=False, tool_allowlist=None, tool_format="markdown")
+    # init() registers /skill commands from a fresh LessonIndex, whose default
+    # dirs are the developer's real ~/.config/gptme/lessons, ~/.agents/lessons
+    # and ~/.claude/skills. Scanning those per test made every test read the
+    # host's lessons (not hermetic) and cost ~200ms of setup per test on a
+    # machine with ~1k lessons -- 3x the whole suite's runtime. Scope the
+    # override to init() so tests that exercise lesson discovery are unaffected.
+    from gptme.lessons.index import LessonIndex
+
+    with monkeypatch.context() as m:
+        m.setattr(LessonIndex, "_default_dirs", staticmethod(lambda: []))
+        init(model, interactive=False, tool_allowlist=None, tool_format="markdown")
 
 
 @pytest.fixture
@@ -661,7 +1069,13 @@ def cleanup_tmux_sessions():
 
 
 @pytest.fixture
-def server_thread(monkeypatch):
+def server_state_home(tmp_path_factory, monkeypatch):
+    """Keep server-owned records (approvals, policies) out of the real state dir."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
+
+
+@pytest.fixture
+def server_thread(monkeypatch, server_state_home):
     """Start a server in a thread for testing."""
     # Skip if flask not installed
     pytest.importorskip(
@@ -705,8 +1119,52 @@ def server_thread(monkeypatch):
     return port  # Return the port to the test
 
 
+class _SnapshotHandler(logging.Handler):
+    """Store a shallow copy of each record as it was at emit time."""
+
+    def __init__(self, level: int) -> None:
+        super().__init__(level)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(copy.copy(record))
+
+
 @pytest.fixture
-def client(monkeypatch):
+def server_error_records() -> Iterator[list[logging.LogRecord]]:
+    """ERROR+ records logged under ``gptme.server``, snapshotted before root handlers run.
+
+    ``caplog`` hangs off the root logger, so its records are the same objects
+    every other root handler sees -- and some handlers mutate records in place
+    (``multiprocessing_logging``'s wrapper clears ``exc_info`` after caching
+    ``exc_text``). A handler on ``gptme.server`` itself runs before any root
+    handler, and copying the record there makes ``exc_info`` assertions
+    independent of whatever global logging state earlier tests left behind.
+    """
+    logger = logging.getLogger("gptme.server")
+    handler = _SnapshotHandler(logging.ERROR)
+    saved_level, saved_disabled, saved_propagate = (
+        logger.level,
+        logger.disabled,
+        logger.propagate,
+    )
+    if logger.getEffectiveLevel() > logging.ERROR:
+        logger.setLevel(logging.ERROR)
+    logger.disabled = False
+    logger.propagate = True
+    logger.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(saved_level)
+        logger.disabled = saved_disabled
+        logger.propagate = saved_propagate
+
+
+@pytest.fixture
+def client(monkeypatch, server_state_home):
+    pytest.importorskip("flask", reason="flask not installed; install -E server")
     from gptme.server.app import create_app  # fmt: skip
 
     # Disable auth for the generic test client so existing tests don't need tokens.
@@ -739,6 +1197,8 @@ def setup_conversation(server_thread):
                 }
             },
         },
+        # pytest-timeout only covers the test body, not fixture setup.
+        timeout=10,
     )
     assert resp.status_code == 200
     session_id = resp.json()["session_id"]
@@ -835,20 +1295,49 @@ _LOCAL_FORM_HTML = """\
 </html>
 """
 
+_LOCAL_TEXT_HTML = """\
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Test Page</title></head>
+<body>
+<h1>Example Domain</h1>
+<p>This domain is for use in documentation examples.</p>
+</body>
+</html>
+"""
 
-class _LocalFormHandler(http.server.BaseHTTPRequestHandler):
-    """Minimal HTTP handler that serves a simple form page."""
+
+class _LocalHTMLHandler(http.server.BaseHTTPRequestHandler):
+    """Minimal HTTP handler that serves a fixed HTML document."""
+
+    html: str = ""
 
     def log_message(self, *args):  # suppress request logs in test output
         pass
 
     def do_GET(self):
-        encoded = _LOCAL_FORM_HTML.encode()
+        encoded = type(self).html.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
+
+
+@contextmanager
+def _serve_local_html(html: str):
+    """Serve a fixed HTML document from a background thread; yield its URL."""
+    handler = type("_Handler", (_LocalHTMLHandler,), {"html": html})
+    server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}/"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 @pytest.fixture()
@@ -858,13 +1347,19 @@ def local_form_page():
     Replaces external URLs (e.g. duckduckgo.com) in browser tests so the
     suite stays hermetic and free of network flakiness.
     """
-    server = http.server.HTTPServer(("127.0.0.1", 0), _LocalFormHandler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{port}/"
-    server.shutdown()
-    thread.join(timeout=2)
+    with _serve_local_html(_LOCAL_FORM_HTML) as url:
+        yield url
+
+
+@pytest.fixture()
+def local_text_page():
+    """Serve a minimal HTML text page locally and yield its URL.
+
+    Replaces external URLs (e.g. example.com) in browser tests so the suite
+    stays hermetic and free of network flakiness.
+    """
+    with _serve_local_html(_LOCAL_TEXT_HTML) as url:
+        yield url
 
 
 @pytest.fixture
@@ -895,20 +1390,33 @@ def wait_for_event():
     return wait
 
 
-@pytest.fixture(autouse=True)
-def _clear_proactive_summarize_cache():
-    """Clear the proactive-summarize in-process cache between tests.
+@pytest.fixture
+def foreign_checkout(tmp_path: Path, monkeypatch):
+    """Root in a bind-mounted checkout owned by uid 1000.
 
-    The cache is module-level state. Without this fixture a test that calls
-    proactive_summarize_log will populate the cache with whatever fake/mocked
-    summary it used, and a later test that patches gptme.llm.summarize with a
-    *different* mock will silently get the earlier test's cached result instead
-    of its own mock's return value — causing hard-to-diagnose assertion failures.
+    Paths listed in the returned dict have that owner; every other path is uid 1000
+    inside the checkout and root outside it.
     """
-    import gptme.util.reduce as reduce_mod
+    from gptme.prompts import workspace
 
-    reduce_mod._proactive_summarize_cache.clear()
-    reduce_mod._proactive_summarize_cache_pending.clear()
-    yield
-    reduce_mod._proactive_summarize_cache.clear()
-    reduce_mod._proactive_summarize_cache_pending.clear()
+    if not hasattr(os, "getuid"):
+        pytest.skip("ownership checks are POSIX-only")
+    checkout = (tmp_path / "mnt" / "checkout").resolve()
+    sub = checkout / "pkg"
+    sub.mkdir(parents=True)
+    (checkout / ".git").mkdir()
+    (sub / "AGENTS.md").write_text("pkg rules")
+    (sub / "main.py").write_text("x = 1")
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path.resolve())
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+    owners: dict[Path, int] = {}
+
+    def owner(p: Path, *, follow_symlinks: bool = True) -> int:
+        r = p.resolve() if follow_symlinks else p.parent.resolve() / p.name
+        for q in (r, *r.parents):
+            if q in owners:
+                return owners[q]
+        return 1000 if r.is_relative_to(checkout) else 0
+
+    monkeypatch.setattr(workspace, "_file_owner_uid", owner)
+    return checkout, owners

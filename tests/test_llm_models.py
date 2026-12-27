@@ -11,9 +11,12 @@ from gptme.llm.models import (
     RECOMMENDED_MODELS,
     SUMMARY_MODELS,
     ModelMeta,
+    Provider,
+    _apply_model_filters,
     _find_closest_model_properties,
     _get_models_for_provider,
     get_model,
+    get_model_list,
     get_recommended_model,
     list_models,
 )
@@ -26,6 +29,32 @@ def test_get_static_model():
     assert model.provider == "openai"
     assert model.model == "gpt-4o"
     assert model.context > 0
+
+
+@pytest.mark.parametrize(
+    ("name", "input_price", "output_price"),
+    [
+        ("claude-sonnet-5-5", 2, 10),
+        ("claude-opus-5-5", 4, 20),
+        ("claude-opus-5-6", 4, 20),
+        ("claude-sonnet-5-6", 2, 10),
+        ("claude-fable-5", 10, 50),
+        ("claude-fable-5-1", 10, 50),
+    ],
+)
+def test_claude_5_metadata(name, input_price, output_price, caplog):
+    """Explicit and dated model IDs resolve without 4.x metadata fallbacks."""
+    for model_id in (name, f"{name}-20261001"):
+        with caplog.at_level(logging.WARNING):
+            meta = get_model(f"anthropic/{model_id}")
+        assert meta.context == 1_000_000
+        assert meta.max_output == 128_000
+        assert meta.price_input == input_price
+        assert meta.price_output == output_price
+        assert meta.supports_vision
+        assert meta.supports_reasoning
+        assert meta.supports_parallel_tool_calls
+    assert not any("Unknown model" in record.message for record in caplog.records)
 
 
 def test_get_model_provider_only():
@@ -48,12 +77,11 @@ def test_provider_default_models_resolve_without_unknown_fallback(
 
     assert model.full == full_model
     assert model.provider_key == provider
+    assert not model.deprecated, f"{full_model} is deprecated"
     assert not any("Unknown model" in record.message for record in caplog.records)
 
-    # openrouter models are dynamic (fetched from the API at runtime) and are not
-    # in the static MODELS registry. _find_closest_model_properties also suppresses
-    # log_warn_once for openrouter, so the caplog assertion above is the only live
-    # check for that provider — the MODELS[provider] lookup would always be skipped.
+    # openrouter ids keep a vendor prefix, so the bare split below does not apply.
+    # The default id is in the static registry and must not warn.
     if provider != "openrouter":
         _, model_name = full_model.split("/", 1)
         model_name = MODEL_ALIASES.get(provider, {}).get(model_name, model_name)
@@ -208,18 +236,18 @@ def test_get_model_openrouter_with_subprovider_suffix():
     like 'openrouter/moonshotai/kimi-k2@moonshotai' were not found in static MODELS.
     """
     # Test without suffix (should work)
-    model_no_suffix = get_model("openrouter/moonshotai/kimi-k2")
+    model_no_suffix = get_model("openrouter/deepseek/deepseek-v4-pro")
     assert model_no_suffix.provider == "openrouter"
-    assert model_no_suffix.model == "moonshotai/kimi-k2"
-    assert model_no_suffix.context == 262_144
+    assert model_no_suffix.model == "deepseek/deepseek-v4-pro"
+    assert model_no_suffix.context == 1_000_000
 
     # Test with suffix (this was the bug - would return fallback 128k context)
-    model_with_suffix = get_model("openrouter/moonshotai/kimi-k2@moonshotai")
+    model_with_suffix = get_model("openrouter/deepseek/deepseek-v4-pro@deepseek")
     assert model_with_suffix.provider == "openrouter"
     assert (
-        model_with_suffix.model == "moonshotai/kimi-k2@moonshotai"
+        model_with_suffix.model == "deepseek/deepseek-v4-pro@deepseek"
     )  # preserves original name
-    assert model_with_suffix.context == 262_144  # should match the non-suffix version
+    assert model_with_suffix.context == 1_000_000  # should match the non-suffix version
 
     # Verify price is also correct (not fallback $0)
     assert model_with_suffix.price_input == model_no_suffix.price_input
@@ -241,12 +269,13 @@ def test_get_model_openrouter_subprovider_suffix_not_in_static():
     ("provider", "expected_model"),
     [
         ("openai", "gpt-5.6-sol"),
-        ("anthropic", "claude-sonnet-4-6"),
-        ("gemini", "gemini-3.1-pro-preview"),
-        ("openrouter", "deepseek/deepseek-v4-flash-0731"),
+        ("anthropic", "claude-sonnet-5-5"),
+        ("gemini", "gemini-4-hydrogen"),
+        ("openrouter", "deepseek/deepseek-v4.1-flash"),
         ("xai", "grok-4.6"),
-        ("deepseek", "deepseek-v4-flash"),
-        ("groq", "llama-3.3-70b-versatile"),
+        ("deepseek", "deepseek-flash"),
+        ("groq", "openai/gpt-oss-120b"),
+        ("moonshot", "kimi-k3.1-pro"),
         ("openai-subscription", "gpt-6-astra"),
         ("grok-subscription", "grok-4.6"),
     ],
@@ -261,6 +290,27 @@ def test_get_recommended_model(provider, expected_model):
         assert result.split("@")[0] in MODELS[provider], (
             f"Recommended model '{result}' not found in MODELS['{provider}']"
         )
+
+
+@pytest.mark.parametrize("provider", ["openai", "openai-subscription"])
+def test_gpt_6_1_sol_registered(provider: Provider) -> None:
+    """GPT-6.1 Sol is in the static registry, priced at $2/$10 per 1M (below GPT-5.6 Sol's $5/$30)."""
+    meta = MODELS[provider]["gpt-6.1-sol"]
+    assert meta["context"] == 1_050_000
+    assert meta["price_input"] == 2
+    assert meta["price_output"] == 10
+    assert meta["price_cache_read"] == 0.10
+    assert get_model(f"{provider}/gpt-6.1-sol").context == 1_050_000
+
+
+@pytest.mark.parametrize("provider", ["openai", "openai-subscription"])
+def test_gpt_6_2_sol_registered(provider):
+    """Without an entry, GPT-6.2 Sol falls back to another model's $5/$30 metadata."""
+    meta = get_model(f"{provider}/gpt-6.2-sol")
+    assert meta.model == "gpt-6.2-sol"
+    assert meta.context == 1_050_000
+    assert (meta.price_input, meta.price_output) == (2, 10)
+    assert meta.price_cache_read == 0.10
 
 
 @pytest.mark.parametrize("provider", sorted(RECOMMENDED_MODELS))
@@ -283,6 +333,49 @@ def test_recommended_models_have_metadata(provider):
         )
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        # Deprecated 2026-09-30, retires 2026-11-30 (gptme/gptme#4930)
+        "claude-sonnet-4-5-20250929",
+        # Already retired upstream
+        "claude-opus-4-1-20250805",
+        "claude-opus-4-20250514",
+        "claude-sonnet-4-20250514",
+    ],
+)
+def test_retiring_anthropic_models_are_deprecated(name):
+    """Anthropic models past (or near) retirement are flagged deprecated.
+
+    They stay resolvable when requested explicitly, but are hidden from the
+    default model listing.
+    See https://platform.claude.com/docs/en/about-claude/model-deprecations
+    """
+    assert MODELS["anthropic"][name].get("deprecated") is True
+    # Still resolvable via explicit --model, including through its alias
+    assert get_model(f"anthropic/{name}").deprecated
+    listed = {
+        m.model
+        for m in get_model_list(provider_filter="anthropic", dynamic_fetch=False)
+    }
+    assert name not in listed
+    listed_all = {
+        m.model
+        for m in get_model_list(
+            provider_filter="anthropic", include_deprecated=True, dynamic_fetch=False
+        )
+    }
+    assert name in listed_all
+
+
+def test_sonnet_4_5_alias_resolves_to_deprecated_model():
+    """The bare claude-sonnet-4-5 alias still works but carries the deprecated flag."""
+    assert MODEL_ALIASES["anthropic"]["claude-sonnet-4-5"] == (
+        "claude-sonnet-4-5-20250929"
+    )
+    assert get_model("anthropic/claude-sonnet-4-5").deprecated
+
+
 def test_deepseek_v41_aliases_share_current_capabilities():
     """Retired DeepSeek model IDs resolve to V4.1 Flash capabilities."""
     direct = get_model("deepseek/deepseek-v4-flash")
@@ -292,6 +385,12 @@ def test_deepseek_v41_aliases_share_current_capabilities():
     openrouter = get_model("openrouter/deepseek/deepseek-v4-flash")
     assert openrouter.context == 1_048_576
     assert openrouter.max_output == 384_000
+    # OpenRouter's legacy v4-flash id stays text-only (hosts differ from v4.1-flash)
+    assert not openrouter.supports_vision
+
+    flash = get_model("openrouter/deepseek/deepseek-v4.1-flash")
+    assert flash.supports_vision
+    assert flash.max_output == 384_000
 
 
 def test_recommended_models_resolve_via_get_model():
@@ -319,14 +418,25 @@ def test_get_model_provider_only_deepseek():
     """Test that 'gptme -m deepseek' resolves to deepseek-v4-flash."""
     model = get_model("deepseek")
     assert model.provider == "deepseek"
-    assert model.model == "deepseek-v4-flash"
+    assert model.model == "deepseek-flash"
 
 
 def test_get_model_provider_only_groq():
-    """Test that 'gptme -m groq' resolves to llama-3.3-70b-versatile."""
+    """Test that 'gptme -m groq' resolves to a model Groq still serves."""
     model = get_model("groq")
     assert model.provider == "groq"
-    assert model.model == "llama-3.3-70b-versatile"
+    assert model.model == "openai/gpt-oss-120b"
+    assert not model.deprecated
+    assert PROVIDER_DEFAULT_MODELS["groq"] == model.full
+
+
+@pytest.mark.parametrize("name", ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"])
+def test_retired_groq_models_keep_their_prices(name):
+    """Enterprise contracts still use them, and a price of 0 hides their costs."""
+    model = get_model(f"groq/{name}")
+    assert model.deprecated
+    assert model.price_input > 0
+    assert model.price_output > 0
 
 
 @patch("gptme.llm.models.listing._get_configured_providers")
@@ -341,6 +451,42 @@ def test_list_models_available_only(mock_configured, capsys):
     # Should not contain unconfigured providers
     assert "\nopenai" not in output
     assert "\ngemini" not in output
+
+
+def test_custom_provider_without_default_model_says_how_to_name_one(monkeypatch):
+    from gptme.config import ProviderConfig, get_config
+
+    custom = ProviderConfig(name="mycustom", base_url="http://127.0.0.1:9/v1")
+    monkeypatch.setattr(get_config().user, "providers", [custom])
+
+    with pytest.raises(ValueError, match="gptme -m mycustom/your-model-name"):
+        get_model("mycustom")
+
+
+def test_servers_without_a_key_count_as_configured(monkeypatch):
+    """`models list --available` was empty for someone with only a local server."""
+    from gptme.config import ProviderConfig, get_config
+    from gptme.llm.models.listing import _get_configured_providers
+
+    url = "http://127.0.0.1:9/v1"
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("GATEWAY_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", url)
+    monkeypatch.setattr(
+        get_config().user,
+        "providers",
+        [
+            ProviderConfig(name="ollama", base_url=url),
+            ProviderConfig(name="gateway", base_url=url, api_key_env="GATEWAY_KEY"),
+        ],
+    )
+
+    configured = _get_configured_providers()
+    assert {"local", "ollama"} <= configured
+    assert "gateway" not in configured
+
+    monkeypatch.setenv("GATEWAY_KEY", "x")
+    assert "gateway" in _get_configured_providers()
 
 
 @patch("gptme.llm.models.listing._get_configured_providers")
@@ -427,6 +573,35 @@ def test_kimi_k3_metadata():
     assert model.price_output == 15.0
 
 
+def test_kimi_k2_7_code_does_not_borrow_from_k3():
+    """Older accounts can still use it; K3's 1M context would overfill it."""
+    model = get_model("moonshot/kimi-k2.7-code")
+    assert model.context == 262_144
+
+
+def test_moonshot_kimi_k2_is_text_only():
+    """Direct Moonshot kimi-k2 is text-only; vision arrived with kimi-k2.5 (#5471)."""
+    k2 = get_model("moonshot/kimi-k2")
+    assert k2.supports_vision is False
+
+    # Later K2/K3 entries remain multimodal.
+    assert get_model("moonshot/kimi-k2.6").supports_vision is True
+    assert get_model("moonshot/kimi-k3").supports_vision is True
+
+
+def test_mistral_large_4_openrouter_metadata():
+    """Mistral Large 4 must expose reasoning so callers can disable its high default."""
+    model = get_model("openrouter/mistralai/mistral-large-4-0")
+
+    assert model.context == 524_288
+    assert model.max_output == 262_144
+    assert model.supports_reasoning is True
+    assert model.supports_vision is True
+    assert model.price_input == 0.68
+    assert model.price_output == 2.09
+    assert model.price_cache_read == 0.07
+
+
 class TestClosestModelMatch:
     """Tests for _find_closest_model_properties and its integration in get_model."""
 
@@ -445,17 +620,21 @@ class TestClosestModelMatch:
         """An unknown claude-opus variant should inherit from the latest known opus."""
         model = get_model("anthropic/claude-opus-5-0")
         assert model.provider == "anthropic"
-        assert model.context == 1_000_000  # claude-opus-4-7 has 1M context (GA)
+        assert model.context == 1_000_000
         assert model.supports_reasoning is True
         # Opus is more expensive than sonnet
-        assert model.price_input >= 5
+        assert model.price_input == get_model("anthropic/claude-opus-5-5").price_input
 
     def test_unknown_openai_gpt_uses_closest_gpt(self):
-        """An unknown GPT model should inherit from the latest known GPT."""
+        """An unknown GPT model should inherit the closest version, not the newest cutoff."""
         model = get_model("openai/gpt-6")
         assert model.provider == "openai"
-        assert model.context > 0
-        assert model.price_input > 0
+        # The requested id is kept; metadata comes from gpt-6-sol.
+        assert model.model == "gpt-6"
+        assert model.context == 1_050_000
+        assert model.price_input == 2
+        # gpt-6.2-sol carries a cache rate; the same major stays on gpt-6-sol.
+        assert model.price_cache_read is None
 
     def test_unknown_gemini_uses_closest_gemini(self):
         """An unknown Gemini model should inherit from the closest known Gemini."""
@@ -478,6 +657,12 @@ class TestClosestModelMatch:
         # Should get recommended model (claude-sonnet-4-6) properties
         assert props["context"] == 1_000_000  # claude-sonnet-4-6 has 1M context (GA)
 
+    def test_tier_word_without_family_falls_back_to_recommended(self):
+        """A tier word with no vendor family must not crash the ranker."""
+        props = _find_closest_model_properties("anthropic", "zzzz-haiku-latest")
+        assert props is not None
+        assert props["context"] == 1_000_000
+
     def test_closest_match_empty_provider_returns_none(self):
         """Providers with no models in registry return None."""
         props = _find_closest_model_properties("azure", "some-model")
@@ -489,12 +674,21 @@ class TestClosestModelMatch:
         assert props is None
 
     def test_get_model_unknown_anthropic_not_generic_fallback(self):
-        """Verify unknown Anthropic models don't get $0 pricing (the old behavior)."""
+        """Unknown Haiku 5.x inherits Haiku 5.5, not Haiku 4.5."""
         model = get_model("anthropic/claude-haiku-5-0")
-        # Old behavior: price_input=0, price_output=0
-        # New behavior: inherits from closest haiku match
-        assert model.price_input > 0
-        assert model.price_output > 0
+        assert model.model == "claude-haiku-5-0"
+        assert model.context == 1_000_000
+        assert model.price_input == 0.1
+        assert model.price_output == 0.5
+        assert model.max_output == 128_000
+        assert model.supports_parallel_tool_calls is True
+
+    def test_unknown_haiku_4_stays_on_haiku_4_5(self):
+        """A Haiku 4.x name still inherits Haiku 4.5, not Haiku 5.5."""
+        model = get_model("anthropic/claude-haiku-4-0")
+        assert model.model == "claude-haiku-4-0"
+        assert model.context == 200_000
+        assert model.price_input == 1
 
     def test_get_model_unknown_xai_uses_closest_grok(self):
         """An unknown grok model should match the grok family."""
@@ -502,6 +696,196 @@ class TestClosestModelMatch:
         assert model.provider == "xai"
         assert model.supports_reasoning is True
         assert model.price_input > 0
+
+    def test_next_major_borrows_newest_of_nearest_major(self):
+        """Across a major gap, borrow the newest release of that major.
+
+        Component-wise distance ranks grok-4 (1, 0) ahead of grok-4.6 (1, 6)
+        and gpt-6-sol ahead of gpt-6.3-astra.
+        """
+        grok = get_model("xai/grok-5")
+        assert grok.context == 500_000
+        assert grok.price_input == 2
+        assert grok.max_output == 128_000
+
+        gpt7 = get_model("openai/gpt-7")
+        newest = get_model("openai/gpt-6.3-astra")
+        assert gpt7.context == newest.context
+        assert gpt7.price_input == newest.price_input
+        assert gpt7.price_cache_read == newest.price_cache_read
+
+    def test_tier_token_beats_a_closer_other_tier(self):
+        """A tier word wins before version distance, so prices stay on that tier."""
+        astra = get_model("openai/gpt-6.9-astra")
+        assert astra.price_input == 8
+        assert astra.price_output == 40
+
+        flash = get_model("deepseek/deepseek-v4.2-flash")
+        assert flash.price_input == 0.15
+        assert flash.price_output == 0.6
+
+    @patch(
+        "gptme.llm.models.listing._get_models_for_provider",
+        side_effect=Exception("offline"),
+    )
+    def test_openrouter_haiku_does_not_borrow_opus(self, _fetch, caplog):
+        """An unlisted Haiku must not inherit Opus price and context."""
+        from gptme.llm.models.resolution import _logged_warnings
+
+        _logged_warnings.clear()
+        with caplog.at_level(logging.WARNING):
+            model = get_model("openrouter/anthropic/claude-haiku-6")
+        assert model.model == "anthropic/claude-haiku-6"
+        assert model.price_input == 0.1
+        assert model.price_output == 0.5
+        assert model.context == 1_000_000
+        assert "anthropic/claude-haiku-5.5" in caplog.text
+
+    def test_unpinned_latest_prefers_newest_in_tier(self):
+        """Names with no version number borrow the newest same-tier model.
+
+        Padding a missing version with zeros used to select the oldest id.
+        """
+        haiku = get_model("anthropic/claude-haiku-latest")
+        assert haiku.context == 1_000_000
+        assert haiku.price_input == 0.1
+        assert haiku.max_output == 128_000
+
+        pro = get_model("gemini/gemini-pro-latest")
+        flash = get_model("gemini/gemini-flash-latest")
+        assert pro.price_input == get_model("gemini/gemini-3.1-pro-preview").price_input
+        assert pro.max_output == 64_000
+        assert flash.price_input == get_model("gemini/gemini-3.8-flash").price_input
+        assert flash.max_output == 65_536
+        assert (
+            flash.price_input != get_model("gemini/gemini-1.5-flash-latest").price_input
+        )
+
+    def test_refresh_suffix_does_not_outrank_newer_minor(self):
+        """A trailing MMDD or MM-DD tag is not a version component.
+
+        deepseek-v4-flash-0731 parsed as (4, 731) and beat v4.1-flash, so an
+        unpinned OpenRouter flash name borrowed the superseded rate card.
+        """
+        from gptme.llm.models.resolution import _find_closest_model, _version_components
+
+        assert _version_components("deepseek/deepseek-v4-flash-0731") == (4,)
+        assert _version_components("deepseek/deepseek-v4.1-flash") == (4, 1)
+        assert _version_components("gemini-2.5-flash-preview-04-17") == (2, 5)
+        assert _version_components("claude-sonnet-4-5-20250929") == (4, 5)
+
+        borrowed = _find_closest_model("openrouter", "deepseek/deepseek-flash-latest")
+        assert borrowed is not None
+        name, props = borrowed
+        assert name == "deepseek/deepseek-v4.1-flash"
+        assert props["price_input"] == 0.3
+        assert props["price_output"] == 1.2
+
+    def test_fast_tier_borrows_fast_card(self, monkeypatch):
+        """fast is a tier: a current fast model is a better match than grok-4.6."""
+        card = {**MODELS["xai"]["grok-4.3"], "price_input": 0.2, "context": 2_000_000}
+        monkeypatch.setitem(MODELS["xai"], "grok-4.4-fast", card)
+        fast = get_model("xai/grok-5-fast")
+        assert fast.model == "grok-5-fast"
+        assert fast.price_input == 0.2
+        assert fast.context == 2_000_000
+
+    def test_fast_name_without_a_current_fast_model(self):
+        """xAI has retired its fast models, so the newest one is the estimate."""
+        fast = get_model("xai/grok-5-fast")
+        newest = get_model("xai/grok-4.6")
+        assert fast.price_input == newest.price_input
+        assert fast.context == newest.context
+
+    @pytest.mark.parametrize(
+        "name", ["grok-4-1-fast", "grok-4-fast", "grok-4", "grok-3"]
+    )
+    def test_retired_grok_names_carry_the_card_of_grok_4_3(self, name):
+        """xAI answers them with grok-4.3 and bills its price."""
+        retired = get_model(f"xai/{name}")
+        current = get_model("xai/grok-4.3")
+        assert retired.model == name
+        assert retired.deprecated
+        assert retired.context == current.context
+        assert retired.max_output == current.max_output
+        assert retired.price_input == current.price_input
+        assert retired.price_output == current.price_output
+        assert retired.price_tiers == current.price_tiers
+
+    def test_closest_warning_names_borrowed_model(self, caplog):
+        from gptme.llm.models.resolution import _logged_warnings
+
+        _logged_warnings.clear()
+        with caplog.at_level(logging.WARNING):
+            get_model("xai/grok-5")
+        assert "using metadata from grok-4.6" in caplog.text
+
+    @patch(
+        "gptme.llm.models.listing._get_models_for_provider",
+        side_effect=Exception("offline"),
+    )
+    def test_host_suffix_does_not_defeat_date_strip(self, fetch, caplog):
+        """An @host suffix is routing, not part of the name the date strip sees."""
+        from gptme.llm.models.resolution import _logged_warnings
+
+        _logged_warnings.clear()
+        with caplog.at_level(logging.WARNING):
+            dated = get_model(
+                "openrouter/anthropic/claude-sonnet-5.5-20261201@anthropic"
+            )
+        base = get_model("openrouter/anthropic/claude-sonnet-5.5")
+        assert dated.model == "anthropic/claude-sonnet-5.5-20261201@anthropic"
+        assert dated.context == base.context
+        assert dated.price_input == base.price_input
+        assert "using metadata from" not in caplog.text
+        fetch.assert_called_once_with("openrouter", dynamic_fetch=True)
+
+    def test_local_model_does_not_warn(self, caplog):
+        """No local model is in the registry, so a warning would greet every start."""
+        from gptme.llm.models.resolution import _logged_warnings
+
+        _logged_warnings.clear()
+        with caplog.at_level(logging.WARNING):
+            local = get_model("local/llama-3-not-listed")
+        assert local.context == 128_000
+        assert local.default_tool_format == "tool"
+        assert "llama-3-not-listed" not in caplog.text
+
+    def test_local_fallback_names_the_assumed_context(self, caplog):
+        """The assumed context is the part a local user can fix, so name it."""
+        from gptme.llm.models.resolution import _logged_warnings
+
+        _logged_warnings.clear()
+        with caplog.at_level(logging.DEBUG, logger="gptme.llm.models.resolution"):
+            get_model("local/llama-3-not-listed")
+        assert "llama-3-not-listed" in caplog.text
+        assert "128000" in caplog.text
+        assert "context_budget" in caplog.text
+
+    def test_local_fallback_names_the_assumed_context_once(self, caplog):
+        """Repeated lookups of one local model log the debug line once."""
+        from gptme.llm.models.resolution import _logged_warnings
+
+        _logged_warnings.clear()
+        with caplog.at_level(logging.DEBUG, logger="gptme.llm.models.resolution"):
+            for _ in range(5):
+                get_model("local/llama-3-not-listed")
+            get_model("local/other-not-listed")
+        assert caplog.text.count("Unknown local model llama-3-not-listed") == 1
+        assert caplog.text.count("Unknown local model other-not-listed") == 1
+
+    @patch(
+        "gptme.llm.models.listing._get_models_for_provider",
+        side_effect=Exception("offline"),
+    )
+    def test_gptme_unknown_model_warns(self, _fetch, caplog):
+        from gptme.llm.models.resolution import _logged_warnings
+
+        _logged_warnings.clear()
+        with caplog.at_level(logging.WARNING):
+            model = get_model("gptme/totally-unknown-model-xyz")
+        assert model.context == 128_000
+        assert "gptme/totally-unknown-model-xyz" in caplog.text
 
 
 class TestSupportsParallelToolCalls:
@@ -534,9 +918,9 @@ class TestSupportsParallelToolCalls:
         model = get_model("openai/gpt-4o")
         assert model.supports_parallel_tool_calls is True
 
-    def test_openrouter_claude_sonnet_4_6_supports_parallel(self):
-        """claude-sonnet-4.6 via OpenRouter should also support parallel tool calls."""
-        model = get_model("openrouter/anthropic/claude-sonnet-4.6")
+    def test_openrouter_claude_sonnet_5_5_supports_parallel(self):
+        """claude-sonnet-5.5 via OpenRouter should also support parallel tool calls."""
+        model = get_model("openrouter/anthropic/claude-sonnet-5.5")
         assert model.supports_parallel_tool_calls is True
 
     def test_gemini_supports_parallel(self):
@@ -711,6 +1095,93 @@ def test_openai_compatible_constructor_stamps_default_tool_format():
     assert meta.default_tool_format == "tool"
 
 
+@pytest.mark.parametrize(
+    "bad_context",
+    ["32768", 32768.0, 1e5, -1, -8192, 0, None, True, False, [], {}],
+)
+def test_openai_compatible_constructor_rejects_invalid_context_length(bad_context):
+    """A non-int or non-positive context_length falls back to the 128k default."""
+    from gptme.llm.llm_openai import _openai_compatible_model_to_modelmeta
+
+    meta = _openai_compatible_model_to_modelmeta(
+        {"id": "some-model", "context_length": bad_context}, provider_name="custom"
+    )
+    assert meta.context == 128_000
+    assert type(meta.context) is int
+
+
+def test_openai_compatible_constructor_keeps_valid_context_length():
+    from gptme.llm.llm_openai import _openai_compatible_model_to_modelmeta
+
+    meta = _openai_compatible_model_to_modelmeta(
+        {"id": "some-model", "context_length": 32768}, provider_name="custom"
+    )
+    assert meta.context == 32768
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["4096", 4096.5, -1, 0, None, True, False, [0], {}],
+)
+def test_listing_converters_reject_invalid_context_and_max_output(bad_value):
+    """Both listing converters drop a non-int or non-positive context_length and
+    max_completion_tokens (top-level and under top_provider) instead of passing it on."""
+    from gptme.llm.llm_openai import (
+        _openai_compatible_model_to_modelmeta,
+        openrouter_model_to_modelmeta,
+    )
+
+    compat = _openai_compatible_model_to_modelmeta(
+        {
+            "id": "some-model",
+            "context_length": bad_value,
+            "max_completion_tokens": bad_value,
+        },
+        provider_name="custom",
+    )
+    assert compat.context == 128_000
+    assert compat.max_output is None
+
+    router = openrouter_model_to_modelmeta(
+        {
+            "id": "vendor/some-model",
+            "context_length": bad_value,
+            "max_completion_tokens": bad_value,
+            "top_provider": {"max_completion_tokens": bad_value},
+            "pricing": {"prompt": "0", "completion": "0"},
+            "architecture": {"input_modalities": ["text"]},
+            "supported_parameters": [],
+        }
+    )
+    assert router.context == 128_000
+    assert router.max_output is None
+
+
+def test_listing_converters_keep_valid_max_output():
+    from gptme.llm.llm_openai import (
+        _openai_compatible_model_to_modelmeta,
+        openrouter_model_to_modelmeta,
+    )
+
+    compat = _openai_compatible_model_to_modelmeta(
+        {"id": "m", "context_length": 32768, "max_completion_tokens": 4096},
+        provider_name="custom",
+    )
+    assert (compat.context, compat.max_output) == (32768, 4096)
+
+    router = openrouter_model_to_modelmeta(
+        {
+            "id": "vendor/m",
+            "context_length": 32768,
+            "top_provider": {"max_completion_tokens": 2048},
+            "pricing": {"prompt": "0", "completion": "0"},
+            "architecture": {"input_modalities": ["text"]},
+            "supported_parameters": [],
+        }
+    )
+    assert (router.context, router.max_output) == (32768, 2048)
+
+
 def test_model_to_dict_serializes_default_tool_format():
     """A stamped model serializes default_tool_format; unstamped omits it."""
     from gptme.llm.models.listing import model_to_dict
@@ -727,3 +1198,111 @@ def test_model_to_dict_serializes_default_tool_format():
 
     unstamped = ModelMeta(provider=CustomProvider("test"), model="m2", context=8192)
     assert "default_tool_format" not in model_to_dict(unstamped)
+
+
+def test_fetch_models_parallel_propagates_config_context():
+    """Workers see the caller's ContextVar config (e.g. custom providers)."""
+    import contextvars
+
+    from gptme.config import get_config
+    from gptme.config.core import _config_var
+    from gptme.llm.models.listing import _fetch_models_parallel
+
+    sentinel = object()
+    seen: list = []
+
+    def fake_fetch(provider, dynamic_fetch):
+        seen.append(get_config())
+        return [provider]
+
+    def run():
+        _config_var.set(sentinel)  # type: ignore[arg-type]
+        with patch(
+            "gptme.llm.models.listing._get_models_for_provider", side_effect=fake_fetch
+        ):
+            return _fetch_models_parallel(["openai", "anthropic", "local"], False)
+
+    result = contextvars.copy_context().run(run)
+    assert result == [["openai"], ["anthropic"], ["local"]]
+    assert seen == [sentinel] * 3
+
+
+@patch("gptme.llm.models.listing._fetch_models_parallel")
+def test_list_models_detailed_uses_parallel_fetch(mock_fetch, capsys):
+    """The default detailed output renders models returned by the parallel fetch.
+
+    Pins behavior, not just the call: a sentinel model returned for one provider
+    must appear in the printed output, so removing the detailed path (or wiring
+    it to a different fetch) fails the test.
+    """
+    from gptme.llm.models import list_models
+
+    sentinel = ModelMeta(provider="openai", model="parallel-sentinel", context=8192)
+
+    def fake_fetch(providers, dynamic_fetch):
+        return [[sentinel] if str(p) == "openai" else [] for p in providers]
+
+    mock_fetch.side_effect = fake_fetch
+    list_models(dynamic_fetch=False)
+    assert mock_fetch.call_count == 1
+    providers_arg, dynamic_arg = mock_fetch.call_args.args
+    assert "openai" in providers_arg
+    assert dynamic_arg is False
+    out = capsys.readouterr().out
+    assert "parallel-sentinel" in out
+
+
+def test_gemini_flash_lite_hidden_from_setup_but_still_resolvable() -> None:
+    """Hide the retired model from setup without breaking explicit configurations."""
+    static_gemini = _get_models_for_provider("gemini", dynamic_fetch=False)
+    static_names = {m.model for m in static_gemini}
+    assert "gemini-2.5-flash-lite" in static_names
+
+    setup_names = {m.model for m in _apply_model_filters(static_gemini)}
+    assert "gemini-2.5-flash-lite" not in setup_names
+    assert "gemini-2.5-flash" not in setup_names
+    assert "gemini-3.8-flash" in setup_names
+
+    all_names = {
+        m.model for m in _apply_model_filters(static_gemini, include_deprecated=True)
+    }
+    assert "gemini-2.5-flash-lite" in all_names
+
+    meta = get_model("gemini/gemini-2.5-flash-lite")
+    assert meta.model == "gemini-2.5-flash-lite"
+    assert meta.deprecated
+
+
+def test_gpt4o_alias_prices_match_published_rates():
+    """The `gpt-4o` alias points at gpt-4o-2024-08-06, not the 2024-05-13 snapshot.
+
+    OpenAI's model page (verified 2026-11-24) lists $2.50/$10 per 1M tokens for
+    the alias; the old $5/$15 was the 2024-05-13 snapshot price, which made
+    every gpt-4o cost estimate roughly double. The page also lists a 16,384
+    max output, which bounds the compaction budget.
+    """
+    meta = get_model("openai/gpt-4o")
+    assert meta.price_input == pytest.approx(2.5)
+    assert meta.price_output == pytest.approx(10)
+    assert meta.max_output == 16_384
+
+
+def test_openrouter_haiku_5_5_matches_native_reasoning_metadata():
+    """OpenRouter Haiku 5.5 thinks and returns 128k, like the native model (#6014)."""
+    from gptme.llm.models.effort import validate_reasoning_effort
+
+    routed = get_model("openrouter/anthropic/claude-haiku-5.5")
+    native = get_model("anthropic/claude-haiku-5-5")
+    assert routed.supports_reasoning is native.supports_reasoning is True
+    assert routed.max_output == native.max_output == 128_000
+    validate_reasoning_effort(routed, "high")
+
+
+def test_dated_gpt4o_snapshots_keep_vision():
+    """A dated gpt-4o snapshot is still gpt-4o: an image input is not refused on it."""
+    for name in (
+        "gpt-4o-2024-08-06",
+        "gpt-4o-2024-05-13",
+        "gpt-4o-mini-2024-07-18",
+    ):
+        assert get_model(f"openai/{name}").supports_vision is True, name

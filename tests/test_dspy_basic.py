@@ -32,6 +32,7 @@ try:
         create_tool_usage_metric,
     )
     from gptme.eval.dspy.prompt_optimizer import (  # fmt: skip
+        ModelNameMapper,
         PromptOptimizer,
         get_current_gptme_prompt,
         is_quota_error,
@@ -240,7 +241,7 @@ def test_is_quota_error_type_based():
     """Test is_quota_error with anthropic exception types (isinstance-based paths)."""
     try:
         from anthropic import BadRequestError, RateLimitError
-        from httpx import Request, Response
+        from httpx2 import Request, Response
 
         request = Request("POST", "https://api.anthropic.com/v1/messages")
 
@@ -285,3 +286,13 @@ def test_cli_argument_parsing():
             main()
         # CLI commands normally exit with code 0 on success
         assert exc_info.value.code == 0
+
+
+def test_gemini_reflection_model_is_one_that_works():
+    from litellm import get_llm_provider
+
+    from gptme.llm.models import get_model
+
+    model = ModelNameMapper.get_reflection_model("gemini/gemini-3.8-flash")
+    assert get_llm_provider(model)[1] == "gemini"
+    assert not get_model(model).deprecated

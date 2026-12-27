@@ -5,7 +5,7 @@ import time
 from collections.abc import Sequence
 
 from ...message import Message
-from .base import ContextItem, ContextSelector
+from .base import ContextItem, ContextSelector, check_cap
 from .config import ContextSelectorConfig
 
 logger = logging.getLogger(__name__)
@@ -60,6 +60,9 @@ class LLMSelector(ContextSelector):
         max_results: int = 5,
     ) -> list[ContextItem]:
         """Select items using LLM evaluation."""
+        check_cap("max_results", max_results)
+        if max_results == 0:
+            return []
         if not candidates:
             return []
 
@@ -78,13 +81,20 @@ class LLMSelector(ContextSelector):
 
         # Call LLM
         from ...llm import reply  # fmt: skip
+        from ...llm.recovery import independent_recovery_scope
 
         start = time.monotonic()
-        response = reply(
-            messages=messages,
-            model=self.config.llm_model,
-            workspace=None,  # Context selection doesn't need context discovery (would be circular)
-        )
+        # This call runs inside the main request's GENERATION_PRE hooks; keep
+        # it from spending that request's retry budget (#5192 item 13).
+        with independent_recovery_scope():
+            response = reply(
+                messages=messages,
+                model=self.config.llm_model,
+                workspace=None,  # Context selection doesn't need context discovery (would be circular)
+                max_tokens=self.config.max_tokens,
+                max_input_bytes=self.config.max_input_bytes,
+                max_provider_requests=self.config.max_provider_requests,
+            )
         duration = time.monotonic() - start
 
         logger.debug(f"LLM selection took {duration:.2f}s")
@@ -122,18 +132,14 @@ class LLMSelector(ContextSelector):
         return "\n".join(lines)
 
     def _parse_response(self, response: str) -> list[str]:
-        """Extract selected identifiers from LLM response."""
-        identifiers = []
+        """Extract unique identifiers, raising on malformed selection blocks."""
+        _, opening, remainder = response.partition("<selected>")
+        content, closing, _ = remainder.partition("</selected>")
+        if not opening or not closing or "<selected>" in content:
+            raise ValueError(
+                "Invalid selector response: expected a complete <selected> block"
+            )
 
-        # Look for <selected>...</selected> tags
-        if "<selected>" in response and "</selected>" in response:
-            start = response.index("<selected>") + len("<selected>")
-            end = response.index("</selected>", start)  # Find closing tag after opening
-            content = response[start:end].strip()
-
-            if content:
-                identifiers = [
-                    line.strip() for line in content.split("\n") if line.strip()
-                ]
-
-        return identifiers
+        return list(
+            dict.fromkeys(line.strip() for line in content.splitlines() if line.strip())
+        )

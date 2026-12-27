@@ -2,9 +2,9 @@
 Session management commands: log, undo, edit, rename, fork, delete, exit, restart, clear.
 """
 
+import os
 import sys
-from collections.abc import Generator
-from time import sleep
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -42,9 +42,8 @@ def cmd_rename(ctx: CommandContext) -> None:
     """Rename the conversation."""
     # rename the conversation
     print("Renaming conversation")
-    if ctx.args:
-        new_name = ctx.args[0]
-    else:
+    new_name = " ".join(ctx.args)
+    if not new_name:
         new_name = input("New name (leave empty to auto-generate): ").strip()
     _rename(ctx.manager, new_name)
 
@@ -74,29 +73,66 @@ def cmd_fork(ctx: CommandContext) -> None:
     print(f"✅ Forked conversation to: {ctx.manager.logdir}")
 
 
+_DELETE_FORCE_FLAGS = ("--force", "-f")
+_DELETE_PREFIXES = (*_DELETE_FORCE_FLAGS, "--")
+
+
 def _complete_delete(partial: str, prev_args: list[str]) -> list[tuple[str, str]]:
     """Complete conversation IDs for deletion."""
     from ..logmanager import list_conversations  # fmt: skip
 
-    completions: list[tuple[str, str]] = []
-
-    # Check for flags
-    if partial.startswith("-"):
-        if "--force".startswith(partial):
-            completions.append(("--force", "Delete without confirmation"))
-        if "-f".startswith(partial):
-            completions.append(("-f", "Delete without confirmation"))
-        return completions
+    if prev_args and (len(prev_args) != 1 or prev_args[0] not in _DELETE_PREFIXES):
+        return []
+    if not prev_args and partial.startswith("-"):
+        return [
+            (prefix, description)
+            for prefix, description in (
+                ("--force", "Delete without confirmation"),
+                ("-f", "Delete without confirmation"),
+                ("--", "Treat the rest as the conversation ID"),
+            )
+            if prefix.startswith(partial)
+        ]
 
     # Get recent conversations
     conversations = list_conversations(limit=20)
-    completions.extend(
-        (conv.id, conv.name or "")
+    return [
+        (
+            f"-- {conv.id}"
+            if not prev_args and conv.id.split(maxsplit=1)[0] in _DELETE_PREFIXES
+            else conv.id,
+            conv.name or "",
+        )
         for conv in conversations
-        if conv.id.startswith(partial) or conv.name.lower().startswith(partial.lower())
-    )
+        if conv.id
+        and conv.id == conv.id.strip()
+        and (
+            conv.id.startswith(partial)
+            or (conv.name or "").lower().startswith(partial.lower())
+        )
+    ]
 
-    return completions
+
+def _is_current_conversation(logdir: "Path", conv_id: str) -> bool:
+    """Whether ``conv_id`` names the active conversation's directory.
+
+    Compares the directories, not just the names: on case-insensitive
+    filesystems (macOS, Windows) 'My-Conv' names the same directory as
+    'my-conv', and a symlinked alias points at it too.
+    """
+    if logdir.name == conv_id:
+        return True
+    from ..dirs import get_logs_dir
+    from ..logmanager.conversations import _conversation_dir
+    from ..util.conversation_ids import is_valid_conversation_lookup
+
+    if not is_valid_conversation_lookup(conv_id):
+        return False
+    try:
+        conv_dir = _conversation_dir(get_logs_dir(), conv_id)
+        return conv_dir is not None and os.path.samefile(conv_dir, logdir)
+    except OSError:
+        return False
 
 
 @command("delete", aliases=["rm"], completer=_complete_delete)
@@ -106,15 +142,19 @@ def cmd_delete(ctx: CommandContext) -> None:
     Usage:
         /delete           - List recent conversations with their IDs
         /delete <id>      - Delete the conversation with the given ID
-        /delete --force <id> - Delete without confirmation
+        /delete --force <id> - Delete without confirmation (alias: -f)
+        /delete -- <id>   - Treat the rest as the literal ID
     """
     from ..logmanager import delete_conversation, list_conversations  # fmt: skip
 
-    # Check for --force flag
-    force = "--force" in ctx.args or "-f" in ctx.args
-    args = [a for a in ctx.args if a not in ("--force", "-f")]
+    # Consume at most one leading option. Keep all internal ID whitespace.
+    conv_id = ctx.full_args.strip()
+    first = conv_id.split(maxsplit=1)[0] if conv_id else ""
+    force = first in _DELETE_FORCE_FLAGS
+    if first in _DELETE_PREFIXES:
+        conv_id = conv_id[len(first) :].lstrip()
 
-    if not args:
+    if not conv_id:
         # List conversations to help user find the ID
         conversations = list_conversations(limit=10)
         if not conversations:
@@ -130,19 +170,26 @@ def cmd_delete(ctx: CommandContext) -> None:
         print("\nNote: Cannot delete the current conversation.")
         return
 
-    conv_id = args[0]
+    # Only accept a literal directory name: paths could resolve to another ID.
+    if Path(conv_id).name != conv_id or conv_id == ".." or "\\" in conv_id:
+        print("❌ Conversation ID must be a single path component.")
+        return
 
     # Prevent deleting current conversation
-    if ctx.manager.logdir.name == conv_id:
+    if _is_current_conversation(ctx.manager.logdir, conv_id):
         print("❌ Cannot delete the current conversation.")
         print("   Start a new conversation first, then delete this one.")
         return
 
     # Confirm deletion unless --force
     if not force:
-        response = input(
-            f"Delete conversation '{conv_id}'? This cannot be undone. [y/N] "
-        )
+        try:
+            response = input(
+                f"Delete conversation '{conv_id}'? This cannot be undone. [y/N] "
+            )
+        except (EOFError, KeyboardInterrupt):
+            print("Cancelled.")
+            return
         confirmed = response.lower().strip() in ("y", "yes")
         if not confirmed:
             print("Cancelled.")
@@ -156,18 +203,152 @@ def cmd_delete(ctx: CommandContext) -> None:
 
 
 @command("edit")
-def cmd_edit(ctx: CommandContext) -> Generator["Message", None, None]:
+def cmd_edit(ctx: CommandContext) -> None:
     """Edit previous messages."""
-    yield from _edit(ctx.manager)
+    _edit(ctx.manager)
 
 
 @command("undo")
 def cmd_undo(ctx: CommandContext) -> None:
     """Undo the last action(s)."""
+    from ..config.trust import sanitize_for_prompt  # fmt: skip
+    from ..message import turn_messages  # fmt: skip
+
     # auto_undo already removed the '/undo' command itself
-    # if int, undo n messages
-    n = int(ctx.args[0]) if ctx.args and ctx.args[0].isdigit() else 1
+    # if int, undo n messages. Restrict to ASCII decimals: str.isdigit() is also
+    # true for non-ASCII digits such as '²' or '३', where int() either raises or
+    # silently reads a different count than the user wrote.
+    arg = ctx.args[0] if ctx.args else ""
+    n = int(arg) if arg.isascii() and arg.isdecimal() else 1
+    from ..util import file_history
+    from ..util.content import is_message_command  # fmt: skip
+
+    messages = ctx.manager.log.messages
+    cut = len(messages) - n
+    # A list printed by /skills, /mcp, ... goes together with the command.
+    if (
+        0 < cut < len(messages)
+        and (messages[cut].metadata or {}).get("command_output")
+        and messages[cut - 1].role == "user"
+        and is_message_command(messages[cut - 1].content)
+    ):
+        n += 1
+        cut -= 1
+    turns, partial = file_history.turns_of_tail(messages, n)
     ctx.manager.undo(n)
+    # The chat loop waits for the user instead of answering what is last now.
+    ctx.manager.undone_to = turn_messages(ctx.manager.log)
+    # Making room for one take-back must not drop the others, nor the rest of a
+    # partly undone turn, which is offered below.
+    offered = (*turns, partial[0]) if partial else tuple(turns)
+    for turn in turns:
+        for command_line in file_history.commands_in_turn(
+            messages, turn, from_index=cut
+        ):
+            print(
+                "Not taken back, this command may have changed files: "
+                f"{sanitize_for_prompt(command_line)}"
+            )
+        for edit in file_history.edits_without_history(
+            ctx.manager.logdir, messages, turn, from_index=cut
+        ):
+            print(
+                "Not taken back, no earlier version was kept: "
+                f"{sanitize_for_prompt(edit)}"
+            )
+        # The messages are gone already: one unreadable record must not hide the rest.
+        try:
+            _offer_take_back(ctx.manager.logdir, turn, keep=offered)
+        except (OSError, ValueError) as e:
+            print(
+                "Could not take back all files of that turn: "
+                f"{sanitize_for_prompt(str(e))}"
+            )
+    # Files go back only with the whole turn; a part would leave the
+    # conversation saying a file was written that no longer is. Commands in the
+    # removed part still ran, so they are named even though its files stay.
+    if partial:
+        for command_line in file_history.commands_in_turn(
+            messages, partial[0], from_index=cut
+        ):
+            print(
+                "Not taken back, this command may have changed files: "
+                f"{sanitize_for_prompt(command_line)}"
+            )
+        for edit in file_history.edits_without_history(
+            ctx.manager.logdir, messages, partial[0], from_index=cut
+        ):
+            print(
+                "Not taken back, no earlier version was kept: "
+                f"{sanitize_for_prompt(edit)}"
+            )
+        try:
+            found = file_history.changes(ctx.manager.logdir, partial[0])
+        except (OSError, ValueError) as e:
+            found = None
+            print(
+                "Could not read which files that turn changed: "
+                f"{sanitize_for_prompt(str(e))}"
+            )
+        if found:
+            print(
+                f"The rest of that turn changed {len(found.paths)} file(s); "
+                f"/undo {partial[1] - n} takes it back with its files."
+            )
+
+
+def _agrees(question: str) -> bool:
+    """Ask in the terminal; Ctrl-C and Ctrl-D mean no."""
+    from ..util.prompt import prompt_alert
+
+    try:
+        return prompt_alert(question) in ("y", "yes")
+    except (KeyboardInterrupt, EOFError):
+        return False
+
+
+def _offer_take_back(logdir: Path, turn: str, keep: tuple[str, ...] = ()) -> None:
+    """Name the files a turn changed and, with somebody at the keyboard, offer them back.
+
+    ``keep`` are the turns this undo still offers; making room must not drop them.
+    """
+    from ..config.trust import can_prompt, sanitize_for_prompt
+    from ..util import file_history
+
+    def shown(path: Path) -> str:
+        # The model chose the name: no escape sequence or line break of its own.
+        return sanitize_for_prompt(str(path))
+
+    found = file_history.changes(logdir, turn)
+    if found is None:
+        return
+    print(f"That turn changed {len(found.paths)} file(s):")
+    for path in found.changed + found.created:
+        mark = " (changed since)" if path in found.changed_since else ""
+        verb = "created" if path in found.created else "changed"
+        print(f"  {verb} {shown(path)}{mark}")
+    for path in found.not_kept:
+        print(f"  changed {shown(path)} (too large, its earlier version was not kept)")
+    if not found.changed and not found.created:
+        return  # nothing to offer: no earlier version was kept
+    # A server started from a terminal has a tty too, but nobody in the web UI
+    # can answer there, and the command would hang.
+    if not can_prompt():
+        print("Files were not taken back, because there is no terminal to ask in.")
+        return
+    if not _agrees("Take the files back too? [y/N]"):
+        return
+    done = file_history.take_back(logdir, turn, keep=keep)
+    print(f"Took back {len(done.changed) + len(done.created)} file(s).")
+    for path in done.failed:
+        print(f"  could not write back {shown(path)}; it was left as it is")
+    if done.changed_since:
+        names = ", ".join(shown(p) for p in done.changed_since)
+        if _agrees(f"Changed since: {names}. Overwrite? [y/N]"):
+            forced = file_history.take_back(logdir, turn, force=True, keep=keep)
+            print(f"Took back {len(forced.changed) + len(forced.created)} more.")
+            for path in forced.failed:
+                print(f"  could not write back {shown(path)}; it was left as it is")
 
 
 @command("clear", aliases=["cls"])
@@ -191,60 +372,129 @@ def cmd_exit(ctx: CommandContext) -> None:
     sys.exit(0)
 
 
-@command("restart")
-def cmd_restart(ctx: CommandContext) -> None:
-    """Restart the gptme process.
+def _complete_restart(partial: str, prev_args: list[str]) -> list[tuple[str, str]]:
+    from ..tools.restart import complete_restart
 
-    Useful for:
+    return complete_restart(partial, prev_args)
+
+
+@command("restart", completer=_complete_restart)
+def cmd_restart(ctx: CommandContext) -> None:
+    """Restart gptme, or reopen this conversation in another interface.
+
+    Usage: /restart [cli|tui|web]
+
+    Without an argument, restarts the current process. Useful for:
     - Applying configuration changes that require a restart
     - Reloading tools after code modifications
     - Recovering from state issues
+
+    `/restart tui` reopens the conversation in gptme-tui, `/restart cli` in
+    the plain CLI, and `/restart web` closes this session and opens the
+    conversation in the web UI of a running gptme-server.
     """
-    from ..tools.restart import _do_restart
+    from ..tools.restart import (
+        RestartError,
+        _do_restart,
+        check_interface_available,
+        open_web,
+        parse_restart_target,
+        prepare_web_switch,
+    )
     from ..util.prompt import prompt_alert
 
-    response = prompt_alert(
-        "Restart gptme? This will exit and restart the process. [y/N]"
-    )
+    conversation_name = ctx.manager.logdir.name
+    # check the target is usable before asking, so a failure changes nothing
+    try:
+        target = parse_restart_target(ctx.args)
+        web_url = None
+        if target == "web":
+            web_url = prepare_web_switch(conversation_name)
+        elif target == "tui":
+            check_interface_available(target)
+    except RestartError as e:
+        print(e)
+        return
+
+    question = {
+        None: "Restart gptme? This will exit and restart the process.",
+        "cli": "Restart this conversation in the CLI?",
+        "tui": "Restart this conversation in the TUI (gptme-tui)?",
+        "web": "Exit and open this conversation in the web UI?",
+    }[target]
+    response = prompt_alert(f"{question} [y/N]")
     confirmed = response in ("y", "yes")
     if not confirmed:
         print("Restart cancelled.")
         return
 
-    # Ensure everything is synced to disk
+    # This session ends here, as with /exit: for a restart the new process
+    # replaces this one, and for the web target the web UI takes over the
+    # conversation. Either way run SESSION_END hooks first, like the TUI does,
+    # so session-scoped cleanup (persistent shell, orphaned subagents, cost
+    # summary) is not lost on the handover.
+    from ..hooks import HookType, trigger_hook
+
+    for msg in trigger_hook(
+        HookType.SESSION_END, logdir=ctx.manager.logdir, manager=ctx.manager
+    ):
+        ctx.manager.append(msg)
     ctx.manager.write(sync=True)
 
-    conversation_name = ctx.manager.logdir.name
-    print(f"Restarting gptme with conversation: {conversation_name}")
+    if target == "web":
+        assert web_url is not None
+        open_web(web_url)  # releases the conversation lock first
+        sys.exit(0)
+
+    program = "gptme-tui" if target == "tui" else "gptme"
+    print(f"Restarting {program} with conversation: {conversation_name}")
 
     # Perform the restart
-    _do_restart(conversation_name)
+    try:
+        _do_restart(conversation_name, target=target, source="cli")
+    except RestartError as e:
+        print(e)
 
 
-def _edit(
-    manager: "LogManager",
-) -> Generator["Message", None, None]:  # pragma: no cover
+def _edit(manager: "LogManager") -> None:
     """Edit messages in editor."""
-    from ..constants import INTERRUPT_CONTENT  # fmt: skip
-    from ..message import Message, msgs_to_toml, toml_to_msgs  # fmt: skip
-    from ..util.useredit import edit_text_with_editor  # fmt: skip
+    from ..message import msgs_to_toml  # fmt: skip
 
     # generate editable toml of all messages
-    t = msgs_to_toml(reversed(manager.log))
-    res = None
-    while not res:
-        t = edit_text_with_editor(t, "toml")
-        try:
-            res = toml_to_msgs(t)
-        except Exception as e:
-            print(f"\nFailed to parse TOML: {e}")
-            try:
-                sleep(1)
-            except KeyboardInterrupt:
-                yield Message("system", INTERRUPT_CONTENT)
-                return
+    res = _edit_until_valid(msgs_to_toml(reversed(manager.log)))
+    if res is None:
+        print("Edit discarded; conversation unchanged.")
+        return
     manager.edit(list(reversed(res)))
     print("Applied edited messages, write /log to see the result")
+
+
+def _edit_until_valid(text: str) -> list["Message"] | None:
+    """Edit TOML until it parses, or discard the edit on cancellation."""
+    from ..message import toml_to_msgs
+    from ..util.prompt import prompt_alert
+    from ..util.useredit import edit_text_with_editor
+
+    while True:
+        try:
+            text = edit_text_with_editor(text, "toml")
+        except (KeyboardInterrupt, EOFError):
+            return None
+        except OSError as e:
+            print(f"Can't edit: {e}")
+            return None
+        except RuntimeError as e:  # also how vim cancels (:cq)
+            print(e)
+            return None
+        try:
+            return toml_to_msgs(text)
+        except Exception as e:
+            print(f"\nFailed to parse TOML: {e}")
+        try:
+            if prompt_alert("Retry edit? [Y/n]") not in ("", "y", "yes"):
+                return None
+        except (KeyboardInterrupt, EOFError):
+            return None
 
 
 def _rename(manager: "LogManager", new_name: str) -> None:

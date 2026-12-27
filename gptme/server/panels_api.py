@@ -19,7 +19,7 @@ import flask
 from pydantic import BaseModel, Field
 
 from ..logmanager import LogManager
-from .api_v2_common import _validate_conversation_id
+from .api_v2_common import _validate_conversation_id, server_error
 from .auth import require_auth
 from .openapi_docs import ErrorResponse, api_doc_simple
 
@@ -42,6 +42,12 @@ def _is_allowed_src(src: object) -> bool:
     if not isinstance(src, str) or not src.strip():
         return False
     value = src.strip()
+    # Reject ASCII control characters (including \t, \n, \r): browsers strip
+    # ASCII tabs and newlines before URL parsing, so values like '/\t/evil.com'
+    # or '/\r\\evil.com' would otherwise slip past the leading '//' and '/\\'
+    # guards and resolve as protocol-relative URLs.
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
     # Server-relative path: single leading slash, not protocol-relative.
     if (
         value.startswith("/")
@@ -303,4 +309,4 @@ def list_panels(conversation_id: str):
         return flask.jsonify({"panels": [p.model_dump() for p in panels]})
     except Exception as e:
         logger.exception("Error listing panels for %s", conversation_id)
-        return flask.jsonify({"error": str(e)}), 500
+        return server_error(e)

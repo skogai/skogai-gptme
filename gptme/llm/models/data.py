@@ -3,7 +3,7 @@ from typing import Literal
 
 from ..llm_anthropic_models_deprecated import ANTHROPIC_MODELS_DEPRECATED
 from ..llm_openai_models import OPENAI_MODELS, OPENAI_SUBSCRIPTION_MODELS
-from .types import PROVIDERS, Provider, _ModelDictMeta
+from .types import PROVIDERS, PriceTier, Provider, _ModelDictMeta
 
 
 def _mark_subscription(models: dict[str, _ModelDictMeta]) -> dict[str, _ModelDictMeta]:
@@ -60,6 +60,7 @@ PARALLEL_TOOL_CALL_EXCEPTIONS: frozenset[str] = frozenset(
         "gemini-2.0-flash-lite",
         "gemini-2.0-flash-thinking-exp-01-21",
         "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
         # xAI — grok-2 vision is an older model predating parallel tool-call docs
         "grok-2-vision-1212",
     }
@@ -81,6 +82,7 @@ OPENAI_COMPAT_PROVIDERS: frozenset[str] = frozenset(
         "grok-subscription",
         "moonshot",
         "requesty",
+        "opencode-go",
         "openrouter",
         "nvidia",
         "azure",
@@ -110,6 +112,26 @@ PARALLEL_TOOL_PROVIDERS: frozenset[str] = frozenset(
     }
 )
 
+# Shared with the retired names that xAI answers with this model.
+_GROK_4_3: _ModelDictMeta = {
+    "context": 1_000_000,
+    "max_output": 30_000,
+    "price_input": 1.25,
+    "price_output": 2.5,
+    "price_cache_read": 0.2,
+    "price_tiers": (
+        PriceTier(
+            min_prompt_tokens=200_000,
+            price_input=2.5,
+            price_output=5,
+            price_cache_read=0.4,
+        ),
+    ),
+    "supports_vision": True,
+    "supports_reasoning": True,
+    "preferred_edit_format": "diff",
+}
+
 # TODO: can we get this from the API?
 _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
     "openai": OPENAI_MODELS,
@@ -126,9 +148,117 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
     # https://docs.anthropic.com/en/docs/about-claude/models
     # Active models here; deprecated models in llm_anthropic_models_deprecated.py
     "anthropic": {
+        # Claude 5.6 (2026-12-21), verified 2026-12-23 against the models overview
+        "claude-opus-5-6": {
+            "context": 1_000_000,
+            "max_output": 128_000,
+            "price_input": 4,
+            "price_output": 20,
+            "price_cache_read": 0.2,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+            "preferred_edit_format": "diff",
+            "knowledge_cutoff": datetime(2026, 10, 1, tzinfo=timezone.utc),
+        },
+        "claude-sonnet-5-6": {
+            "context": 1_000_000,
+            "max_output": 128_000,
+            "price_input": 2,
+            "price_output": 10,
+            "price_cache_read": 0.1,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+            "preferred_edit_format": "diff",
+            "knowledge_cutoff": datetime(2026, 10, 1, tzinfo=timezone.utc),
+        },
+        # Specs verified 2026-10-02 against https://platform.claude.com/docs/en/models/overview
+        "claude-sonnet-5-5": {
+            "context": 1_000_000,
+            "max_output": 128_000,
+            "price_input": 2,
+            "price_output": 10,
+            "price_cache_read": 0.10,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+            "preferred_edit_format": "diff",
+            "knowledge_cutoff": datetime(2026, 6, 1, tzinfo=timezone.utc),
+        },
+        "claude-haiku-5-5": {
+            "context": 1_000_000,
+            "max_output": 128_000,
+            # Direct API limits and prices (not the OpenRouter routing cap):
+            # https://platform.claude.com/docs/en/models/haiku-5-5/overview
+            "price_input": 0.1,
+            "price_output": 0.5,
+            "price_cache_read": 0.01,
+            "price_tiers": (
+                PriceTier(
+                    min_prompt_tokens=100_000,
+                    price_input=0.5,
+                    price_output=2.5,
+                    price_cache_read=0.05,
+                ),
+            ),
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+            "preferred_edit_format": "diff",
+        },
+        "claude-opus-5-5": {
+            "context": 1_000_000,
+            "max_output": 128_000,
+            "price_input": 4,
+            "price_output": 20,
+            "price_cache_read": 0.20,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+            "preferred_edit_format": "diff",
+            "knowledge_cutoff": datetime(2026, 6, 1, tzinfo=timezone.utc),
+        },
+        "claude-fable-5-2": {
+            "context": 1_000_000,
+            "max_output": 128_000,
+            "price_input": 8,
+            "price_output": 40,
+            "price_cache_read": 0.20,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+            "preferred_edit_format": "diff",
+            "knowledge_cutoff": datetime(2026, 6, 1, tzinfo=timezone.utc),
+        },
+        "claude-fable-5-1": {
+            "context": 1_000_000,
+            "max_output": 128_000,
+            "price_input": 10,
+            "price_output": 50,
+            "price_cache_read": 0.25,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+            "preferred_edit_format": "diff",
+            "knowledge_cutoff": datetime(2026, 6, 1, tzinfo=timezone.utc),
+        },
+        # Legacy, still active: https://platform.claude.com/docs/en/models/fable-5/overview
+        "claude-fable-5": {
+            "context": 1_000_000,
+            "max_output": 128_000,
+            "price_input": 10,
+            "price_output": 50,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+            "preferred_edit_format": "diff",
+            "knowledge_cutoff": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        },
         "claude-opus-4-8": {
             "context": 1_000_000,
             "max_output": 128_000,
+            "context_budget": 0.9,
             # NOTE: at >200k context price is 2x for input and 1.5x for output
             "price_input": 5,
             "price_output": 25,
@@ -143,6 +273,7 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
         "claude-opus-4-7": {
             "context": 1_000_000,
             "max_output": 128_000,
+            "context_budget": 0.9,
             # NOTE: at >200k context price is 2x for input and 1.5x for output
             "price_input": 5,
             "price_output": 25,
@@ -157,6 +288,7 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
         "claude-opus-4-6": {
             "context": 1_000_000,
             "max_output": 128_000,
+            "context_budget": 0.9,
             # NOTE: at >200k context price is 2x for input and 1.5x for output
             "price_input": 5,
             "price_output": 25,
@@ -170,7 +302,8 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
         },
         "claude-sonnet-4-6": {
             "context": 1_000_000,
-            "max_output": 64_000,
+            "max_output": 128_000,  # https://platform.claude.com/docs/en/models/sonnet-4-6/overview
+            "context_budget": 0.9,
             # NOTE: at >200k context price is 2x for input and 1.5x for output
             "price_input": 3,
             "price_output": 15,
@@ -195,19 +328,6 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
                 2025, 8, 1, tzinfo=timezone.utc
             ),  # training cutoff Aug 2025, reliable May 2025
         },
-        "claude-sonnet-4-5-20250929": {
-            "context": 200_000,
-            "max_output": 64_000,
-            "price_input": 3,
-            "price_output": 15,
-            "supports_vision": True,
-            "supports_reasoning": True,
-            "supports_parallel_tool_calls": True,
-            "preferred_edit_format": "diff",
-            "knowledge_cutoff": datetime(
-                2025, 7, 1, tzinfo=timezone.utc
-            ),  # training cutoff Jul 2025, reliable Jan 2025
-        },
         "claude-haiku-4-5-20251001": {
             "context": 200_000,
             "max_output": 64_000,
@@ -222,45 +342,61 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
                 2025, 7, 1, tzinfo=timezone.utc
             ),  # "reliable cutoff" is Feb 2025
         },
-        "claude-opus-4-1-20250805": {
-            "context": 200_000,
-            "max_output": 32_000,
-            "price_input": 15,
-            "price_output": 75,
-            "supports_vision": True,
-            "supports_reasoning": True,
-            "supports_parallel_tool_calls": True,
-            "preferred_edit_format": "diff",
-            "knowledge_cutoff": datetime(2025, 3, 1, tzinfo=timezone.utc),
-        },
-        "claude-opus-4-20250514": {
-            "context": 200_000,
-            "max_output": 32_000,
-            "price_input": 15,
-            "price_output": 75,
-            "supports_vision": True,
-            "supports_reasoning": True,
-            "supports_parallel_tool_calls": True,
-            "preferred_edit_format": "diff",
-            "knowledge_cutoff": datetime(2025, 3, 1, tzinfo=timezone.utc),
-        },
-        "claude-sonnet-4-20250514": {
-            "context": 200_000,
-            "max_output": 64_000,
-            "price_input": 3,
-            "price_output": 15,
-            "supports_vision": True,
-            "supports_reasoning": True,
-            "supports_parallel_tool_calls": True,
-            "preferred_edit_format": "diff",
-            "knowledge_cutoff": datetime(2025, 3, 1, tzinfo=timezone.utc),
-        },
         # Deprecated models merged from separate file
         **ANTHROPIC_MODELS_DEPRECATED,
     },
     # https://ai.google.dev/gemini-api/docs/models
     # https://ai.google.dev/gemini-api/docs/pricing
     "gemini": {
+        # Released 2026-11-18; pricing and limits from the model/pricing pages,
+        # cutoff from the model card. Output beyond 64K needs background long decode.
+        "gemini-4-neon": {
+            "context": 1_048_576,
+            "max_output": 65_536,
+            "price_input": 3,
+            "price_output": 15,
+            "price_cache_read": 0.15,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "preferred_edit_format": "diff",
+            "knowledge_cutoff": datetime(2026, 3, 1, tzinfo=timezone.utc),
+        },
+        # Released 2026-11-12; pricing and limits from the model/pricing pages,
+        # cutoff from the model card. Output beyond 64K needs background long decode.
+        "gemini-4-hydrogen": {
+            "context": 1_048_576,
+            "max_output": 65_536,
+            "price_input": 1.50,
+            "price_output": 7.50,
+            "price_cache_read": 0.075,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "preferred_edit_format": "diff",
+            "knowledge_cutoff": datetime(2026, 3, 1, tzinfo=timezone.utc),
+        },
+        # Summary-model default; docs/pricing verified 2026-11-02.
+        "gemini-3.8-flash": {
+            "context": 1_048_576,
+            "max_output": 65_536,
+            # Promotional standard rates through 2026-12-31; then $1.50/$7.50.
+            "price_input": 0.75,
+            "price_output": 3.75,
+            "price_cache_read": 0.075,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "preferred_edit_format": "diff",
+        },
+        # Pricing and limits from the pricing and model pages, 2026-12-24.
+        "gemini-3.5-flash-lite": {
+            "context": 1_048_576,
+            "max_output": 65_536,
+            "price_input": 0.30,
+            "price_output": 2.50,
+            "price_cache_read": 0.03,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "preferred_edit_format": "diff",
+        },
         "gemini-3.1-pro-preview": {
             "context": 1_000_000,
             "max_output": 64_000,
@@ -271,7 +407,9 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "supports_reasoning": True,
             "preferred_edit_format": "diff",
         },
+        # Shut down on 2026-03-09: https://ai.google.dev/gemini-api/docs/deprecations
         "gemini-3-pro-preview": {
+            "deprecated": True,
             "context": 1_000_000,
             "max_output": 64_000,
             "price_input": 2,
@@ -289,7 +427,9 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "supports_reasoning": True,
             "preferred_edit_format": "diff",
         },
+        # Shut down on 2026-06-01: https://ai.google.dev/gemini-api/docs/deprecations#gemini-2.0-models
         "gemini-2.0-flash": {
+            "deprecated": True,
             "context": 1_048_576,
             "max_output": 8192,
             "price_input": 0.10,
@@ -297,7 +437,9 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "supports_vision": True,
             "preferred_edit_format": "whole",
         },
+        # No longer on Google's lists of models and shutdowns (2026-12-26).
         "gemini-1.5-flash-latest": {
+            "deprecated": True,
             "context": 1_048_576,
             "max_output": 8192,
             "price_input": 0.15,
@@ -305,7 +447,9 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "supports_vision": True,
             "preferred_edit_format": "whole",
         },
+        # No longer on Google's lists of models and shutdowns (2026-12-26).
         "gemini-2.0-flash-thinking-exp-01-21": {
+            "deprecated": True,
             "context": 1_048_576,
             "max_output": 8192,
             "price_input": 0.15,
@@ -314,14 +458,19 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "supports_reasoning": True,
             "preferred_edit_format": "diff",
         },
+        # Shut down on 2026-06-01, see gemini-2.0-flash.
         "gemini-2.0-flash-lite": {
+            "deprecated": True,
             "context": 1_048_576,
             "max_output": 8192,
             "price_input": 0.075,
             "price_output": 0.30,
+            "supports_vision": True,
             "preferred_edit_format": "whole",
         },
+        # No longer on Google's lists of models and shutdowns (2026-12-26).
         "gemini-2.5-flash-preview-04-17": {
+            "deprecated": True,
             "context": 1_048_576,
             "max_output": 8192,
             "price_input": 0.15,
@@ -331,7 +480,9 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "supports_reasoning": True,
             "preferred_edit_format": "diff",
         },
+        # Shut down on 2025-12-02: https://ai.google.dev/gemini-api/docs/deprecations
         "gemini-2.5-pro-preview-05-06": {
+            "deprecated": True,
             "context": 1_048_576,
             "max_output": 65_536,
             # NOTE: at >200k context price is 2x for input and 1.5x for output
@@ -341,6 +492,7 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "supports_reasoning": True,
             "preferred_edit_format": "diff",
         },
+        # Returns HTTP 404 to new users (observed 2026-10-22); kept for explicit use.
         "gemini-2.5-flash-lite": {
             "context": 1_000_000,
             "max_output": 64_000,
@@ -348,8 +500,11 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "price_output": 0.4,
             "supports_vision": True,
             "preferred_edit_format": "whole",
+            "deprecated": True,
         },
+        # Unavailable to new users (HTTP 404); retain explicit configurations.
         "gemini-2.5-flash": {
+            "deprecated": True,
             "context": 1_048_576,
             "max_output": 65_536,
             "price_input": 0.3,
@@ -358,14 +513,42 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "supports_reasoning": True,
             "preferred_edit_format": "diff",
         },
+        # Since 2026-12-01 Google routes this ID to gemini-3.8-flash at Flash rates:
+        # https://ai.google.dev/gemini-api/docs/deprecations#gemini-2.5-pro-models
+        # Keep the prices in step with gemini-3.8-flash above.
         "gemini-2.5-pro": {
             "context": 1_048_576,
             "max_output": 65_536,
-            # NOTE: at >200k context price is 2x for input and 1.5x for output
-            "price_input": 1.25,
-            "price_output": 10,
+            "price_input": 0.75,
+            "price_output": 3.75,
+            "price_cache_read": 0.075,
             "supports_vision": True,
             "supports_reasoning": True,
+            "preferred_edit_format": "diff",
+        },
+    },
+    # https://opencode.ai/docs/go/#endpoints — Go uses distinct model IDs.
+    # Allowance accounting is not $0 inference: optional Extra Usage draws
+    # from PAYG credit. Peak rates are conservative (off-peak rates are half).
+    "opencode-go": {
+        "deepseek-v4.1-flash": {
+            "context": 1_000_000,
+            "max_output": 384_000,
+            "price_input": 0.30,
+            "price_output": 1.20,
+            "price_cache_read": 0.006,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+            "preferred_edit_format": "diff",
+        },
+        "deepseek-v4-pro": {
+            "context": 1_000_000,
+            "max_output": 384_000,
+            "price_input": 1.32,
+            "price_output": 3.96,
+            "price_cache_read": 0.044,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
             "preferred_edit_format": "diff",
         },
     },
@@ -455,6 +638,39 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
     # openai/gpt-oss-* No). Stamp per-model, not via PARALLEL_TOOL_PROVIDERS.
     # https://console.groq.com/docs/tool-use/overview#supported-models
     "groq": {
+        # https://console.groq.com/docs/model/openai/gpt-oss-120b
+        "openai/gpt-oss-120b": {
+            "context": 131_072,
+            "max_output": 65_536,
+            "price_input": 0.33,
+            "price_output": 0.71,
+            "supports_reasoning": True,
+        },
+        "openai/gpt-oss-20b": {
+            "context": 131_072,
+            "max_output": 65_536,
+            "price_input": 0.17,
+            "price_output": 0.36,
+            "supports_reasoning": True,
+        },
+        "qwen/qwen3.8-27b": {
+            "context": 131_072,
+            "max_output": 16_384,
+            "price_input": 0.80,
+            "price_output": 4.00,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+        },
+        # The Llama models were shut down on 2026-08-16 except for enterprise
+        # contracts: https://console.groq.com/docs/deprecations
+        # Prices are the last public ones; Groq now quotes them on request.
+        "llama-3.1-8b-instant": {
+            "context": 131_072,
+            "max_output": 131_072,
+            "price_input": 0.05,
+            "price_output": 0.08,
+            "deprecated": True,
+        },
         "llama-3.3-70b-versatile": {
             "context": 128_000,
             "max_output": 32_768,
@@ -462,6 +678,7 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "price_output": 0.79,
             "preferred_edit_format": "diff",
             "supports_parallel_tool_calls": True,
+            "deprecated": True,
         },
     },
     # https://docs.x.ai/docs/models
@@ -514,50 +731,26 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "supports_reasoning": True,
             "preferred_edit_format": "diff",
         },
-        "grok-4-1-fast": {
-            "context": 2_000_000,
-            "max_output": 30_000,
-            "price_input": 0.2,
-            "price_output": 0.5,
-            "supports_vision": True,
-            "supports_reasoning": True,
-            "preferred_edit_format": "diff",
-        },
+        # https://docs.x.ai/developers/models/grok-4.3 — the cheapest listed one.
+        "grok-4.3": _GROK_4_3,
+        # No longer on xAI's list of models. Since 2026-05-15 xAI answers these
+        # names with grok-4.3 and bills them at its price:
+        # https://docs.x.ai/developers/migration/may-15-retirement
+        "grok-4-1-fast": {**_GROK_4_3, "deprecated": True},
+        "grok-4-fast": {**_GROK_4_3, "deprecated": True},
+        "grok-4": {**_GROK_4_3, "deprecated": True},
+        "grok-3": {**_GROK_4_3, "deprecated": True},
+        # The page names grok-build-0.1 as the target of this one, so it keeps its
+        # own, smaller limits. The price is grok-4.3's: the page gives that one for
+        # all redirected names, and xAI lists none for grok-build-0.1.
         "grok-code-fast-1": {
+            **_GROK_4_3,
             "context": 256_000,
             "max_output": 10_000,
-            "price_input": 0.2,
-            "price_output": 1.5,
-            "supports_reasoning": True,
-            "preferred_edit_format": "diff",
+            "supports_vision": False,
+            "deprecated": True,
         },
-        "grok-4-fast": {
-            "context": 2_000_000,
-            "max_output": 30_000,
-            "price_input": 0.2,
-            "price_output": 0.5,
-            "supports_reasoning": True,
-            "supports_vision": True,
-            "preferred_edit_format": "diff",
-        },
-        "grok-4": {
-            "context": 256_000,
-            "max_output": 256_000,
-            "price_input": 3,
-            "price_output": 15,
-            "supports_reasoning": True,
-            "supports_vision": True,
-            "preferred_edit_format": "diff",
-        },
-        "grok-3": {
-            "context": 131_072,
-            "max_output": 131_072,
-            "price_input": 3,
-            "price_output": 15,
-            "supports_reasoning": True,
-            "supports_vision": True,
-            "preferred_edit_format": "diff",
-        },
+        # Not mentioned there; these are their last known limits and prices.
         "grok-3-mini": {
             "context": 131_072,
             "max_output": 131_072,
@@ -565,6 +758,7 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "price_output": 0.5,
             "supports_reasoning": True,
             "preferred_edit_format": "diff",
+            "deprecated": True,
         },
         "grok-2-vision-1212": {
             "context": 32_768,
@@ -573,56 +767,88 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "price_output": 10,
             "supports_vision": True,
             "preferred_edit_format": "whole",
+            "deprecated": True,
         },
     },
     "openrouter": {
-        "qwen/qwen3-max": {
-            "context": 256_000,
-            "max_output": 8192,
-            "price_input": 1.2,
-            "price_output": 6.0,
+        # Mistral Large 4 (2026-10-06). OpenRouter enables reasoning at high
+        # effort by default; callers can disable it for routine tool work with
+        # ``GPTME_THINKING_EFFORT=none``.
+        # https://openrouter.ai/mistralai/mistral-large-4-0
+        "mistralai/mistral-large-4-0": {
+            "context": 524_288,
+            "max_output": 262_144,
+            "price_input": 0.68,
+            "price_output": 2.09,
+            "price_cache_read": 0.07,
             "supports_vision": True,
-            "preferred_edit_format": "whole",
+            "supports_reasoning": True,
+            "preferred_edit_format": "diff",
         },
-        "anthropic/claude-opus-4.8": {
+        # OpenRouter catalog 2026-12-23: 1M context, 128k max completion, reasoning.
+        "anthropic/claude-opus-5.6": {
             "context": 1_000_000,
             "max_output": 128_000,
-            # NOTE: at >200k context price is 2x for input and 1.5x for output
-            "price_input": 5,
-            "price_output": 25,
+            "price_input": 4,
+            "price_output": 20,
+            "price_cache_read": 0.2,
             "supports_vision": True,
             "supports_reasoning": True,
             "supports_parallel_tool_calls": True,
             "preferred_edit_format": "diff",
         },
-        "anthropic/claude-opus-4.7": {
+        "anthropic/claude-sonnet-5.6": {
             "context": 1_000_000,
             "max_output": 128_000,
-            # NOTE: at >200k context price is 2x for input and 1.5x for output
-            "price_input": 5,
-            "price_output": 25,
+            "price_input": 2,
+            "price_output": 10,
+            "price_cache_read": 0.1,
             "supports_vision": True,
             "supports_reasoning": True,
             "supports_parallel_tool_calls": True,
             "preferred_edit_format": "diff",
         },
-        "anthropic/claude-sonnet-4.6": {
+        "anthropic/claude-opus-5.5": {
             "context": 1_000_000,
-            "max_output": 64_000,
-            # NOTE: at >200k context price is 2x for input and 1.5x for output
-            "price_input": 3,
-            "price_output": 15,
+            "max_output": 128_000,
+            "price_input": 4,
+            "price_output": 20,
             "supports_vision": True,
             "supports_reasoning": True,
             "supports_parallel_tool_calls": True,
             "preferred_edit_format": "diff",
         },
-        "anthropic/claude-haiku-4.5": {
-            "context": 200_000,
-            "max_output": 64_000,
-            "price_input": 1,
-            "price_output": 5,
+        "anthropic/claude-sonnet-5.5": {
+            "context": 1_000_000,
+            "max_output": 128_000,
+            "price_input": 2,
+            "price_output": 10,
             "supports_vision": True,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+            "preferred_edit_format": "diff",
+        },
+        "anthropic/claude-haiku-5.5": {
+            "context": 1_000_000,
+            # OpenRouter catalog 2026-12-12: max_completion_tokens 128k and
+            # `reasoning` supported, matching native claude-haiku-5-5.
+            "max_output": 128_000,
+            # OpenRouter catalog 2026-11-12: $0.10/$0.50 below 100k prompt
+            # tokens, $0.50/$2.50 at that threshold. Static metadata wins in
+            # get_model(), so these must match the catalog rather than Haiku 4.5.
+            "price_input": 0.1,
+            "price_output": 0.5,
+            "price_cache_read": 0.01,
+            "price_tiers": (
+                PriceTier(
+                    min_prompt_tokens=100_000,
+                    price_input=0.5,
+                    price_output=2.5,
+                    price_cache_read=0.05,
+                ),
+            ),
+            "supports_vision": True,
+            "supports_reasoning": True,
             "preferred_edit_format": "diff",
         },
         "meta-llama/llama-3.3-70b-instruct": {
@@ -641,22 +867,6 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "supports_vision": True,
             "supports_reasoning": True,
             "supports_parallel_tool_calls": True,  # Gemini parallel function calling
-            "preferred_edit_format": "diff",
-        },
-        "moonshotai/kimi-k2": {
-            "context": 262_144,
-            "max_output": 262_144,
-            "price_input": 0.38,
-            "price_output": 1.52,
-            "supports_vision": True,
-            "preferred_edit_format": "diff",
-        },
-        "moonshotai/kimi-k2-0905": {
-            "context": 262_144,
-            "max_output": 262_144,
-            "price_input": 0.38,
-            "price_output": 1.52,
-            "supports_vision": True,
             "preferred_edit_format": "diff",
         },
         # https://openrouter.ai/deepseek/deepseek-v4-pro (pricing verified 2026-05-30)
@@ -686,16 +896,26 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
         # overrides (half price outside 01-04 / 06-10 UTC Mon-Fri).
         # Reasoning on by default (``reasoning`` param). MIT, 552B total /
         # 8B active prefill / 16B active decode, 1M context.
-        # The official endpoint trains on prompts, so gptme's default
-        # ``OPENROUTER_DATA_COLLECTION=deny`` finds no endpoint for this id
-        # until a no-train host serves it; set the env var to ``allow`` (or
-        # pin ``@deepseek`` with it) to use it today.
+        # As of 2026-09-17 (rechecked 2026-09-28) 29 third-party hosts serve
+        # this id; all report ``data_collection: null``, which satisfies
+        # gptme's default ``OPENROUTER_DATA_COLLECTION=deny`` request
+        # preference (deny filters out hosts that explicitly allow
+        # collection). The official ``@deepseek`` endpoint still trains on
+        # prompts and is excluded under deny. Unpinned, this is the
+        # OpenRouter default.
+        # Vision: native DeepSeek docs (``deepseek-flash`` accepts images,
+        # https://api-docs.deepseek.com/guides/vision) and OpenRouter's
+        # model architecture (``text+image->text``, rechecked 2026-12-20).
+        # Per-host endpoints still omit modality; the model-level flag is
+        # what gptme uses to attach screenshots instead of a warning.
         # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash
         "deepseek/deepseek-v4.1-flash": {
             "context": 1_048_576,
             "max_output": 384_000,
             "price_input": 0.3,
             "price_output": 1.2,
+            "price_cache_read": 0.006,  # OpenRouter catalog, 2026-10-03
+            "supports_vision": True,  # OpenRouter input: text+image, 2026-12-20
             "supports_reasoning": True,
             "supports_parallel_tool_calls": True,  # DeepSeek API supports parallel tool calls
             "preferred_edit_format": "diff",
@@ -706,9 +926,9 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
         # OpenRouter dropped the official ``@deepseek`` endpoint for this id on
         # 2026-09-10 (DeepSeek retired V4 Flash in favour of V4.1 Flash); 28
         # third-party hosts remain (all deny-compatible), which list lower
-        # miss prices but 2-7x higher cache-read prices. Unpinned, this is the
-        # OpenRouter default; pin a host allowlist for consistency (see
-        # docs/evals.rst).
+        # miss prices but 2-7x higher cache-read prices. Superseded as the
+        # unpinned OpenRouter default by v4.1-flash; pin a host allowlist
+        # for consistency (see docs/providers-supported.rst).
         "deepseek/deepseek-v4-flash-0731": {
             "context": 1_000_000,
             "max_output": 384_000,
@@ -739,7 +959,9 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "max_output": 131_072,
             "price_input": 0.15,
             "price_output": 0.5,
+            "price_cache_read": 0.03,  # OpenRouter catalog, 2026-10-03
             "supports_reasoning": True,
+            "supports_vision": True,  # OpenRouter input: text+image+video, 2026-11-29
             "supports_parallel_tool_calls": True,
             "preferred_edit_format": "diff",
         },
@@ -761,16 +983,66 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
         # Kimi docs list 256K context for k2.6/k2.5. max_completion_tokens
         # is constrained by input + output fitting within that context; the
         # 32K K2.5 guide value is a default, not a documented hard output cap.
-        "kimi-k3": {
+        "kimi-k3.1-pro": {
             "context": 1_048_576,
             "max_output": 1_048_576,
-            "price_input": 3.00,
-            "price_output": 15.00,
+            "price_input": 2.00,
+            "price_output": 10.00,
+            "price_cache_read": 0.20,
             "supports_reasoning": True,
             "supports_vision": True,
             "supports_parallel_tool_calls": True,
             "supports_strict_tools": True,
             "preferred_edit_format": "diff",
+        },
+        "kimi-k3.1-pro-highspeed": {
+            "context": 1_048_576,
+            "max_output": 1_048_576,
+            "price_input": 4.00,
+            "price_output": 20.00,
+            # Not doubled: cached input costs the same as without highspeed.
+            # https://platform.kimi.ai/docs/pricing/chat
+            "price_cache_read": 0.20,
+            "supports_reasoning": True,
+            "supports_vision": True,
+            "supports_parallel_tool_calls": True,
+            "supports_strict_tools": True,
+            "preferred_edit_format": "diff",
+        },
+        "kimi-k3": {
+            "context": 1_048_576,
+            "max_output": 1_048_576,
+            "price_input": 3.00,
+            "price_output": 15.00,
+            "price_cache_read": 0.30,
+            "supports_reasoning": True,
+            "supports_vision": True,
+            "supports_parallel_tool_calls": True,
+            "supports_strict_tools": True,
+            "preferred_edit_format": "diff",
+        },
+        # The K2 models are closed to accounts registered since 2026-11-01, and
+        # retired at the end of December 2026:
+        # https://platform.kimi.ai/docs/models
+        "kimi-k2.7-code": {
+            "context": 262_144,
+            "max_output": 262_144,
+            "price_input": 0.95,
+            "price_output": 4.00,
+            "price_cache_read": 0.19,
+            "supports_vision": True,
+            "preferred_edit_format": "diff",
+            "deprecated": True,
+        },
+        "kimi-k2.7-code-highspeed": {
+            "context": 262_144,
+            "max_output": 262_144,
+            "price_input": 1.90,
+            "price_output": 8.00,
+            "price_cache_read": 0.38,
+            "supports_vision": True,
+            "preferred_edit_format": "diff",
+            "deprecated": True,
         },
         "kimi-k2.6": {
             "context": 262_144,
@@ -779,14 +1051,18 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
             "price_output": 2.40,
             "supports_vision": True,
             "preferred_edit_format": "diff",
+            "deprecated": True,
         },
+        # Text-only: 0905-era K2 snapshot (OpenRouter delisted it 2026-12-07)
+        # (vision arrived with kimi-k2.5). Moonshot-pinned OpenRouter image request
+        # rejected 2026-12-02: "No endpoints found that support image input".
         "kimi-k2": {
             "context": 262_144,
             "max_output": 262_144,
             "price_input": 0.38,
             "price_output": 1.52,
-            "supports_vision": True,
             "preferred_edit_format": "diff",
+            "deprecated": True,
         },
     },
     "nvidia": {},
@@ -794,12 +1070,34 @@ _MODELS_RAW: dict[Provider, dict[str, _ModelDictMeta]] = {
     # Requesty — OpenAI-compatible LLM gateway, provider/model naming.
     # Model keys use the full sub-provider/model path (everything after "requesty/").
     "requesty": {
+        # https://router.requesty.ai/v1/models (verified 2026-12-25)
+        "anthropic/claude-haiku-5-5": {
+            "context": 1_000_000,
+            "max_output": 128_000,
+            "price_input": 0.1,
+            "price_output": 0.5,
+            "price_cache_read": 0.01,
+            "price_tiers": (
+                PriceTier(
+                    min_prompt_tokens=100_000,
+                    price_input=0.5,
+                    price_output=2.5,
+                    price_cache_read=0.05,
+                ),
+            ),
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "supports_parallel_tool_calls": True,
+            "preferred_edit_format": "diff",
+        },
+        # OpenAI shuts it down 2027-01-14
         "openai/gpt-4o-mini": {
             "context": 128_000,
             "price_input": 0.15,
             "price_output": 0.6,
             "supports_vision": True,
             "preferred_edit_format": "whole",
+            "deprecated": True,
         },
     },
     # gptme managed service — proxies to multiple providers

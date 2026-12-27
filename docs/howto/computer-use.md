@@ -24,6 +24,31 @@ brew install cliclick
 # Then grant your terminal Screen Recording + Accessibility permissions in System Settings (macOS Ventura+) or System Preferences (older macOS)
 ```
 
+The computer-use tool does not need Full Disk Access on macOS. Grant your terminal Screen Recording and Accessibility permissions; accessibility-first actions (`accessibility_tree`, `click_accessible_element`) drive System Events through AppleScript and may additionally prompt for Automation access.
+
+### Desktop preview on macOS
+
+The **Computer** pane lists installed tools and checks Screen Recording and
+Accessibility separately. Opening the pane checks permissions. **Start live
+preview** begins capturing the connected server's desktop about every two
+seconds. Viewing the desktop requires Screen Recording. Accessibility applies
+to control, and helpers such as `osascript` can have additional permissions.
+
+Use **Request Screen Recording** or **Request Accessibility** in the gptme
+desktop app, or open **System Settings → Privacy & Security** on the Mac that
+runs the server. Select **gptme** for the bundled desktop app, or the app that
+launched `gptme-server` for a standalone server. If macOS asks you to quit and
+reopen that app after a grant, do so before using **Check permissions**.
+
+To verify a packaged installation, open **Computer** with Screen Recording
+disabled and confirm it shows **Permission needed** without a macOS prompt.
+Grant Screen Recording with Accessibility still off, reopen gptme if macOS asks,
+then select **Start live preview**. Confirm that a visible app window appears
+and updates in the pane. This exercises the bundled server and its
+`screencapture` subprocess.
+
+### Optional backends
+
 For web automation (structured ARIA snapshots), install Playwright:
 
 ```bash
@@ -348,8 +373,10 @@ on the right, so you can watch the agent work and take over when needed:
 - **Chat only:** <http://localhost:8080>
 - **Desktop only:** <http://localhost:6080/vnc.html>
 
+The chat asks for a token: the container prints it when it starts.
+
 The desktop toggles between view-only and interactive, and the screen is scaled
-for vision models. It needs Docker with X11 support and ports 6080 and 8080 free.
+for vision models. Ports 6080 and 8080 must be free.
 Use `gptme-util computer record` inside the container to capture what the agent does.
 
 ## Backend selection cheat sheet

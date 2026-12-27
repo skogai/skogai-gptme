@@ -13,6 +13,7 @@ from gptme.lessons.parser import (
     _extract_title,
     _glob_to_keywords,
     _translate_cursor_metadata,
+    has_frontmatter_fence,
     parse_lesson,
 )
 
@@ -470,6 +471,91 @@ Description.
             assert lesson.metadata.tools == ["shell", "python"]
 
 
+class TestNullFrontmatterFields:
+    """Null/scalar match fields or non-mapping frontmatter must not drop the lesson."""
+
+    @pytest.mark.parametrize(
+        "frontmatter",
+        [
+            "match:\n  keywords:\n",  # null keywords
+            "match:\n  keywords: [ok]\n  patterns:\n",  # null patterns
+            "match:\n",  # null match block
+            "match: patch\n",  # scalar match block
+            "match:\n  keywords: 5\n  patterns: 7\n",  # scalar keywords/patterns
+            "name: my-skill\ndescription: d\nmatch:\n",  # skill with empty match
+            "- just\n- a list\n",  # non-mapping frontmatter
+        ],
+    )
+    def test_null_fields_do_not_crash_parser(self, tmp_path: Path, frontmatter: str):
+        lesson_file = tmp_path / "lesson.md"
+        lesson_file.write_text(f"---\n{frontmatter}---\n# Title\n\nBody.\n")
+        lesson = parse_lesson(lesson_file)
+        assert lesson.title == "Title"
+        assert lesson.metadata.patterns == []
+
+    def test_null_patterns_keep_keywords(self, tmp_path: Path):
+        lesson_file = tmp_path / "lesson.md"
+        lesson_file.write_text(
+            "---\nmatch:\n  keywords: [patch]\n  patterns:\n---\n# Title\n\nBody.\n"
+        )
+        lesson = parse_lesson(lesson_file)
+        assert lesson.metadata.keywords == ["patch"]
+        assert lesson.metadata.patterns == []
+
+
+class TestFrontmatterFences:
+    """Frontmatter fences are whole "---" lines; a leading UTF-8 BOM is ignored."""
+
+    def test_triple_dash_inside_frontmatter_value(self, tmp_path: Path):
+        lesson_file = tmp_path / "lesson.md"
+        lesson_file.write_text(
+            '---\ndescription: "separate sections with --- lines"\n'
+            "match:\n  keywords: [markdown]\n---\n# Title\n\nBody\n"
+        )
+        lesson = parse_lesson(lesson_file)
+        assert lesson.metadata.keywords == ["markdown"]
+        assert lesson.metadata.description == "separate sections with --- lines"
+        assert lesson.body == "# Title\n\nBody"
+
+    def test_bom_prefixed_frontmatter(self, tmp_path: Path):
+        lesson_file = tmp_path / "lesson.md"
+        lesson_file.write_bytes(
+            "\ufeff---\nmatch:\n  keywords: [patch]\n---\n# Title\n\nBody\n".encode()
+        )
+        lesson = parse_lesson(lesson_file)
+        assert lesson.metadata.keywords == ["patch"]
+        assert "keywords" not in lesson.body
+        assert lesson.title == "Title"
+
+    def test_crlf_frontmatter(self, tmp_path: Path):
+        lesson_file = tmp_path / "lesson.md"
+        lesson_file.write_bytes(
+            b"---\r\nmatch:\r\n  keywords: [patch]\r\n---\r\n# Title\r\n\r\nBody\r\n"
+        )
+        lesson = parse_lesson(lesson_file)
+        assert lesson.metadata.keywords == ["patch"]
+
+    def test_unclosed_frontmatter_yields_no_metadata(self, tmp_path: Path):
+        lesson_file = tmp_path / "lesson.md"
+        content = "---\nmatch:\n  keywords: [patch]\n# Title\n"
+        lesson_file.write_text(content)
+        lesson = parse_lesson(lesson_file)
+        assert lesson.metadata.keywords == []
+        assert lesson.malformed_frontmatter
+        assert lesson.body == content
+
+    @pytest.mark.parametrize("divider", ["----", "---x"])
+    def test_markdown_divider_is_not_malformed_frontmatter(
+        self, tmp_path: Path, divider: str
+    ):
+        lesson_file = tmp_path / "lesson.md"
+        content = f"{divider}\n# Title\n\nBody\n"
+        lesson_file.write_text(content)
+        lesson = parse_lesson(lesson_file)
+        assert not lesson.malformed_frontmatter
+        assert lesson.body == content
+
+
 class TestLessonDataclasses:
     """Tests for Lesson and LessonMetadata dataclasses."""
 
@@ -548,6 +634,10 @@ class TestGlobToKeywords:
         keywords = _glob_to_keywords("src/**/*")
         # Should still extract directory context
         assert "src" in keywords or keywords == []
+
+    def test_brace_directories_glob(self):
+        """Every directory in a brace list gives a keyword."""
+        assert _glob_to_keywords("{src,tests}/**") == ["src", "tests"]
 
 
 class TestTranslateCursorMetadata:
@@ -793,6 +883,45 @@ Standards that apply across languages.
             assert "javascript" in keywords
             assert "api" in keywords  # From directory context
 
+    @pytest.mark.parametrize(
+        ("globs", "expected_globs", "expected_keywords"),
+        [
+            ("*.py,*.sql", ["*.py", "*.sql"], {"python", "sql"}),
+            (
+                "src/**/*.ts, web/**/*.vue",
+                ["src/**/*.ts", "web/**/*.vue"],
+                {"typescript", "vue"},
+            ),
+            (
+                "**/*.{rs,toml},*.py",
+                ["**/*.{rs,toml}", "*.py"],
+                {"rust", "toml", "python"},
+            ),
+            (
+                "'{*.py,*.sql}'",
+                ["{*.py,*.sql}"],
+                {"python", "sql"},
+            ),
+            (
+                "**/*.{ts,{vue,sql}},*.py",
+                ["**/*.{ts,{vue,sql}}", "*.py"],
+                {"typescript", "vue", "sql", "python"},
+            ),
+        ],
+    )
+    def test_parse_mdc_with_comma_separated_globs(
+        self, tmp_path, globs, expected_globs, expected_keywords
+    ):
+        """Cursor writes several globs as one unquoted, comma-separated value."""
+        path = tmp_path / "rule.mdc"
+        path.write_text(
+            f"---\ndescription: Rule\nglobs: {globs}\nalwaysApply: false\n---\n"
+            "# Rule\n\nBody\n"
+        )
+        metadata = parse_lesson(path).metadata
+        assert metadata.globs == expected_globs
+        assert expected_keywords <= set(metadata.keywords)
+
     def test_parse_md_with_globs_field(self):
         """Test that .md files with globs field are treated as Cursor format."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -842,3 +971,421 @@ This is a standard gptme lesson.
             assert lesson.metadata.keywords == ["patch", "editing"]
             assert lesson.metadata.status == "active"
             assert lesson.metadata.globs == []  # Should not have globs
+
+
+class TestFrontmatterFenceLines:
+    """A fence line may carry a YAML comment; a non-mapping header is flagged."""
+
+    def test_fences_with_yaml_comments(self, tmp_path: Path):
+        lesson_file = tmp_path / "lesson.md"
+        lesson_file.write_text(
+            "--- # start\nmatch:\n  keywords: [patch]\n---   # end\n# Title\n\nBody.\n"
+        )
+        lesson = parse_lesson(lesson_file)
+        assert lesson.metadata.keywords == ["patch"]
+        assert lesson.title == "Title"
+        assert not lesson.malformed_frontmatter
+
+    def test_non_mapping_header_keeps_body_and_is_flagged(self, tmp_path: Path):
+        lesson_file = tmp_path / "lesson.md"
+        content = "---\n- a\n- list\n---\n# Title\n\nBody.\n"
+        lesson_file.write_text(content)
+        lesson = parse_lesson(lesson_file)
+        assert lesson.title == "Title"
+        assert lesson.malformed_frontmatter
+        assert lesson.body == content
+
+    def test_null_header_comment_does_not_replace_lesson_title(self, tmp_path: Path):
+        lesson_file = tmp_path / "lesson.md"
+        content = "---\n# Draft notes\nnull\n---\n# Real Lesson\n\nReal description.\n"
+        lesson_file.write_text(content)
+
+        lesson = parse_lesson(lesson_file)
+
+        assert lesson.body == content
+        assert not lesson.ambiguous_frontmatter
+        assert lesson.title == "Real Lesson"
+        assert lesson.description == "Real description."
+
+    def test_closed_thematic_breaks_keep_entire_body(self, tmp_path: Path):
+        lesson_file = tmp_path / "lesson.md"
+        content = "---\n\n# Deploy\n\nAlways tag releases\n\n---\n\nMore"
+        lesson_file.write_text(content)
+
+        lesson = parse_lesson(lesson_file)
+
+        assert not lesson.malformed_frontmatter
+        assert not lesson.ambiguous_frontmatter
+        assert lesson.body == content
+        assert lesson.title == "Deploy"
+        assert lesson.description == "Always tag releases"
+
+    def test_empty_header_is_not_flagged(self, tmp_path: Path):
+        lesson_file = tmp_path / "lesson.md"
+        lesson_file.write_text("---\n---\n# Title\n")
+        assert not parse_lesson(lesson_file).malformed_frontmatter
+
+    @pytest.mark.parametrize("header", ["null\n", "~\n", "Null\n", "# c\nnull\n"])
+    def test_explicit_null_header_is_flagged(self, tmp_path: Path, header: str):
+        lesson_file = tmp_path / "lesson.md"
+        lesson_file.write_text(f"---\n{header}---\n# Title\n")
+        assert parse_lesson(lesson_file).malformed_frontmatter
+
+    @pytest.mark.parametrize("header", ["\n", "   \n", "# just a comment\n"])
+    def test_blank_or_comment_only_header_is_not_flagged(
+        self, tmp_path: Path, header: str
+    ):
+        lesson_file = tmp_path / "lesson.md"
+        lesson_file.write_text(f"---\n{header}---\n# Title\n")
+        assert not parse_lesson(lesson_file).malformed_frontmatter
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            ("---\nx: 1\n", True),
+            ("\ufeff--- # c\r\n", True),
+            ("----\n# Title\n", False),
+            ("\ufeff----\n", False),
+            ("---x\n", False),
+            ("# Title\n", False),
+        ],
+    )
+    def test_has_frontmatter_fence(self, content: str, expected: bool):
+        assert has_frontmatter_fence(content) is expected
+
+
+@pytest.mark.parametrize("text", ["- item", "key: value", "Example: [not YAML"])
+def test_heading_after_blank_opening_divider_is_body(tmp_path: Path, text: str):
+    path = tmp_path / "lesson.md"
+    content = f"---\n\n# Title\n{text}\n\n---\nBody\n"
+    path.write_text(content)
+    lesson = parse_lesson(path)
+    assert lesson.title == "Title"
+    assert lesson.body == content
+    assert not lesson.malformed_frontmatter
+    assert not lesson.ambiguous_frontmatter
+
+
+@pytest.mark.parametrize("marker", ["```", "~~~~", "````"])
+def test_fenced_metadata_example_after_heading_is_body(tmp_path: Path, marker: str):
+    path = tmp_path / "lesson.md"
+    content = (
+        f"---\n\n# Deploy\n\n{marker}yaml\nstatus: active\n"
+        f"match:\n  keywords: [deploy]\n{marker}\n\n---\nMore\n"
+    )
+    path.write_text(content)
+    lesson = parse_lesson(path)
+    assert lesson.title == "Deploy"
+    assert lesson.body == content
+    assert not lesson.malformed_frontmatter
+    assert not lesson.ambiguous_frontmatter
+
+
+@pytest.mark.parametrize("value", ["", "null\n", "~\n", "Null\n"])
+def test_blank_comment_header_keeps_real_title(tmp_path: Path, value: str):
+    path = tmp_path / "lesson.md"
+    content = f"---\n\n# Draft notes\n{value}---\n# Real Lesson\n\nDescription.\n"
+    path.write_text(content)
+    lesson = parse_lesson(path)
+    assert lesson.title == "Real Lesson"
+    assert lesson.description == "Description."
+    assert lesson.malformed_frontmatter is bool(value)
+    assert not lesson.ambiguous_frontmatter
+    assert lesson.body == (content if value else "# Real Lesson\n\nDescription.")
+
+
+@pytest.mark.parametrize("scalar", ["|\n  explicit scalar", "'scalar'", '"scalar"'])
+def test_explicit_block_scalar_is_not_ambiguous_prose(tmp_path: Path, scalar: str):
+    path = tmp_path / "lesson.md"
+    path.write_text(f"---\n{scalar}\n---\n# Title\nBody\n")
+    lesson = parse_lesson(path)
+    assert lesson.malformed_frontmatter
+    assert not lesson.ambiguous_frontmatter
+
+
+@pytest.mark.parametrize("fence", ["---", "--- # YAML metadata"])
+def test_commented_yaml_fence_keeps_metadata_after_blank_comment(
+    tmp_path: Path, fence: str
+):
+    path = tmp_path / "lesson.md"
+    path.write_text(
+        f"{fence}\n\n# Settings\nstatus: deprecated\n"
+        "match:\n  keywords: [deploy]\n---\n# Actual Lesson\nBody\n"
+    )
+    lesson = parse_lesson(path)
+    assert lesson.metadata.status == "deprecated"
+    assert lesson.metadata.keywords == ["deploy"]
+    assert lesson.title == "Actual Lesson"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        '"status": deprecated',
+        "'status': deprecated",
+        "  status: deprecated",
+        "{status: deprecated}",
+        "defaults: &d {status: deprecated}\n<<: *d",
+        "defaults: &d {status: deprecated}\n<<: [*d]",
+        "defaults: &d {status: deprecated}\nother: &o {<<: *d}\n<<: *o",
+    ],
+)
+def test_yaml_mapping_syntax_preserves_declared_metadata(tmp_path: Path, metadata: str):
+    path = tmp_path / "lesson.md"
+    path.write_text(f"---\n\n# Settings\n{metadata}\n---\n# Actual Lesson\nBody\n")
+    lesson = parse_lesson(path)
+    assert lesson.metadata.status == "deprecated"
+    assert lesson.title == "Actual Lesson"
+    assert not lesson.malformed_frontmatter
+
+
+def test_indented_unquoted_glob_after_blank_comment_keeps_metadata(tmp_path: Path):
+    path = tmp_path / "lesson.mdc"
+    path.write_text("---\n\n# Settings\n  globs: **/*.py\n---\n# Python Rules\nBody\n")
+    lesson = parse_lesson(path)
+    assert lesson.metadata.globs == ["**/*.py"]
+    assert lesson.title == "Python Rules"
+    assert not lesson.malformed_frontmatter
+
+
+@pytest.mark.parametrize(
+    ("globs", "expected"),
+    [
+        ("{*.py,*.sql}", ["{*.py,*.sql}"]),
+        ("{src,tests}/**/*.py", ["{src,tests}/**/*.py"]),
+        ("{*.py,*.sql} # python, don't skip sql", ["{*.py,*.sql}"]),
+        ("**/*.py  # python", ["**/*.py"]),
+        ("{src,tests}/**/user's*.py", ["{src,tests}/**/user's*.py"]),
+        ('**/a"b.py', ['**/a"b.py']),
+        ("{a.py,b.py}", ["{a.py,b.py}"]),
+        ("{01,null,~} # as written", ["{01,null,~}"]),
+        ("&p {a.py,b.py}\nother: *p", ["{a.py,b.py}"]),
+        ("[&p {a.py,b.py}, *p]", ["{a.py,b.py}", "{a.py,b.py}"]),
+        ('["é", {a.py,b.py}, {c, d}]', ["é", "{a.py,b.py}", "{c, d}"]),
+        ("**/#*.py", ["**/#*.py"]),
+        (r"{app,pages}/**/\[slug\].tsx", [r"{app,pages}/**/\[slug\].tsx"]),
+        ("'{*.py,*.sql}'", ["{*.py,*.sql}"]),
+        ('"{*.py,*.sql}"', ["{*.py,*.sql}"]),
+        ('["{*.py,*.sql}"]', ["{*.py,*.sql}"]),
+        ('["**/*.py", "**/*.ts"]', ["**/*.py", "**/*.ts"]),
+    ],
+)
+def test_unquoted_glob_starting_with_brace_loads(
+    tmp_path: Path, globs: str, expected: list[str]
+):
+    path = tmp_path / "lesson.mdc"
+    path.write_text(f"---\ndescription: Rule\nglobs: {globs}\n---\n# Rules\nBody\n")
+    lesson = parse_lesson(path)
+    assert lesson.metadata.globs == expected
+    assert not lesson.malformed_frontmatter
+
+
+@pytest.mark.parametrize("indent", ["", "  "])
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("{*.py,*.sql}", "{*.py,*.sql}"),
+        ("{a.py,b.py}", "{a.py,b.py}"),
+        ("*", "*"),
+        ("*Dockerfile", "*Dockerfile"),
+        ("*rc # config", "*rc"),
+        ("*_test", "*_test"),
+        ("{src,tests}/**/*.py # rule", "{src,tests}/**/*.py"),
+        ("**/*.py # rule", "**/*.py"),
+        (r"{app,pages}/**/\[slug\].tsx", r"{app,pages}/**/\[slug\].tsx"),
+        ("'{*.py,*.sql}'", "{*.py,*.sql}"),
+    ],
+)
+def test_unquoted_block_list_globs_load(
+    tmp_path: Path, indent: str, value: str, expected: str
+):
+    path = tmp_path / "lesson.mdc"
+    path.write_text(
+        f"---\nglobs:\n{indent}- {value}\n\n# another pattern\n"
+        f'{indent}- "**/*.ts"\npriority: high\n---\n# Rules\nBody\n'
+    )
+    lesson = parse_lesson(path)
+    assert lesson.metadata.globs == [expected, "**/*.ts"]
+    assert "typescript" in lesson.metadata.keywords
+    assert lesson.metadata.priority == "high"
+
+
+@pytest.mark.parametrize("first", [">-\n    src/*.py", "'src/*.py\n    '"])
+def test_unquoted_glob_after_multiline_item_loads(tmp_path: Path, first: str):
+    path = tmp_path / "lesson.mdc"
+    path.write_text(f"---\nglobs:\n  - {first}\n  - **/*.ts\n---\n# Rules\nBody\n")
+    lesson = parse_lesson(path)
+    assert [glob.strip() for glob in lesson.metadata.globs] == ["src/*.py", "**/*.ts"]
+
+
+@pytest.mark.parametrize("char", ["\u2028", "\u2029", "\x85"])
+@pytest.mark.parametrize("glob", ["*.py", "*.py # note", "{a.py,b.py}"])
+def test_unquoted_glob_after_unicode_line_break_loads(
+    tmp_path: Path, char: str, glob: str
+):
+    """YAML counts these characters as line breaks."""
+    path = tmp_path / "lesson.mdc"
+    path.write_text(
+        f'---\ndescription: "a{char}b"\nglobs: {glob}\npriority: high\n---\n# R\nB\n',
+        encoding="utf-8",
+    )
+    lesson = parse_lesson(path)
+    assert lesson.metadata.globs == [glob.removesuffix(" # note")]
+    assert lesson.metadata.priority == "high"
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_glob_block_list_leaves_quoted_description_unchanged(
+    tmp_path: Path, quote: str
+):
+    path = tmp_path / "lesson.mdc"
+    path.write_text(
+        f"---\ndescription: {quote}Example\n  globs:\n"
+        f"    - {{src,tests}}/**\n  end{quote}\n"
+        "globs:\n  - {*.py,*.sql}\n---\n# Rules\nBody\n"
+    )
+    lesson = parse_lesson(path)
+    assert lesson.metadata.description == "Example globs: - {src,tests}/** end"
+    assert lesson.metadata.globs == ["{*.py,*.sql}"]
+
+
+@pytest.mark.parametrize("header", ["|2-", "&d |", ">2-", "&d >"])
+def test_glob_block_scalar_indicators_preserve_literal_example(
+    tmp_path: Path, header: str
+):
+    path = tmp_path / "lesson.mdc"
+    path.write_text(
+        f"---\ndescription: {header}\n  globs: {{src,tests}}/**\n"
+        'globs: ["**/*.py"]\n---\n# Rules\nBody\n'
+    )
+    lesson = parse_lesson(path)
+    expected = "globs: {src,tests}/**" + ("" if header.endswith("-") else "\n")
+    assert lesson.metadata.description == expected
+    assert lesson.metadata.globs == ["**/*.py"]
+
+
+def test_glob_block_list_leaves_description_example_unchanged(tmp_path: Path):
+    path = tmp_path / "lesson.mdc"
+    path.write_text(
+        "---\ndescription: |\n  globs:\n    - {src,tests}/**\n"
+        'globs: ["**/*.py"]\n---\n# Rules\nBody\n'
+    )
+    lesson = parse_lesson(path)
+    assert lesson.metadata.description == "globs:\n  - {src,tests}/**\n"
+    assert lesson.metadata.globs == ["**/*.py"]
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        "",
+        "# &Dockerfile is not an anchor\n",
+        'description: "use &Dockerfile"\n',
+        "description: |\n  use &Dockerfile\n",
+        'pattern: &Dockerfiles "**/*.py"\n',
+    ],
+)
+@pytest.mark.parametrize("prefix", ["globs: ", "globs:\n  - ", "globs:\n- "])
+def test_glob_alias_like_pattern_without_anchor_loads(
+    tmp_path: Path, metadata: str, prefix: str
+):
+    path = tmp_path / "lesson.mdc"
+    path.write_text(f"---\n{metadata}{prefix}*Dockerfile\n---\n# Rules\nBody\n")
+    lesson = parse_lesson(path)
+    assert lesson.metadata.globs == ["*Dockerfile"]
+    assert not lesson.malformed_frontmatter
+
+
+def test_glob_block_list_preserves_yaml_alias(tmp_path: Path):
+    path = tmp_path / "lesson.mdc"
+    path.write_text(
+        '---\npattern: &python "**/*.py"\nglobs:\n'
+        "  - *python # shared pattern\n  - {src,tests}/**\n---\n# Rules\nBody\n"
+    )
+    lesson = parse_lesson(path)
+    assert lesson.metadata.globs == ["**/*.py", "{src,tests}/**"]
+    assert "python" in lesson.metadata.keywords
+
+
+def test_glob_scalar_preserves_yaml_alias(tmp_path: Path):
+    path = tmp_path / "lesson.mdc"
+    path.write_text(
+        '---\npattern: &python "**/*.py"\nglobs: *python # shared pattern\n'
+        "---\n# Rules\nBody\n"
+    )
+    lesson = parse_lesson(path)
+    assert lesson.metadata.globs == ["**/*.py"]
+    assert "python" in lesson.metadata.keywords
+    assert not lesson.malformed_frontmatter
+
+
+def test_glob_block_list_quoting_leaves_other_lists_unchanged():
+    from gptme.lessons.parser import _fix_unquoted_globs
+
+    frontmatter = (
+        'pattern: &python "**/*.py"\n'
+        "other:\n  - *python\n  - {key: value}\n"
+        "globs: # patterns\n  - {src,tests}/**\n"
+        "triggers:\n  - *python\n  - {key: value}\n"
+    )
+    fixed = _fix_unquoted_globs(frontmatter)
+    assert fixed == frontmatter.replace("- {src,tests}/**", "- '{src,tests}/**'")
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_quoted_prose_after_heading_is_body(tmp_path: Path, quote: str):
+    path = tmp_path / "lesson.md"
+    content = (
+        f"---\n\n# Motto\n{quote}Measure twice, cut once.{quote}\n\n---\n## Details\n"
+    )
+    path.write_text(content)
+    lesson = parse_lesson(path)
+    assert lesson.title == "Motto"
+    assert lesson.body == content
+    assert not lesson.malformed_frontmatter
+    assert not lesson.ambiguous_frontmatter
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        "match: [unclosed",
+        "{status: deprecated, <<: 1}",
+        "{<<: 1, status: deprecated}",
+        "{status: deprecated, <<: [1]}",
+        '"status": deprecated\n<<: 1',
+        "defaults: &d {status: deprecated}\n<<: [*d, 1]",
+        "{<<: {status: deprecated}, <<: 1}",
+        "defaults: &d {status: deprecated}\n<<: [1, *d]",
+        "defaults: &d {status: deprecated}\nother: &o {<<: [*d, 1]}\n<<: *o",
+    ],
+)
+def test_invalid_metadata_after_blank_comment_still_raises(
+    tmp_path: Path, metadata: str
+):
+    path = tmp_path / "lesson.md"
+    path.write_text(f"---\n\n# Settings\n{metadata}\n---\n# Actual Lesson\n")
+    with pytest.raises(ValueError, match="Invalid YAML frontmatter"):
+        parse_lesson(path)
+
+
+def test_block_scalar_after_blank_comment_still_warns(tmp_path: Path):
+    path = tmp_path / "lesson.md"
+    path.write_text("---\n\n# Scalar notes\n|\n  scalar\n---\n# Actual Lesson\nBody\n")
+    lesson = parse_lesson(path)
+    assert lesson.malformed_frontmatter
+    assert not lesson.ambiguous_frontmatter
+    assert lesson.title == "Actual Lesson"
+
+
+def test_empty_mapping_globs_not_rewritten_to_literal_braces(tmp_path: Path):
+    """Empty mapping {} in globs must not be quoted into a literal '{}' glob."""
+    from gptme.lessons.parser import _fix_unquoted_globs
+
+    scalar_rule = tmp_path / "scalar.mdc"
+    scalar_rule.write_text("---\ndescription: Empty mapping\nglobs: {}\n---\nBody\n")
+    lesson = parse_lesson(scalar_rule)
+    assert lesson.metadata.globs == []
+
+    list_frontmatter = "description: Empty mapping item\nglobs:\n  - {}\n"
+    assert _fix_unquoted_globs(list_frontmatter) == list_frontmatter

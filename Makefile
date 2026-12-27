@@ -1,4 +1,4 @@
-.PHONY: test test-api docs build build-docker build-docker-computer run-docker-computer check-rst install-completions help tauri-dev tauri-build tauri-lint tauri-build-sidecar bundle-webui
+.PHONY: test test-perf test-api docs build build-docker build-docker-computer run-docker-computer check-rst install-completions help tauri-dev tauri-build tauri-lint tauri-build-sidecar bundle-webui
 
 # set default shell
 SHELL := $(shell which bash)
@@ -15,7 +15,7 @@ SRCFILES = $(shell echo "${SRCFILES_RAW}" | tr ' ' '\n' | grep -v -f <(echo "${E
 RADON_ARGS = --exclude "scripts/Kokoro-82M/*" --exclude "*/Kokoro-82M/*"
 
 build: ## Build the project (install dependencies)
-	poetry install
+	uv sync --all-extras
 
 build-docker: ## Build Docker images
 	docker build . -t gptme:latest -f scripts/Dockerfile
@@ -51,34 +51,49 @@ bundle-webui: ## Bundle the modern webui dist into the package (run after `cd we
 	rsync -a --delete webui/dist/ gptme/server/webui-dist/
 	@echo "Bundled webui/dist → gptme/server/webui-dist/ ($(ls gptme/server/webui-dist | wc -l) files at top level)"
 
-validate-release-package: ## Verify built packages contain the modern webui
+validate-release-package: ## Verify built packages contain required runtime assets
 	python3 scripts/validate_release_package.py dist/*.whl dist/*.tar.gz
 
-test: ## Run tests
+# pytest-xdist workers. Every worker re-collects the whole suite (~90s of CPU on
+# a GitHub runner), so more workers than cores mostly buys duplicated collection:
+# `-n 16` on the 4-vCPU ubuntu-latest runner spent ~10 min collecting before the
+# first test ran. `auto` = one worker per CPU. Override: make test PYTEST_WORKERS=16
+PYTEST_WORKERS ?= auto
+PYTEST_TARGETS ?= ${SRCDIRS}
+JUNIT_XML ?= junit.xml
+
+# Keep perf tests out of xdist because worker contention distorts timings.
+test: ## Run fast tests
 	@# if SLOW is not set, pass `-m "not slow"` to skip slow tests
-	poetry run pytest ${SRCDIRS} -v --log-level INFO --durations=5 \
-		--cov=gptme --cov-report=xml --cov-report=term-missing --cov-report=html --junitxml=junit.xml \
-		-n 16 \
-		$(if $(EVAL), , -m "not eval") \
-		$(if $(SLOW), --timeout 60 --retries 2 --retry-delay 5, --timeout 10 -m "not slow and not eval") \
+	uv run pytest ${PYTEST_TARGETS} -v --log-level INFO --durations=5 \
+		$(if $(NO_COVERAGE),,--cov=gptme $(if $(COV_CONFIG),--cov-config=$(COV_CONFIG),) $(if $(NO_COV_REPORT),--cov-report=,--cov-report=xml --cov-report=term-missing $(if $(CI),,--cov-report=html))) --junitxml=$(JUNIT_XML) \
+		-n $(PYTEST_WORKERS) \
+		-m "$(if $(SLOW),$(if $(EVAL),not perf,not eval and not perf),not slow and not eval and not perf)" \
+		--timeout 60 --retries 2 --retry-delay 5 \
 		$(if $(PROFILE), --profile-svg)
 
+test-perf: ## Run performance tests without xdist worker contention
+	uv run pytest tests -v --log-level INFO --durations=5 --no-cov -n 0 \
+		-m "perf$(if $(SLOW),, and not slow)" \
+		--timeout 60 --retries 2 --retry-delay 5 --junitxml=junit-perf.xml \
+		-o junit_family=legacy
+
 test-api: ## Run only API-dependent tests (requires_api marker)
-	poetry run pytest ${SRCDIRS} -v --log-level INFO --durations=5 \
+	uv run pytest ${SRCDIRS} -v --log-level INFO --durations=5 \
 		--cov=gptme --cov-report=xml --cov-report=term-missing --cov-report=html --junitxml=junit.xml \
 		-m "requires_api" \
 		--timeout 60 --retries 2 --retry-delay 5
 
 eval: ## Run evaluation suite
-	poetry run gptme-eval
+	uv run gptme-eval
 
 typecheck: ## Run mypy type checking
-	poetry run mypy ${SRCDIRS} $(if $(EXCLUDES),$(foreach EXCLUDE,$(EXCLUDES),--exclude $(EXCLUDE)))
+	uv run mypy ${SRCDIRS} $(if $(EXCLUDES),$(foreach EXCLUDE,$(EXCLUDES),--exclude $(EXCLUDE)))
 
 typecheck-coverage: ## Run mypy type checking with type coverage report (XML for CI + text imprecision summary)
 	mkdir -p .mypy_coverage_report
 	@status=0; \
-	poetry run mypy ${SRCDIRS} $(if $(EXCLUDES),$(foreach EXCLUDE,$(EXCLUDES),--exclude $(EXCLUDE))) --cobertura-xml-report .mypy_coverage_report --txt-report .mypy_coverage_report || status=$$?; \
+	uv run mypy ${SRCDIRS} $(if $(EXCLUDES),$(foreach EXCLUDE,$(EXCLUDES),--exclude $(EXCLUDE))) --cobertura-xml-report .mypy_coverage_report --txt-report .mypy_coverage_report || status=$$?; \
 	echo ""; \
 	echo "=== Type Coverage Summary ==="; \
 	cat .mypy_coverage_report/index.txt; \
@@ -87,7 +102,7 @@ typecheck-coverage: ## Run mypy type checking with type coverage report (XML for
 RUFF_ARGS=${SRCDIRS} $(foreach EXCLUDE,$(EXCLUDES),--exclude $(EXCLUDE))
 
 pre-commit:  ## Run pre-commit hooks
-	poetry run pre-commit run --all-files
+	uv run pre-commit run --all-files
 
 lint: ## Run linters
 	@# check there is no `ToolUse("python"` in the code (should be `ToolUse("ipython"`)
@@ -95,13 +110,13 @@ lint: ## Run linters
 	@# check that there are nu uses of tmp_path fixture (see https://github.com/gptme/gptme/issues/709)
 	@#! grep -r 'def.*tmp_path[:,)]' ${SRCDIRS} tests/
 	@# ruff
-	poetry run ruff check ${RUFF_ARGS}
+	uv run ruff check ${RUFF_ARGS}
 	@# pylint (always pass, just output duplicates)
-	poetry run pylint --disable=all --enable=duplicate-code --exit-zero gptme/
+	uv run pylint --disable=all --enable=duplicate-code --exit-zero gptme/
 
 format: ## Format code
-	poetry run ruff check --fix-only ${RUFF_ARGS}
-	poetry run ruff format ${RUFF_ARGS}
+	uv run ruff check --fix-only ${RUFF_ARGS}
+	uv run ruff format ${RUFF_ARGS}
 
 update-models:
 	wayback_url=$$(curl "https://archive.org/wayback/available?url=openai.com/api/pricing/" | jq -r '.archived_snapshots.closest.url') && \
@@ -111,18 +126,18 @@ precommit: format lint typecheck check-rst  ## Run all pre-commit checks
 
 check-rst:
 	@echo "Checking RST files for proper nested list formatting..."
-	poetry run python scripts/check_rst_formatting.py docs/
+	uv run python scripts/check_rst_formatting.py docs/
 
 check-openapi: ## Validate OpenAPI specification
 	@echo "Generating OpenAPI spec..."
 	@mkdir -p build
-	poetry run gptme-server openapi -o build/openapi.json
+	uv run gptme-server openapi -o build/openapi.json
 	@echo "Validating OpenAPI spec..."
-	poetry run openapi-spec-validator build/openapi.json
+	uv run openapi-spec-validator build/openapi.json
 	@echo "✅ OpenAPI spec is valid!"
 
 docs/.clean: docs/conf.py
-	poetry run make -C docs clean
+	uv run make -C docs clean
 	touch docs/.clean
 
 docs: docs/conf.py docs/*.rst docs/.clean check-rst
@@ -130,14 +145,20 @@ docs: docs/conf.py docs/*.rst docs/.clean check-rst
 		if [ -e eval-results/eval_results ]; then \
 			ln -s eval-results/eval_results .; \
 		else \
-			git fetch origin eval-results --depth=1 && git checkout origin/eval-results -- eval_results || echo "No eval results available; building docs without leaderboard data"; \
+			git fetch origin eval-results --depth=1 && git restore --source=origin/eval-results --worktree -- eval_results || echo "No eval results available; building docs without leaderboard data"; \
 		fi \
 	fi
-	poetry run make -C docs html SPHINXOPTS="-W --keep-going"
-	poetry run python scripts/docs_structure.py docs/_build/html --check
+	uv run make -C docs html SPHINXOPTS="-W --keep-going"
+	uv run python scripts/docs_structure.py docs/_build/html --check
+	uv run python scripts/check_docs_assets.py docs/_build/html
+	uv run --with fonttools==4.66.1 --with brotli==1.2.1 python scripts/subset_docs_fonts.py --check docs/_build/html
 
 docs-structure: ## Show the built docs' sidebar navigation with each page's headings
-	poetry run python scripts/docs_structure.py docs/_build/html --headings
+	uv run python scripts/docs_structure.py docs/_build/html --headings
+
+docs-linkcheck: docs/conf.py docs/*.rst ## Check docs for dead links (see docs/conf.py linkcheck_ignore)
+	python3 scripts/check_docs_repo_links.py
+	uv run make -C docs linkcheck
 
 docs-auto:
 	make -C docs livehtml
@@ -146,7 +167,7 @@ docs-auto:
 site: site-assemble  ## Build gptme.org (new landing + Sphinx docs)
 	$(MAKE) site-check
 
-# Overlay the prerendered site/next tree, Sphinx HTML, downloads, badge, and
+# Overlay the prerendered site/next tree, Sphinx HTML, badge, and
 # the full media/ tree into site/dist. site/next/dist only ships logo.png and
 # icon.svg under media/; README rewrite and existing /media/* URLs need the rest.
 # Depend on the builds explicitly so `make -j site` cannot assemble early.
@@ -154,30 +175,36 @@ site-assemble: site-next docs
 	test -f site/next/dist/index.html
 	test -f docs/_build/html/index.html
 	rm -rf site/dist
-	mkdir -p site/dist/downloads
+	mkdir -p site/dist
 	cp -a site/next/dist/. site/dist/
 	cp -a docs/_build/html site/dist/docs
-	cp site/downloads.html site/dist/downloads/index.html
 	cp site/badge.svg site/dist/badge.svg
 	mkdir -p site/dist/media
 	cp -a media/. site/dist/media/
 	echo "gptme.org" > site/dist/CNAME
 	touch site/dist/.nojekyll
+	printf 'User-agent: *\nAllow: /\n\nSitemap: https://gptme.org/docs/sitemap.xml\n' > site/dist/robots.txt
 
 site-check:  ## Verify the assembled gptme.org tree before deploy
 	test -f site/dist/index.html
 	grep -F -q "An AI agent that lives in your terminal" site/dist/index.html
 	test -f site/dist/readme/index.html
 	grep -F -q "https://gptme.org/media/" site/dist/readme/index.html
+	test -f site/dist/stats/index.html
 	test -f site/dist/docs/index.html
 	test -f site/dist/CNAME
 	grep -Fxq "gptme.org" site/dist/CNAME
 	test -f site/dist/media/logo.png
 	test -f site/dist/media/screenshots/tui.png
 	test -f site/dist/downloads/index.html
+	grep -F -q "pipx install gptme" site/dist/downloads/index.html
 	test -f site/dist/badge.svg
 	test -f site/dist/.nojekyll
+	grep -Fxq "Sitemap: https://gptme.org/docs/sitemap.xml" site/dist/robots.txt
+	# An incremental Sphinx rebuild once shrank the sitemap to one page (docs/conf.py).
+	test $$(grep -o "<loc>" site/dist/docs/sitemap.xml | wc -l) -ge 50
 	! grep -q 'name="generator" content="pandoc"' site/dist/index.html
+	node site/next/scripts/check-assets.mjs site/dist
 
 .PHONY: site-next
 site-next:  ## Build the gptme.org landing page (site/next, needs Node 22.12+)
@@ -210,10 +237,10 @@ release-minor:  ## Create a stable minor release (x.Y+1.0)
 .PHONY: dist/CHANGELOG.md
 dist/CHANGELOG.md: ./scripts/build_changelog.py
 	@# Use clean version if on tagged commit, otherwise use descriptive version
-	@POETRY_VERSION=v$$(poetry version --short) && \
+	@UV_VERSION=v$$(uv version --short) && \
 	GIT_VERSION=$$(git describe --tags) && \
-	if [ "$$POETRY_VERSION" = "$$GIT_VERSION" ]; then \
-		VERSION=$$POETRY_VERSION; \
+	if [ "$$UV_VERSION" = "$$GIT_VERSION" ]; then \
+		VERSION=$$UV_VERSION; \
 	else \
 		VERSION=$$GIT_VERSION; \
 	fi && \
@@ -239,7 +266,7 @@ release: version dist/CHANGELOG.md  ## Release new version (interactive)
 	# Amend version commit to include changelog
 	# Force-update tag to amended commit
 	# Then use shared publish script for push + GH release
-	@VERSION=v$$(poetry version --short) && \
+	@VERSION=v$$(uv version --short) && \
 		echo "Releasing version $${VERSION}"; \
 		grep $${VERSION} docs/changelog.rst || (awk '/^   releases\// && !done { \
 			print "   releases/'"$${VERSION}"'.md"; \
@@ -254,12 +281,8 @@ release: version dist/CHANGELOG.md  ## Release new version (interactive)
 		read -p "Press enter to push and publish" && \
 		./scripts/publish_release.sh --notes-file dist/CHANGELOG.md
 
-install-completions: ## Install shell completions (Fish)
-	@echo "Installing shell completions..."
-	@mkdir -p ~/.config/fish/completions
-	@ln -sf $(PWD)/scripts/completions/gptme.fish ~/.config/fish/completions/gptme.fish
-	@echo "✅ Fish completions installed to ~/.config/fish/completions/"
-	@echo "Restart your shell or run 'exec fish' to enable completions"
+install-completions: ## Install shell completions (detected shell; COMPLETION_SHELL overrides)
+	uv run gptme-util completions $(if $(COMPLETION_SHELL),--shell $(COMPLETION_SHELL),)
 
 clean: clean-docs clean-site clean-test clean-build  ## Clean all build artifacts
 	@echo "Cleaned all build artifacts."
@@ -268,7 +291,7 @@ clean-site:  ## Clean generated site files
 	rm -rf site/dist
 
 clean-docs:  ## Clean generated documentation
-	poetry run make -C docs clean
+	uv run make -C docs clean
 
 clean-test:  ## Clean test logs and outputs
 	echo $$HOME/.local/share/gptme/logs/*test-*-test_*
@@ -285,7 +308,7 @@ rename-logs:
 	./scripts/auto_rename_logs.py $(if $(APPLY),--no-dry-run) --limit $(or $(LIMIT),10)
 
 analyze-compression: ## Analyze compression ratios of conversation logs
-	poetry run python scripts/analyze_compression.py --limit $(or $(LIMIT),100) $(if $(VERBOSE),-v) $(if $(DETAILED),-d)
+	uv run python scripts/analyze_compression.py --limit $(or $(LIMIT),100) $(if $(VERBOSE),-v) $(if $(DETAILED),-d)
 
 tiny:  ## Quick "are we tiny?" summary (LoC + complexity)
 	@echo "=== Are we tiny? ==="
@@ -298,9 +321,9 @@ tiny:  ## Quick "are we tiny?" summary (LoC + complexity)
 	@printf "  Total:   %5d\n" $$(cloc ${SRCFILES} --csv --quiet | tail -1 | cut -d, -f5)
 	@echo
 	@echo "Complexity:"
-	@printf "  Avg: %s\n" "$$(poetry run radon cc ${SRCFILES} --average --total-average | grep 'Average complexity' | cut -d'(' -f2 | cut -d')' -f1)"
-	@printf "  D+ functions: %d\n" $$(poetry run radon cc ${SRCFILES} --min D | grep -cE "    [FCM]" || true)
-	@printf "  Files >300 SLOC: %d\n" $$(poetry run radon raw ${SRCFILES} | awk '/^[^ ]/ {file=$$0} /SLOC:/ {if ($$2 > 300) count++} END {print count+0}')
+	@printf "  Avg: %s\n" "$$(uv run radon cc ${SRCFILES} --average --total-average | grep 'Average complexity' | cut -d'(' -f2 | cut -d')' -f1)"
+	@printf "  D+ functions: %d\n" $$(uv run radon cc ${SRCFILES} --min D | grep -cE "    [FCM]" || true)
+	@printf "  Files >300 SLOC: %d\n" $$(uv run radon raw ${SRCFILES} | awk '/^[^ ]/ {file=$$0} /SLOC:/ {if ($$2 > 300) count++} END {print count+0}')
 
 cloc: cloc-core cloc-tools cloc-server cloc-tests  ## Run cloc to count lines of code
 
@@ -337,14 +360,14 @@ metrics:  ## Generate code metrics report
 	@echo
 	@echo "Project Overview:"
 	@echo "  Files: $$(find ${SRCDIRS} -name '*.py' | wc -l)"
-	@echo "  Total blocks: $$(poetry run radon cc ${SRCFILES} --total-average | grep "blocks" | cut -d' ' -f1 | tr -d '\n')"
-	@echo "  Average complexity: $$(poetry run radon cc ${SRCFILES} --average --total-average | grep "Average complexity" | cut -d'(' -f2 | cut -d')' -f1)"
+	@echo "  Total blocks: $$(uv run radon cc ${SRCFILES} --total-average | grep "blocks" | cut -d' ' -f1 | tr -d '\n')"
+	@echo "  Average complexity: $$(uv run radon cc ${SRCFILES} --average --total-average | grep "Average complexity" | cut -d'(' -f2 | cut -d')' -f1)"
 	@echo
 	@echo "Most Complex Functions (D+):"
-	@poetry run radon cc ${SRCFILES} --min D | grep -v "^$$" | grep -E "^[^ ]|    [FCM].*[DE]" | sed 's/^/  /'
+	@uv run radon cc ${SRCFILES} --min D | grep -v "^$$" | grep -E "^[^ ]|    [FCM].*[DE]" | sed 's/^/  /'
 	@echo
 	@echo "Largest Files (>300 SLOC):"
-	@poetry run radon raw ${SRCFILES} | awk '/^[^ ]/ {file=$$0} /SLOC:/ {if ($$2 > 300) printf "  %4d %s\n", $$2, file}' | sort -nr
+	@uv run radon raw ${SRCFILES} | awk '/^[^ ]/ {file=$$0} /SLOC:/ {if ($$2 > 300) printf "  %4d %s\n", $$2, file}' | sort -nr
 	@echo
 	@make metrics-duplicates
 
@@ -354,21 +377,25 @@ metrics-duplicates:  ## Find duplicated code using jscpd
 
 bench-import:  ## Benchmark import time
 	@echo "Benchmarking import time for gptme"
-	time poetry run python -X importtime -m gptme --model openai --non-interactive 2>&1 | grep "import time" | cut -d'|' -f 2- | sort -n | tail -n 10
-	@#time poetry run python -X importtime -m gptme --model openrouter --non-interactive 2>&1 | grep "import time" | cut -d'|' -f 2- | sort -n
-	@#time poetry run python -X importtime -m gptme --model anthropic --non-interactive 2>&1 | grep "import time" | cut -d'|' -f 2- | sort -n
+	time uv run python -X importtime -m gptme --model openai --non-interactive 2>&1 | grep "import time" | cut -d'|' -f 2- | sort -n | tail -n 10
+	@#time uv run python -X importtime -m gptme --model openrouter --non-interactive 2>&1 | grep "import time" | cut -d'|' -f 2- | sort -n
+	@#time uv run python -X importtime -m gptme --model anthropic --non-interactive 2>&1 | grep "import time" | cut -d'|' -f 2- | sort -n
 
 bench-startup:  ## Benchmark startup time (import + full start/exit cycle)
-	@# Invoke the venv binaries directly: `poetry run` adds 1-3s of wrapper
-	@# overhead per invocation, which would drown out what we're measuring.
+	@# Invoke the venv binaries directly: `uv run` adds wrapper overhead; use
+	@# the venv directly for accurate startup measurements.
 	@# `< /dev/null` closes stdin so the piped-stdin grace period isn't hit.
 	@echo "Benchmarking startup time for gptme"
-	@VENV=$$(poetry env info --path) && \
+	@VENV=$$(uv run python -c "import sys, os; print(os.path.dirname(os.path.dirname(sys.executable)))") && \
 	hyperfine --warmup 2 -M 10 \
 		-n "import gptme.cli.main" "$$VENV/bin/python -c 'from gptme.cli.main import main'" \
 		-n "gptme --help" "$$VENV/bin/gptme --help" \
 		-n "full start/exit cycle" "$$VENV/bin/gptme '/exit' < /dev/null" \
 	|| "$$VENV/bin/gptme" '/exit' < /dev/null || exit 1
+
+bench-headless:  ## Benchmark a headless tool turn against a local streaming stub
+	@VENV=$$(uv run python -c "import sys, os; print(os.path.dirname(os.path.dirname(sys.executable)))") && \
+	"$$VENV/bin/python" scripts/bench_headless_tool_turn.py --samples 5 --output headless.json
 
 help:  ## Show this help message
 	@echo $(MAKEFILE_LIST)

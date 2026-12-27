@@ -1,8 +1,10 @@
 """Tests for workspace API endpoints, including file upload."""
 
 import io
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.parse import urljoin
 
 import pytest
 
@@ -76,15 +78,15 @@ def app():
 
 @pytest.fixture
 def mock_logmanager(tmp_path: Path):
-    """Mock LogManager.load to return a manager with a tmp logdir."""
+    """Mock _find_conversation to return a manager with a tmp logdir."""
     logdir = tmp_path / "conv-id"
     logdir.mkdir()
 
     manager = MagicMock()
     manager.logdir = logdir
 
-    with patch("gptme.server.workspace_api.LogManager") as mock_cls:
-        mock_cls.load.return_value = manager
+    with patch("gptme.server.workspace_api._find_conversation") as mock_find:
+        mock_find.return_value = manager
         yield manager, logdir
 
 
@@ -227,8 +229,8 @@ class TestUploadEndpoint:
         assert "No valid files" in resp.get_json()["error"]
 
     def test_upload_returns_404_for_missing_conversation(self, app, mock_auth) -> None:
-        with patch("gptme.server.workspace_api.LogManager") as mock_cls:
-            mock_cls.load.side_effect = FileNotFoundError("missing conversation")
+        with patch("gptme.server.workspace_api._find_conversation") as mock_find:
+            mock_find.side_effect = FileNotFoundError("missing conversation")
 
             with app.test_client() as client:
                 data = {"file": (io.BytesIO(b"hello world"), "test.txt")}
@@ -305,6 +307,7 @@ class TestUploadEndpoint:
         assert (attachments_dir / "report.pdf").read_text() == "existing"
         assert (attachments_dir / "report-1.pdf").read_text() == "new"
 
+    @pytest.mark.slow
     def test_upload_returns_409_when_name_space_exhausted(
         self, app, mock_logmanager, mock_auth
     ) -> None:
@@ -333,15 +336,15 @@ class TestUploadEndpoint:
 
 @pytest.fixture
 def mock_workspace(tmp_path: Path):
-    """Mock LogManager.load to return a manager with a workspace directory."""
+    """Mock _find_conversation to return a manager with a workspace directory."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
 
     manager = MagicMock()
     manager.workspace = workspace
 
-    with patch("gptme.server.workspace_api.LogManager") as mock_cls:
-        mock_cls.load.return_value = manager
+    with patch("gptme.server.workspace_api._find_conversation") as mock_find:
+        mock_find.return_value = manager
         yield manager, workspace
 
 
@@ -410,7 +413,7 @@ class TestDownloadEndpoint:
 
 @pytest.fixture
 def mock_logmanager_full(tmp_path: Path):
-    """Mock LogManager with both logdir and workspace (for serve endpoint tests)."""
+    """Mock _find_conversation with both logdir and workspace (for serve endpoint tests)."""
     logdir = tmp_path / "conv-id"
     logdir.mkdir()
     workspace = logdir / "workspace"
@@ -420,8 +423,8 @@ def mock_logmanager_full(tmp_path: Path):
     manager.logdir = logdir
     manager.workspace = workspace
 
-    with patch("gptme.server.workspace_api.LogManager") as mock_cls:
-        mock_cls.load.return_value = manager
+    with patch("gptme.server.workspace_api._find_conversation") as mock_find:
+        mock_find.return_value = manager
         yield manager, logdir, workspace
 
 
@@ -489,3 +492,274 @@ class TestServeConversationFileEndpoint:
 
         assert resp.status_code == 200
         assert "text/plain" in resp.content_type
+
+
+class TestAttachmentResourceEndpoint:
+    """Attachment URLs keep relative model resources in the attachments root."""
+
+    base = "/api/v2/conversations/test-conv/attachments/"
+
+    def test_model_relative_resources_and_legacy_routes(
+        self, app, mock_logmanager_full, mock_auth
+    ) -> None:
+        _, logdir, workspace = mock_logmanager_full
+        attachments = logdir / "attachments"
+        model = {
+            "asset": {"version": "2.0"},
+            "buffers": [{"uri": "mesh.bin", "byteLength": 4}],
+            "images": [{"uri": "textures/color.png"}],
+        }
+        files = {
+            "models/scene.gltf": json.dumps(model).encode(),
+            "models/mesh.bin": b"mesh",
+            "models/textures/color.png": b"\x89PNG\r\n\x1a\n",
+        }
+        workspace_model = json.dumps(
+            {**model, "asset": {"version": "2.0", "generator": "workspace-copy"}}
+        ).encode()
+        for relative, content in files.items():
+            for root, data in (
+                (attachments, content),
+                (
+                    workspace,
+                    workspace_model
+                    if relative.endswith(".gltf")
+                    else b"wrong workspace content",
+                ),
+                (workspace / "attachments", b"wrong fallback content"),
+            ):
+                destination = root / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
+
+        model_url = self.base + "models/scene.gltf"
+        with app.test_request_context():
+            from flask import url_for
+
+            assert (
+                url_for(
+                    "workspace_api.browse_workspace",
+                    conversation_id="test-conv",
+                    subpath="models/scene.gltf",
+                )
+                == "/api/v2/conversations/test-conv/workspace/models/scene.gltf"
+            )
+        with app.test_client() as client:
+            response = client.get(model_url)
+            assert response.status_code == 200
+            assert response.mimetype == "model/gltf+json"
+            loaded = json.loads(response.data)
+            for resource in loaded["buffers"] + loaded["images"]:
+                resource_url = urljoin(model_url, resource["uri"])
+                assert resource_url.startswith(self.base)
+                sibling = client.get(resource_url)
+                assert sibling.status_code == 200
+                assert sibling.data == files["models/" + resource["uri"]]
+
+            # Path-selected root cannot be changed by the legacy query selector.
+            override = client.get(model_url + "?root=workspace")
+            assert override.status_code == 200
+            assert override.data == files["models/scene.gltf"]
+
+            legacy = client.get(
+                "/api/v2/conversations/test-conv/workspace/models/scene.gltf"
+                "?root=attachments"
+            )
+            assert legacy.status_code == 200
+            assert legacy.data == files["models/scene.gltf"]
+            ordinary = client.get(
+                "/api/v2/conversations/test-conv/workspace/models/scene.gltf"
+            )
+            assert ordinary.status_code == 200
+            assert ordinary.data == workspace_model
+
+            # Textual glTF must reach the model renderer, not the text preview.
+            for query, expected in (
+                ("?root=attachments", files["models/scene.gltf"]),
+                ("", workspace_model),
+            ):
+                preview = client.get(
+                    "/api/v2/conversations/test-conv/workspace/models/scene.gltf/preview"
+                    + query
+                )
+                assert preview.status_code == 200
+                assert preview.mimetype == "model/gltf+json"
+                assert preview.data == expected
+
+    def test_missing_sibling_does_not_fall_back_to_workspace(
+        self, app, mock_logmanager_full, mock_auth
+    ) -> None:
+        _, logdir, workspace = mock_logmanager_full
+        (logdir / "attachments").mkdir()
+        for root in (workspace, workspace / "attachments"):
+            root.mkdir(exist_ok=True)
+            (root / "missing.bin").write_bytes(b"private workspace data")
+        with app.test_client() as client:
+            response = client.get(self.base + "missing.bin")
+        assert response.status_code == 404
+        assert b"private workspace data" not in response.data
+
+    @pytest.mark.parametrize(
+        "escape", ["..%2Fsecret.bin", "%2e%2e/secret.bin", "link.bin"]
+    )
+    def test_rejects_escape_from_attachments(
+        self, app, mock_logmanager_full, mock_auth, escape: str
+    ) -> None:
+        _, logdir, _ = mock_logmanager_full
+        attachments = logdir / "attachments"
+        attachments.mkdir()
+        secret = logdir / "secret.bin"
+        secret.write_bytes(b"private conversation data")
+        (attachments / "link.bin").symlink_to(secret)
+        with app.test_client() as client:
+            response = client.get(self.base + escape)
+        assert response.status_code == 400
+        assert b"private conversation data" not in response.data
+
+    def test_resource_requests_require_bearer_or_cookie_auth(
+        self, app, mock_logmanager_full, monkeypatch
+    ) -> None:
+        import gptme.server.auth as auth_mod
+
+        monkeypatch.setattr(auth_mod, "_auth_enabled", True)
+        monkeypatch.setattr(auth_mod, "_server_token", "attachment-test-token")
+        _, logdir, _ = mock_logmanager_full
+        attachments = logdir / "attachments"
+        attachments.mkdir()
+        (attachments / "mesh.bin").write_bytes(b"mesh")
+        url = self.base + "mesh.bin"
+        with app.test_client() as client:
+            assert client.get(url).status_code == 401
+            assert (
+                client.get(url, headers={"Authorization": "Bearer wrong"}).status_code
+                == 401
+            )
+            bearer = client.get(
+                url, headers={"Authorization": "Bearer attachment-test-token"}
+            )
+            assert bearer.status_code == 200
+            assert bearer.data == b"mesh"
+            client.set_cookie(
+                auth_mod.AUTH_COOKIE_NAME, "attachment-test-token", path="/api/"
+            )
+            cookie = client.get(url)
+            assert cookie.status_code == 200
+            assert cookie.data == b"mesh"
+
+
+class TestFindConversation:
+    """_find_conversation must agree with LogManager.load on the paths it returns."""
+
+    @pytest.fixture
+    def logs_home(self, tmp_path: Path, monkeypatch) -> Path:
+        logs = tmp_path / "logs"
+        monkeypatch.setenv("GPTME_LOGS_HOME", str(logs))
+        return logs
+
+    def _make_conversation(self, logs: Path, name: str) -> Path:
+        from gptme.logmanager import LogManager
+        from gptme.message import Message
+
+        logdir = logs / name
+        manager = LogManager.load(logdir, create=True, lock=False)
+        manager.append(Message("user", "hello"))
+        return logdir
+
+    def test_paths_match_logmanager_load(self, logs_home: Path, tmp_path: Path):
+        from gptme.logmanager import LogManager
+        from gptme.server.workspace_api import _find_conversation
+
+        logdir = self._make_conversation(logs_home, "with-ws")
+        real_ws = tmp_path / "real-ws"
+        real_ws.mkdir()
+        (logdir / "workspace").symlink_to(real_ws)
+
+        found = _find_conversation("with-ws")
+        loaded = LogManager.load("with-ws", lock=False)
+        assert found.logdir == loaded.logdir
+        assert found.workspace == loaded.workspace == real_ws.resolve()
+
+    def test_workspace_falls_back_to_chat_config(self, logs_home: Path, tmp_path: Path):
+        from gptme.config import ChatConfig
+        from gptme.logmanager import LogManager
+        from gptme.server.workspace_api import _find_conversation
+
+        logdir = self._make_conversation(logs_home, "no-symlink")
+        configured = tmp_path / "configured-ws"
+        configured.mkdir()
+        ChatConfig(_logdir=logdir, workspace=configured).save()
+
+        found = _find_conversation("no-symlink")
+        loaded = LogManager.load("no-symlink", lock=False)
+        assert found.workspace == loaded.workspace == configured
+
+    def test_missing_conversation_raises_like_load(self, logs_home: Path):
+        from gptme.logmanager import LogManager
+        from gptme.server.workspace_api import _find_conversation
+
+        (logs_home / "empty-dir").mkdir(parents=True)
+        for name in ("absent", "empty-dir"):
+            with pytest.raises(FileNotFoundError):
+                LogManager.load(name, lock=False)
+            with pytest.raises(FileNotFoundError):
+                _find_conversation(name)
+
+
+class TestServeConversationFileLogdirScope:
+    """Only attachments/workspace/files are served from the logdir."""
+
+    URL = "/api/v2/conversations/conv-id/files/"
+
+    def _ws(self, mock_logmanager, tmp_path: Path) -> Path:
+        manager, _ = mock_logmanager
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        manager.workspace = ws
+        return ws
+
+    def test_logdir_config_toml_is_not_served(
+        self, app, mock_logmanager, mock_auth, tmp_path
+    ) -> None:
+        _, logdir = mock_logmanager
+        self._ws(mock_logmanager, tmp_path)
+        (logdir / "config.toml").write_text("SEARCH_API_KEY = 'sk-real-secret'\n")
+        (logdir / "conversation.jsonl").write_text("{}\n")
+        with app.test_client() as client:
+            for name in ("config.toml", "conversation.jsonl"):
+                resp = client.get(self.URL + name)
+                assert resp.status_code == 404
+                assert b"sk-real-secret" not in resp.data
+
+    def test_logdir_config_toml_is_not_served_when_the_logdir_is_the_workspace(
+        self, app, mock_logmanager, mock_auth
+    ) -> None:
+        manager, logdir = mock_logmanager
+        manager.workspace = logdir
+        (logdir / "config.toml").write_text("SEARCH_API_KEY = 'sk-real-secret'\n")
+        with app.test_client() as client:
+            resp = client.get(self.URL + "config.toml")
+        assert resp.status_code == 404
+
+    def test_workspace_file_with_the_same_name_is_still_served(
+        self, app, mock_logmanager, mock_auth, tmp_path
+    ) -> None:
+        _, logdir = mock_logmanager
+        ws = self._ws(mock_logmanager, tmp_path)
+        (logdir / "config.toml").write_text("secret = 'x'\n")
+        (ws / "config.toml").write_text("name = 'project'\n")
+        with app.test_client() as client:
+            resp = client.get(self.URL + "config.toml")
+        assert resp.status_code == 200
+        assert resp.data == b"name = 'project'\n"
+
+    def test_attachment_is_still_served(
+        self, app, mock_logmanager, mock_auth, tmp_path
+    ) -> None:
+        _, logdir = mock_logmanager
+        self._ws(mock_logmanager, tmp_path)
+        (logdir / "attachments").mkdir()
+        (logdir / "attachments" / "a.txt").write_text("hello")
+        with app.test_client() as client:
+            resp = client.get(self.URL + "attachments/a.txt")
+        assert resp.status_code == 200
+        assert resp.data == b"hello"

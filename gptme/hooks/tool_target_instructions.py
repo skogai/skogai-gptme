@@ -25,7 +25,12 @@ from typing import TYPE_CHECKING
 
 from ..hooks import HookType, StopPropagation, register_hook
 from ..prompts import find_agent_files_in_tree
-from .agents_md_inject import _get_loaded_files, inject_agent_instruction_files
+from ..util.workspace import resolve_in_workspace
+from .agents_md_inject import (
+    _get_loaded_files,
+    _session_checkout,
+    inject_agent_instruction_files,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -131,7 +136,9 @@ def _candidate_directories(paths: list[Path]) -> list[Path]:
     seen: set[str] = set()
     for path in paths:
         try:
-            resolved = path.resolve()
+            # Relative tool paths mean "relative to the session", not to the
+            # process cwd (which a server shares across conversations).
+            resolved = resolve_in_workspace(path)
         except (OSError, ValueError):
             continue
         if resolved.is_dir():
@@ -177,8 +184,11 @@ def on_tool_execute_post(
         candidate_files: list[Path] = []
         seen_files: set[str] = set()
 
+        checkout = _session_checkout(log, data.workspace)
         for directory in candidate_dirs:
-            new_files = find_agent_files_in_tree(directory, exclude=loaded)
+            new_files = find_agent_files_in_tree(
+                directory, exclude=loaded, checkout=checkout
+            )
             if not new_files:
                 continue
 
@@ -198,6 +208,8 @@ def on_tool_execute_post(
         yield from inject_agent_instruction_files(
             log,
             reversed(candidate_files),
+            workspace=data.workspace,
+            checkout=checkout,
             max_files=_MAX_INJECT_PER_EVENT,
             max_bytes=_MAX_BYTES_PER_EVENT,
         )

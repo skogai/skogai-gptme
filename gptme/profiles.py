@@ -9,8 +9,11 @@ Profiles combine:
 Tool restrictions are hard-enforced in subagent thread mode: only allowed
 tools are loaded into the execution context, so the LLM cannot call
 restricted tools even if it tries. CLI mode (--agent-profile) also
-hard-enforces via the tool allowlist. Behavior rules (read_only, no_network)
-remain soft/prompting-based.
+hard-enforces via the tool allowlist. ``read_only`` additionally drops the
+write-capable tools (save, patch, append, shell, ipython, computer) and peer
+messaging, which would let the agent write files — including a parent
+session's prompt queue — or steer a peer that holds more tools. ``no_network``
+remains prompting-based.
 
 This enables creating specialized agents like "explorer" (read-only),
 "researcher" (web access), or "developer" (full capabilities).
@@ -62,6 +65,10 @@ class Profile:
         system_prompt: Additional system prompt text (appended to base)
         tools: List of allowed tools (None = all tools, empty = no tools)
         behavior: Behavior rules for the profile
+        lean_context: When True, subagents using this profile default to
+            ``context_window=0`` (agent identity + tools only, no workspace
+            files or ``context_cmd`` output). Callers can still pass an
+            explicit ``context_window`` or ``context_mode`` to override.
     """
 
     name: str
@@ -69,6 +76,7 @@ class Profile:
     system_prompt: str = ""
     tools: list[str] | None = None
     behavior: ProfileBehavior = field(default_factory=ProfileBehavior)
+    lean_context: bool = False
 
     @classmethod
     def from_dict(cls, data: dict) -> "Profile":
@@ -123,6 +131,7 @@ BUILTIN_PROFILES: dict[str, Profile] = {
         ),
         tools=["read", "chats"],
         behavior=ProfileBehavior(read_only=True, no_network=True),
+        lean_context=True,
     ),
     "researcher": Profile(
         name="researcher",
@@ -137,6 +146,7 @@ BUILTIN_PROFILES: dict[str, Profile] = {
         ),
         tools=["browser", "read", "screenshot", "chats"],
         behavior=ProfileBehavior(read_only=True),
+        lean_context=True,
     ),
     "developer": Profile(
         name="developer",
@@ -162,7 +172,9 @@ BUILTIN_PROFILES: dict[str, Profile] = {
             "- No file modifications\n"
             "- Analyze and report only\n"
         ),
-        tools=["read", "ipython"],
+        # No shell/ipython: either one can write files (and so append to the
+        # parent's prompt queue), which contradicts the profile's contract.
+        tools=["read"],
         behavior=ProfileBehavior(read_only=True, no_network=True),
     ),
     "computer-use": Profile(
@@ -212,7 +224,7 @@ BUILTIN_PROFILES: dict[str, Profile] = {
             "(screenshot path or ARIA snapshot). Avoid unnecessary file modifications.\n"
         ),
         # browser included for structured-first web interaction (snapshot_url, open_page, etc.)
-        tools=["computer", "browser", "vision", "ipython", "shell"],
+        tools=["computer", "browser", "vision", "ipython", "shell", "jobs"],
         behavior=ProfileBehavior(),
     ),
     "browser-use": Profile(
@@ -242,7 +254,7 @@ BUILTIN_PROFILES: dict[str, Profile] = {
         ),
         # ipython required: browser functions (read_url, screenshot_url, etc.) are
         # Python functions callable via ipython, not standalone tools
-        tools=["browser", "screenshot", "vision", "ipython", "shell"],
+        tools=["browser", "screenshot", "vision", "ipython", "shell", "jobs"],
         behavior=ProfileBehavior(),
     ),
     "verifier": Profile(
@@ -258,8 +270,12 @@ BUILTIN_PROFILES: dict[str, Profile] = {
             "- NOT access the network or external resources\n"
             "- Use `complete` tool to return your verification report\n"
         ),
-        tools=["read", "ipython", "shell", "chats"],
+        # No shell/ipython: either one can write files (and so append to the
+        # parent's prompt queue), which contradicts the read-only contract.
+        # Verification reads code and recorded output instead of re-running it.
+        tools=["read", "chats"],
         behavior=ProfileBehavior(read_only=True, no_network=True),
+        lean_context=True,
     ),
 }
 
@@ -333,7 +349,8 @@ def _load_toml_profiles(profiles_dir: Path) -> dict[str, Profile]:
     for profile_file in profiles_dir.glob("*.toml"):
         try:
             with open(profile_file, "rb") as f:
-                data = tomllib.load(f)
+                # utf-8-sig: tolerate a BOM written by Windows editors
+                data = tomllib.loads(f.read().decode("utf-8-sig"))
 
             profile = Profile.from_dict(data)
             profiles[profile.name] = profile

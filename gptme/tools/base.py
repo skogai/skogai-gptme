@@ -7,6 +7,8 @@ import inspect
 import json
 import logging
 import re
+import shlex
+import traceback
 import types
 import xml.etree.ElementTree as _ElementTree
 from collections.abc import Callable, Collection, Generator, Sequence
@@ -45,10 +47,19 @@ if _LXML_AVAILABLE:
 from ..codeblock import Codeblock
 from ..message import Message
 from ..util import clean_example, transform_examples_to_chat_directives
+from ..util.workspace import (
+    current_workspace as current_workspace,
+)
+from ..util.workspace import (
+    resolve_in_workspace as resolve_in_workspace,
+)
+from ._required_args import missing_required, missing_required_error
 
 if TYPE_CHECKING:
     from ..hooks import HookFunc
     from ..logmanager import Log
+    from ..mcp.imports import LoadDefinition
+    from ..mcp.registry import RegistryResolution
 
 logger = logging.getLogger(__name__)
 _DICT_CHANGED_DURING_ITERATION = "dictionary changed size during iteration"
@@ -58,38 +69,55 @@ InitFunc: TypeAlias = Callable[[], "ToolSpec"]
 ToolFormat: TypeAlias = Literal["markdown", "xml", "tool"]
 
 # tooluse format
+# Process-wide default tool format, set once by the first init() call.
+# Threads that start with an empty context (e.g. server request threads) fall
+# back to it.
 tool_format: ToolFormat = "markdown"
 
-# Match tool name and start of JSON
-toolcall_re = re.compile(
-    r"^@([\w.]+)\(([\w\-:\.]+)\):\s*({.*)", re.MULTILINE | re.DOTALL
+# Context-local tool format. Nested chat() sessions (thread-mode subagents)
+# call init()/set_tool_format() with their own format; keeping it in a
+# ContextVar prevents that from switching the parent session's parser, which
+# would make the parent's later tool calls silently unparseable.
+_tool_format_var: ContextVar[ToolFormat | None] = ContextVar(
+    "tool_format", default=None
 )
+
+# Canonical MCP names can contain spaces, slashes, colons, and parentheses.
+# Bound the name to one line; the call-id suffix delimits it from the JSON.
+toolcall_re = re.compile(
+    r"^@([^\r\n]+?)\(([\w\-:\.]+)\):\s*({.*)", re.MULTILINE | re.DOTALL
+)
+
+
+# Outside a string only escapes, quotes and braces change the scan state.
+_json_scan_re = re.compile(r'\\.|["{}]', re.DOTALL)
+# The rest of a string after its opening quote, escapes included, through the
+# closing quote. Consuming it in one match keeps long string values at C speed.
+_json_string_re = re.compile(r'[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
 
 
 def find_json_end(s: str, start: int) -> int | None:
     """Find the end of a JSON object by counting braces"""
-    stack = []
-    in_string = False
-    escape = False
+    depth = 0
+    pos = start
 
-    for i, c in enumerate(s[start:], start):
-        if escape:
-            escape = False
+    while m := _json_scan_re.search(s, pos):
+        c = m.group()
+        pos = m.end()
+        if c == '"':
+            if not (m := _json_string_re.match(s, pos)):
+                return None  # still inside a string (or a dangling backslash)
+            pos = m.end()
+        elif len(c) == 2:
             continue
-
-        if c == "\\":
-            escape = True
-        elif c == '"' and not escape:
-            in_string = not in_string
-        elif not in_string:
-            if c == "{":
-                stack.append(c)
-            elif c == "}":
-                if not stack:
-                    return None
-                stack.pop()
-                if not stack:
-                    return i + 1
+        elif c == "{":
+            depth += 1
+        else:
+            if not depth:
+                return None
+            depth -= 1
+            if not depth:
+                return pos
     return None
 
 
@@ -167,13 +195,21 @@ def using_current_tool_use(tool_use: ToolUse) -> Generator[ToolUse, None, None]:
         _current_tool_use.reset(token)
 
 
-def set_tool_format(new_format: ToolFormat):
+def set_tool_format(new_format: ToolFormat, *, process_default: bool = False) -> None:
+    """Set the tool format for the current context.
+
+    With ``process_default=True`` the format also becomes the fallback for
+    contexts that never set one (only the first ``init()`` should do this).
+    """
     global tool_format
-    tool_format = new_format
+    _tool_format_var.set(new_format)
+    if process_default:
+        tool_format = new_format
 
 
-def get_tool_format():
-    return tool_format
+def get_tool_format() -> ToolFormat:
+    fmt = _tool_format_var.get()
+    return tool_format if fmt is None else fmt
 
 
 class ExecuteFuncGen(Protocol):
@@ -202,7 +238,7 @@ class Parameter:
     """A wrapper for function parameters to convert them to JSON schema."""
 
     name: str
-    type: str
+    type: str | None  # None preserves an omitted JSON Schema type.
     description: str | None = None
     enum: list[Any] | None = None
     required: bool = False
@@ -462,6 +498,156 @@ def _loaded_tool_names() -> set[str] | None:
         return None
 
 
+# Provider-independent ceiling on tool descriptions. Tool descriptions (notably
+# MCP server descriptions) are untrusted text that reaches the system prompt, so
+# a buggy or hostile server must not be able to put unbounded text into every
+# request. The ceiling is generous on purpose: complex tools legitimately need a
+# few thousand characters, and clipping them mid-sentence drops the guidance
+# that tells the model when to use them. Matches Claude Code's ceiling for MCP
+# tools loaded on demand (its default for always-loaded ones is 4096). Providers
+# accept more: OpenAI took a 3000-char description on both APIs (#1697's 1024
+# was gptme's own warning, not an API limit).
+MAX_TOOL_DESCRIPTION_LENGTH = 16384
+# Above this a description is kept whole but noted once at info level, so
+# context-hungry tools are visible without nagging on every startup.
+LONG_TOOL_DESCRIPTION_NOTICE = 4096
+
+_noted_long_descriptions: set[str] = set()
+
+
+def _note_long_description(tool_name: str, length: int) -> None:
+    if tool_name in _noted_long_descriptions:
+        return
+    _noted_long_descriptions.add(tool_name)
+    logger.info(
+        "Description for tool `%s` is long (%d chars); sending it whole.",
+        tool_name,
+        length,
+    )
+
+
+# A single MCP server can expose many tools, so cap the combined text from its
+# descriptions as well as each description individually.
+MAX_MCP_SERVER_DESCRIPTION_LENGTH = MAX_TOOL_DESCRIPTION_LENGTH * 16
+
+
+def truncate_tool_description(
+    description: str,
+    tool_name: str = "",
+    *,
+    limit: int = MAX_TOOL_DESCRIPTION_LENGTH,
+) -> str:
+    """Cap a tool description at ``limit`` characters, logging when it clips."""
+    if len(description) <= limit:
+        if len(description) > LONG_TOOL_DESCRIPTION_NOTICE:
+            _note_long_description(tool_name, len(description))
+        return description
+    logger.warning(
+        "Description for tool `%s` is too long (%d > %d chars). Truncating...",
+        tool_name,
+        len(description),
+        limit,
+    )
+    return description[:limit]
+
+
+def truncate_tool_description_xml(
+    description: str,
+    tool_name: str = "",
+    *,
+    limit: int = MAX_TOOL_DESCRIPTION_LENGTH,
+) -> str:
+    """XML-escape a tool description, capped so the *rendered* form fits ``limit``.
+
+    ``truncate_tool_description`` bounds the raw text, but XML escaping can
+    expand it (``&`` becomes ``&amp;``), so the rendered form could overshoot
+    the cap by up to 5x. Cap the escaped text instead, backing off a trailing
+    partial entity (``&am``) so the result stays valid XML.
+    """
+    escaped = xml_escape(description)
+    if len(escaped) <= limit:
+        if len(escaped) > LONG_TOOL_DESCRIPTION_NOTICE:
+            _note_long_description(tool_name, len(escaped))
+        return escaped
+    logger.warning(
+        "Description for tool `%s` is too long when XML-escaped (%d > %d chars). Truncating...",
+        tool_name,
+        len(escaped),
+        limit,
+    )
+    truncated = escaped[:limit]
+    # xml_escape emits an entity for every '&', so an '&' after the last ';'
+    # starts a partial entity — cut it so the output remains well-formed XML.
+    amp = truncated.rfind("&")
+    if amp > truncated.rfind(";"):
+        truncated = truncated[:amp]
+    return truncated
+
+
+# Parameter metadata has the same untrusted origin as tool descriptions: MCP
+# servers supply it in ``inputSchema``. Bound each description and enum so a
+# single parameter cannot flood every native tool definition.
+MAX_PARAMETER_DESCRIPTION_LENGTH = 1024
+MAX_PARAMETER_ENUM_VALUES = 100
+MAX_PARAMETER_ENUM_LENGTH = 4096
+MAX_PARAMETER_ENUM_VALUE_LENGTH = 256
+
+
+def truncate_parameter_description(
+    description: str | None,
+    parameter_name: str = "",
+    *,
+    limit: int = MAX_PARAMETER_DESCRIPTION_LENGTH,
+) -> str | None:
+    """Cap a parameter description at ``limit`` characters."""
+    if description is None or len(description) <= limit:
+        return description
+    logger.warning(
+        "Description for parameter `%s` is too long (%d > %d chars). Truncating...",
+        parameter_name,
+        len(description),
+        limit,
+    )
+    return description[:limit]
+
+
+def bounded_parameter_enum(
+    values: list[Any] | None,
+    parameter_name: str = "",
+    *,
+    max_values: int = MAX_PARAMETER_ENUM_VALUES,
+    max_length: int = MAX_PARAMETER_ENUM_LENGTH,
+    max_value_length: int = MAX_PARAMETER_ENUM_VALUE_LENGTH,
+) -> list[Any] | None:
+    """Return the complete enum if it fits; otherwise omit the constraint.
+
+    A partial enum can rule out valid server choices, and shortening a value
+    can advertise a choice the server never declared.
+    """
+    if not values:
+        return None
+
+    if len(values) <= max_values:
+        used = 2  # JSON brackets
+        for i, value in enumerate(values):
+            if isinstance(value, str) and len(value) > max_value_length:
+                break
+            try:
+                used += len(json.dumps(value, allow_nan=False)) + (2 if i else 0)
+            except (TypeError, ValueError, RecursionError):
+                break
+            if used > max_length:
+                break
+        else:
+            return values
+
+    logger.warning(
+        "Enum for parameter `%s` exceeds metadata limits; omitting it.",
+        parameter_name,
+    )
+    return None
+
+
 # init=False is intentional: ToolSpec needs a wide constructor input type while
 # storing normalized fields. Dataclasses will not call __post_init__ here.
 @dataclass(frozen=True, eq=False, init=False)
@@ -489,6 +675,8 @@ class ToolSpec:
             this one (a tool whose docs or workflow depend on another tool).
         hooks: Hooks to register when this tool is loaded.
         commands: User slash-commands (/example) to register when this tool is loaded.
+        text_only: Leave the tool out of the native tool schema sent to the
+            provider. It stays callable as a text block (see ``get_native_tools``).
     """
 
     name: str
@@ -517,6 +705,7 @@ class ToolSpec:
     read_only: bool = False
     hooks: dict[str, tuple[str, HookFunc, int]] = field(default_factory=dict)
     commands: dict[str, Callable] = field(default_factory=dict)
+    text_only: bool = False
 
     def __init__(
         self,
@@ -540,6 +729,7 @@ class ToolSpec:
         read_only: bool = False,
         hooks: dict[str, tuple[str, HookFunc, int]] | None = None,
         commands: dict[str, Callable] | None = None,
+        text_only: bool = False,
     ):
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "desc", desc)
@@ -565,6 +755,7 @@ class ToolSpec:
         object.__setattr__(self, "read_only", read_only)
         object.__setattr__(self, "hooks", hooks or {})
         object.__setattr__(self, "commands", commands or {})
+        object.__setattr__(self, "text_only", text_only)
 
     @staticmethod
     def _normalize_functions(
@@ -588,11 +779,12 @@ class ToolSpec:
     def register_hooks(self) -> None:
         """Register all hooks defined in this tool with the global hook registry."""
         # Avoid circular import
-        from ..hooks import HookType, register_hook
+        from ..hooks import register_hook
+        from ..hooks.registry import registration_hook_type
 
         for hook_name, (hook_type_str, func, priority) in self.hooks.items():
             try:
-                hook_type = HookType(hook_type_str)
+                hook_type = registration_hook_type(hook_type_str)
                 full_hook_name = f"{self.name}.{hook_name}"
                 register_hook(full_hook_name, hook_type, func, priority)
             except (ValueError, KeyError) as e:
@@ -662,6 +854,21 @@ class ToolSpec:
         """Check if the tool can be executed."""
         return bool(self.execute)
 
+    @property
+    def is_native(self) -> bool:
+        """Whether ``tool`` format offers this tool in the provider's schema."""
+        return self.is_runnable and not self.text_only
+
+    @property
+    def is_function_only(self) -> bool:
+        """Whether the tool is only usable through Python functions.
+
+        Such tools (e.g. ``subagent``, ``browser``) have no ``execute`` handler
+        of their own: their ``functions`` are registered in the IPython REPL, so
+        the model can only call them through the ``ipython`` tool.
+        """
+        return bool(self.functions) and not self.execute
+
     def get_instructions(self, tool_format: ToolFormat):
         instructions = []
         loaded = _loaded_tool_names()
@@ -673,7 +880,8 @@ class ToolSpec:
             # A format-specific override replaces the auto-generated function listing
             # for that format. This is intentional: if a tool defines
             # instructions_format["tool"], it takes responsibility for providing a
-            # concise summary (needed to stay within OpenAI's 1024-char limit, #1697).
+            # concise summary (needed to stay within the provider-independent
+            # tool description cap, #1697).
             # The same applies to any other format that has an override.
             instructions.append(
                 render_tool_conditionals(self.instructions_format[tool_format], loaded)
@@ -686,11 +894,22 @@ class ToolSpec:
     def get_tool_prompt(self, examples: bool, tool_format: ToolFormat):
         if tool_format == "xml":
             return self._get_tool_prompt_xml(examples, tool_format)
-        prompt = ""
-        prompt += f"\n\n## {self.name}"
-        prompt += f"\n\n**Description:** {self.desc}" if self.desc else ""
         instructions = self.get_instructions(tool_format)
-        if instructions:
+        # Native providers carry this text in their schema description. Only
+        # omit text actually present there: compact overrides and truncation can
+        # leave base instructions (or a distinct short purpose) prompt-only.
+        schema_description = ""
+        if tool_format == "tool" and self.is_native:
+            schema_description = truncate_tool_description(
+                self.instructions_format.get("tool") or instructions or self.desc or "",
+                self.name,
+            )
+        prompt = ""
+        if self.desc:
+            desc = truncate_tool_description(self.desc, self.name)
+            if desc not in schema_description:
+                prompt += f"\n\n**Description:** {desc}"
+        if instructions and instructions not in schema_description:
             prompt += f"\n\n**Instructions:** {instructions}"
         if examples and (
             examples_content := self.get_examples(
@@ -698,13 +917,16 @@ class ToolSpec:
             ).strip()
         ):
             prompt += f"\n\n### Examples\n\n{examples_content}"
-        return prompt
+        if prompt or tool_format != "tool" or not self.is_native:
+            return f"\n\n## {self.name}{prompt}"
+        return ""
 
     def _get_tool_prompt_xml(self, examples: bool, tool_format: ToolFormat):
         """Generate tool prompt with XML-sectioned structure."""
         parts = [f"\n<tool name={quoteattr(self.name)}>"]
         if self.desc:
-            parts.append(f"<description>{xml_escape(self.desc)}</description>")
+            desc = truncate_tool_description_xml(self.desc, self.name)
+            parts.append(f"<description>{desc}</description>")
         # Note: xml_escape is applied here, so any instructions_format["xml"] entry
         # should NOT embed raw XML markup — it would be double-escaped.
         # If a future tool needs unescaped XML in instructions, add a separate tag here.
@@ -844,25 +1066,76 @@ class ToolUse:
     call_id: str | None = None
     start: int | None = None
     _format: ToolFormat | None = "markdown"
+    _occurrence: int | None = None
+    # Parser provenance, not command equality: identical independent calls
+    # must not be mistaken for a pending call in a persisted message.
+    _source_content: str | None = field(default=None, compare=False, repr=False)
+    # Confirmation-only metadata, separate from editable execution content.
+    confirmation_header: str | None = field(default=None, compare=False)
+    confirmation_question: str | None = field(default=None, compare=False)
+    confirmation_default: bool = field(default=True, compare=False)
+    # Set only where a person approved this exact call before it started (typed
+    # it as a command, or confirmed it in a server client). Never parsed from
+    # model output.
+    _human_approved: bool = field(default=False, compare=False, repr=False)
+    # Runtime-only destination selected before a server approval, never serialized
+    # into model arguments or persisted assistant messages.
+    _memory_root: tuple[str, Path] | None = field(
+        default=None, compare=False, repr=False
+    )
+    # Runtime-only registry entry shown with a server approval of an MCP load;
+    # the load uses it instead of asking the registry again.
+    _mcp_registry: RegistryResolution | None = field(
+        default=None, compare=False, repr=False
+    )
+    # Runtime-only: the config definition shown with that approval. The load is
+    # refused if it is no longer the same.
+    _mcp_definition: LoadDefinition | None = field(
+        default=None, compare=False, repr=False
+    )
+    # Runtime-only: the load override shown with that approval. The load is
+    # refused unless it runs with the same one.
+    _mcp_override: str | None = field(default=None, compare=False, repr=False)
 
     def execute(
         self,
         log: Log | None = None,
         workspace: Path | None = None,
         on_result_message: Callable[[Message], None] | None = None,
+        call_index: int | None = None,
     ) -> Generator[Message, None, None]:
-        """Executes a tool-use tag and returns the output."""
+        """Executes a tool-use tag and returns the output.
+
+        ``call_index`` (this call's position among the tool calls of its
+        assistant message) is recorded on the tool's own output as
+        ``metadata["tool_call"]``, not on hook messages, so UIs can show
+        results under their call (see execute_msg).
+        """
         # noreorder
         from ..hooks import HookType, trigger_hook  # fmt: skip
         from ..telemetry import record_tool_call, trace_function  # fmt: skip
         from . import get_tool  # fmt: skip
 
+        def own(msg: Message) -> Message:
+            """Mark a message as this call's output (not a hook's)."""
+            if call_index is None:
+                return msg
+            return msg.replace(
+                metadata={**(msg.metadata or {}), "tool_call": call_index}
+            )
+
         @trace_function(name=f"tool.{self.tool}", attributes={"tool_name": self.tool})
         def _execute_tool():
             tool = get_tool(self.tool)
             if tool and tool.execute:
+                import time
+
+                # Pre-hooks and result callbacks can fail before the tool starts.
+                start_time = time.time()
                 result_msgs: list[Message] = []
+                execution_completed = False
                 try:
+                    from ..hooks._policy_block import TOOL_DENIAL_PREFIX  # fmt: skip
                     from ..hooks.types import ToolExecutePreData  # fmt: skip
 
                     # Trigger pre-execution hooks (tool.execute.pre)
@@ -877,27 +1150,74 @@ class ToolUse:
                     ):
                         yield from pre_hook_msgs
 
-                    # Play tool sound if enabled
-                    from ..util.sound import get_tool_sound_for_tool, play_tool_sound
+                    # A pre-hook that denied the call stops it here, before any
+                    # tool-specific confirmation or execution. Denials are
+                    # reported to the model as the call's result.
+                    if pre_data.denied:
+                        denial = own(
+                            Message(
+                                "system",
+                                TOOL_DENIAL_PREFIX + "; ".join(pre_data.denials),
+                                call_id=self.call_id,
+                                metadata={"tool": self.tool, "tool_status": "denied"},
+                            )
+                        )
+                        if on_result_message:
+                            on_result_message(denial)
+                        yield denial
+                        return
 
-                    if sound_type := get_tool_sound_for_tool(self.tool):
-                        play_tool_sound(sound_type)
+                    missing = (
+                        missing_required(tool.parameters, self.kwargs)
+                        if self.kwargs is not None and self.content is None
+                        else []
+                    )
+                    if missing:
+                        error = own(
+                            Message(
+                                "system",
+                                missing_required_error(
+                                    self.tool, missing, self.kwargs or {}
+                                ),
+                                call_id=self.call_id,
+                                metadata={"tool": self.tool, "tool_status": "failed"},
+                            )
+                        )
+                        if on_result_message:
+                            on_result_message(error)
+                        record_tool_call(
+                            self.tool,
+                            duration=0.0,
+                            success=False,
+                            error_type="MissingArgument",
+                            error_message=f"missing {', '.join(p.name for p in missing)}",
+                            tool_format=self._format,
+                        )
+                        yield error
+                        return
+
+                    # IPython resolves the owning tool of registered helpers
+                    # when it parses the cell for confirmation.
+                    if tool.name != "ipython":
+                        from ..util.sound import play_tool_start
+
+                        play_tool_start(tool.name)
 
                     # Measure tool execution time
-                    import time
-
                     start_time = time.time()
 
                     # Set context var so tools can access current ToolUse
                     # via get_current_tool_use() or implicitly in get_confirmation()
                     token = _current_tool_use.set(self)
                     try:
-                        ex = tool.execute(
-                            self.content,
-                            self.args,
-                            self.kwargs,
+                        with LogManager.preserve_current():
+                            ex = tool.execute(self.content, self.args, self.kwargs)
+                            tool_owner = LogManager.get_current_log()
+                        generator_result = (
+                            preserve_generator_owner(ex, tool_owner)
+                            if isinstance(ex, Generator)
+                            else None
                         )
-                        generator_result = ex if isinstance(ex, Generator) else None
                         single_result = (
                             None
                             if generator_result is not None
@@ -935,12 +1255,14 @@ class ToolUse:
                                             dict(msg.metadata) if msg.metadata else {}
                                         )
                                         metadata["tool"] = self.tool
-                                        yield msg.replace(
-                                            call_id=self.call_id,
-                                            metadata=metadata,
+                                        yield own(
+                                            msg.replace(
+                                                call_id=self.call_id,
+                                                metadata=metadata,
+                                            )
                                         )
                                     else:
-                                        yield msg
+                                        yield own(msg)
                                 if _ki is not None:
                                     raise _ki
                             else:
@@ -951,7 +1273,7 @@ class ToolUse:
                                     result_msgs.append(msg)
                                     if on_result_message:
                                         on_result_message(msg)
-                                    yield msg
+                                    yield own(msg)
                         elif single_result is not None:
                             result_msgs = [single_result]
                             if on_result_message:
@@ -963,14 +1285,18 @@ class ToolUse:
                                     else {}
                                 )
                                 metadata["tool"] = self.tool
-                                yield single_result.replace(
-                                    call_id=self.call_id,
-                                    metadata=metadata,
+                                yield own(
+                                    single_result.replace(
+                                        call_id=self.call_id,
+                                        metadata=metadata,
+                                    )
                                 )
                             else:
-                                yield single_result
+                                yield own(single_result)
                     finally:
                         _current_tool_use.reset(token)
+
+                    execution_completed = True
 
                     # Calculate duration
                     duration = time.time() - start_time
@@ -1021,22 +1347,65 @@ class ToolUse:
                     # Only attribute the error to this call_id if no real result
                     # was already emitted — a post-hook exception after yielding a
                     # result would create a duplicate function_call_output entry.
-                    yield Message(
+                    # Output is not proof of completion: a streaming tool may
+                    # yield progress before raising. Only errors after execution
+                    # finished (e.g. a post-hook) leave its status unchanged.
+                    failed = not execution_completed
+                    error_msg = Message(
                         "system",
                         f"Error executing tool '{self.tool}': {e}",
                         call_id=self.call_id if not result_msgs else None,
-                        metadata={"tool": self.tool},
+                        metadata=(
+                            {"tool": self.tool, "tool_status": "failed"}
+                            if failed
+                            else {"tool": self.tool}
+                        ),
                     )
+                    if failed and on_result_message:
+                        try:
+                            on_result_message(error_msg)
+                        except Exception as cb_err:
+                            logger.warning(
+                                "on_result_message failed for tool error: %s", cb_err
+                            )
+                    yield own(error_msg)
             else:
                 logger.warning(f"Tool '{self.tool}' is not available for execution.")
                 if self.call_id is not None:
-                    yield Message(
-                        "system",
-                        f"Tool '{self.tool}' is not available for execution.",
-                        call_id=self.call_id,
+                    yield own(
+                        Message(
+                            "system",
+                            f"Tool '{self.tool}' is not available for execution.",
+                            call_id=self.call_id,
+                        )
                     )
 
-        yield from _execute_tool()
+        from ..logmanager import LogManager, _current_log_var
+
+        def preserve_generator_owner(
+            generator: Generator[Message, None, None], owner: LogManager | None
+        ) -> Generator[Message, None, None]:
+            # Preserve only conversation ownership: tools intentionally update
+            # other context state (shell sessions, enabled tools, etc.).
+            try:
+                while True:
+                    with LogManager.preserve_current():
+                        _current_log_var.set(owner)
+                        try:
+                            msg = next(generator)
+                        except StopIteration:
+                            return
+                        finally:
+                            owner = LogManager.get_current_log()
+                    yield msg
+            finally:
+                with LogManager.preserve_current():
+                    _current_log_var.set(owner)
+                    generator.close()
+
+        yield from preserve_generator_owner(
+            _execute_tool(), LogManager.get_current_log()
+        )
 
     @property
     def is_runnable(self) -> bool:
@@ -1045,6 +1414,25 @@ class ToolUse:
 
         tool = get_tool(self.tool)
         return bool(tool.execute) if tool else False
+
+    @property
+    def preview_content(self) -> str | None:
+        """What to show when asking to confirm this call.
+
+        Tool-format calls (``@ipython(id): {...}``) carry their arguments in
+        ``kwargs`` and have no ``content``: show what the tool will run
+        (``command`` before ``code``, as shell/tmux run ``command``), else
+        all arguments. Non-string values fall through to the full dump.
+        """
+        if self.content:
+            return self.content
+        if not self.kwargs:
+            return None
+        for key in ("command", "code", "content"):
+            value = self.kwargs.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return json.dumps(self.kwargs, indent=2, default=str)
 
     @classmethod
     def _from_codeblock(cls, codeblock: Codeblock) -> ToolUse | None:
@@ -1093,13 +1481,19 @@ class ToolUse:
             tool_format_override: Optional tool format override
             streaming: If True, requires blank line after code blocks for completion
         """
-        # Use override if provided, otherwise use global tool_format
-        active_format = tool_format_override or tool_format
+        # Use override if provided, otherwise the current context's format
+        active_format = tool_format_override or get_tool_format()
 
         # collect all tool uses
         tool_uses: list[ToolUse] = []
         if active_format == "xml":
             tool_uses = list(cls._iter_from_xml(content))
+            # XML start offsets can repeat for the same tag. Keep an explicit
+            # occurrence so identical calls remain distinguishable on resume.
+            tool_uses = [
+                dataclasses.replace(call, _occurrence=index)
+                for index, call in enumerate(tool_uses)
+            ]
         if active_format in ("markdown", "tool"):
             # Always try markdown parsing: "tool" format also needs to parse
             # markdown blocks for /impersonate content and user-provided tool calls
@@ -1108,7 +1502,8 @@ class ToolUse:
         # return them in the order they appear
         # sort by position; tools with unknown position (None) go last
         tool_uses.sort(key=lambda x: x.start if x.start is not None else len(content))
-        yield from tool_uses
+        for call in tool_uses:
+            yield dataclasses.replace(call, _source_content=content)
 
         # don't continue unless tool format (or override allows it)
         if active_format != "tool":
@@ -1133,7 +1528,9 @@ class ToolUse:
             if block_end is not None:
                 search_from = block_end
                 continue
-            tool_name = match.group(1)
+            from .native_names import canonical_tool_name
+
+            tool_name = canonical_tool_name(match.group(1))
             call_id = match.group(2)
             json_start = match.start(3)
             json_end = find_json_end(content, json_start)
@@ -1155,6 +1552,7 @@ class ToolUse:
                     call_id=call_id,
                     start=match.start(),
                     _format="tool",
+                    _source_content=content,
                 )
             except json.JSONDecodeError:
                 logger.debug(f"Failed to parse JSON: {json_str}")
@@ -1174,6 +1572,10 @@ class ToolUse:
           print("Hello, world!")
           ```
         """
+        # No codeblock without two fences, i.e. six backticks (reasoning
+        # stripping only deletes text): skip the fence scans for such replies.
+        if content.count("`") < 6:
+            return
         for codeblock in Codeblock.iter_from_markdown(content, streaming=streaming):
             if tool_use := cls._from_codeblock(codeblock):
                 yield tool_use
@@ -1211,6 +1613,15 @@ class ToolUse:
         else:
             yield from cls._iter_from_xml_etree(content)
 
+    @staticmethod
+    def _find_tag(content: str, tag: str, after: int) -> int | None:
+        """Where the next ``<tag`` begins, so that repeated calls keep their order.
+
+        HTMLParser lowercases tag names, so the case is ignored.
+        """
+        found = re.compile(re.escape(f"<{tag}"), re.IGNORECASE).search(content, after)
+        return found.start() if found else None
+
     @classmethod
     def _iter_from_xml_lxml(cls, content: str) -> Generator[ToolUse, None, None]:
         """lxml-based XML parser: lenient HTML parsing + XPath."""
@@ -1226,7 +1637,9 @@ class ToolUse:
                 return fc.xpath(".//invoke")
 
             # Handle gptme format: <tool-use><toolname>...</toolname></tool-use>
+            after = 0
             for tooluse in tool_use_nodes:
+                after = cls._find_tag(content, "tool-use", after) or after
                 for child in tooluse:
                     tool_name = child.tag
                     args = list(child.attrib.values())
@@ -1234,23 +1647,26 @@ class ToolUse:
                     # (handles <, > in code and angle-bracket tokens like <filename>)
                     tool_content = "".join(child.itertext()).strip()
 
-                    # Find the start position of the tool in the original content
-                    # HTMLParser lowercases tag names, so try case-insensitive
-                    start_pos = content.find(f"<{tool_name}")
-                    if start_pos == -1:
-                        start_pos = content.lower().find(f"<{tool_name.lower()}")
+                    start_pos = cls._find_tag(content, tool_name, after)
+                    if start_pos is not None:
+                        after = start_pos + 1
 
                     yield ToolUse(
                         tool_name,
                         args,
                         tool_content,
-                        start=start_pos if start_pos >= 0 else None,
+                        start=start_pos,
                         _format="xml",
                     )
 
             # Handle Haiku format: <function_calls><invoke name="toolname">...</invoke></function_calls>
+            after = 0
             for function_calls in function_call_nodes:
                 for invoke in _invoke_nodes(function_calls):
+                    # Before the name check: a skipped invoke has a tag too.
+                    start_pos = cls._find_tag(content, "invoke", after)
+                    if start_pos is not None:
+                        after = start_pos + 1
                     # Get tool name from 'name' attribute
                     tool_name = invoke.get("name")
                     if not tool_name:
@@ -1262,14 +1678,11 @@ class ToolUse:
                     # (handles <, > in code and angle-bracket tokens like <filename>)
                     tool_content = "".join(invoke.itertext()).strip()
 
-                    # Find the start position of the invoke in the original content
-                    start_pos = content.find(f'<invoke name="{tool_name}"')
-
                     yield ToolUse(
                         tool_name,
                         args,
                         tool_content,
-                        start=start_pos if start_pos >= 0 else None,
+                        start=start_pos,
                         _format="xml",
                     )
         except _XML_PARSE_ERRORS as e:
@@ -1287,35 +1700,42 @@ class ToolUse:
             tree = _ElementTree.fromstring(f"<root>{content}</root>")
 
             # Handle gptme format: <tool-use><toolname>...</toolname></tool-use>
+            after = 0
             for tooluse in tree.findall(".//tool-use"):
+                after = cls._find_tag(content, "tool-use", after) or after
                 for child in tooluse:
                     tool_name = child.tag
                     args = list(child.attrib.values())
                     tool_content = "".join(child.itertext()).strip()
-                    start_pos = content.find(f"<{tool_name}")
+                    start_pos = cls._find_tag(content, tool_name, after)
+                    if start_pos is not None:
+                        after = start_pos + 1
                     yield ToolUse(
                         tool_name,
                         args,
                         tool_content,
-                        start=start_pos if start_pos >= 0 else None,
+                        start=start_pos,
                         _format="xml",
                     )
 
             # Handle Haiku format: <function_calls><invoke name="toolname">...</invoke></function_calls>
+            after = 0
             for function_calls in tree.findall(".//function_calls"):
                 for invoke in function_calls.findall(".//invoke"):
+                    start_pos = cls._find_tag(content, "invoke", after)
+                    if start_pos is not None:
+                        after = start_pos + 1
                     invoke_name = invoke.get("name")
                     if not invoke_name:
                         continue
                     tool_name = invoke_name
                     args = [v for k, v in invoke.attrib.items() if k != "name"]
                     tool_content = "".join(invoke.itertext()).strip()
-                    start_pos = content.find(f'<invoke name="{tool_name}"')
                     yield ToolUse(
                         tool_name,
                         args,
                         tool_content,
-                        start=start_pos if start_pos >= 0 else None,
+                        start=start_pos,
                         _format="xml",
                     )
         except _ElementTree.ParseError as e:
@@ -1333,7 +1753,9 @@ class ToolUse:
     def _to_markdown(self) -> str:
         assert self.args is not None
         args = " ".join(self.args)
-        return f"```{self.tool}{' ' if args else ''}{args}\n{self.content}\n```"
+        # Match _to_xml: a call without a body renders an empty block, not "None".
+        content = self.content or ""
+        return f"```{self.tool}{' ' if args else ''}{args}\n{content}\n```"
 
     def _to_xml(self) -> str:
         """Converts ToolUse to XML with proper escaping."""
@@ -1341,6 +1763,24 @@ class ToolUse:
         wrapper_tag = "tool-use"
         # Use quoteattr for args attribute to handle quotes and special chars safely
         args = " ".join(self.args)
+        if self.tool == "memory" and self._format != "xml" and self.args:
+            from .memory import _is_memory_flag
+
+            if any(_is_memory_flag(a) for a in self.args) or (
+                len(self.args) == 1
+                and any(
+                    _is_memory_flag(tok.strip("\"'")) for tok in self.args[0].split()
+                )
+            ):
+                # Parsed XML already contains the complete quoted attribute.
+                # Quote only tokenized calls, not that attribute again on each
+                # round trip.
+                args = shlex.join(self.args)
+                if len(self.args) == 1 and _is_memory_flag(self.args[0]):
+                    # shlex.join leaves shell-safe flag-looking names unquoted.
+                    # Force a literal name marker so parsing can reject a bare
+                    # flag-only call without breaking legacy name round trips.
+                    args = "'" + self.args[0].replace("'", "'\"'\"'") + "'"
         args_str = "" if not args else f" args={quoteattr(args)}"
         # Use xml_escape for content to handle <, >, & characters
         escaped_content = xml_escape(self.content) if self.content else ""
@@ -1364,6 +1804,18 @@ class ToolUse:
             # match positional args with kwargs
             if tool := get_tool(self.tool):
                 args = list(self.args) if self.args else []
+                if self.tool == "memory":
+                    from .memory import _parse_memory_call
+
+                    name, content, scope, type_, _ = _parse_memory_call(
+                        self.content, args, None, self._format == "xml"
+                    )
+                    params = {"name": name, "content": content}
+                    if scope is not None:
+                        params["scope"] = scope
+                    if type_ is not None:
+                        params["type"] = type_
+                    return params
                 # Only append content as a positional parameter if the next
                 # parameter slot is *required*. This prevents display-only
                 # content from leaking into optional parameters (e.g. read's
@@ -1410,6 +1862,33 @@ def get_path(
     return Path(fn).expanduser()
 
 
+def read_text_lf(path: Path) -> str:
+    """Read UTF-8 text with ``"\\r\\n"`` normalized to ``"\\n"``.
+
+    Unlike universal-newline mode, a lone ``"\\r"`` inside a line (e.g. a
+    progress-bar string literal) is preserved, so an edit elsewhere in the file
+    cannot turn it into a line break. Pair with ``newline=file_newline(path)``
+    on write.
+    """
+    return path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+
+
+def file_newline(path: Path) -> str:
+    """Return the dominant line ending of an existing file: ``"\\r\\n"`` or ``"\\n"``.
+
+    Edit tools read files in universal-newline mode (so edits match on ``"\\n"``)
+    and should write back with ``newline=file_newline(path)`` so that CRLF files
+    aren't rewritten as LF (and LF files aren't rewritten as CRLF on Windows).
+    """
+    return detect_newline(path.read_bytes())
+
+
+def detect_newline(data: bytes) -> str:
+    """Return the dominant line ending from already-inspected file bytes."""
+    crlf = data.count(b"\r\n")
+    return "\r\n" if crlf and crlf >= data.count(b"\n") - crlf else "\n"
+
+
 def load_from_file(path: Path) -> list[ToolSpec]:
     """Import a tool from a Python file and return discovered ToolSpec instances.
 
@@ -1421,7 +1900,10 @@ def load_from_file(path: Path) -> list[ToolSpec]:
         - Resolved path is used to prevent symlink attacks
     """
     # Validate path before import
-    resolved_path = path.resolve()
+    try:
+        resolved_path = path.resolve()
+    except (OSError, RuntimeError) as err:
+        raise ValueError(f"Cannot resolve tool file {path}: {err}") from err
     if not resolved_path.exists():
         raise ValueError(f"Tool file does not exist: {path}")
     if not resolved_path.is_file():
@@ -1437,7 +1919,19 @@ def load_from_file(path: Path) -> list[ToolSpec]:
     if spec is None or spec.loader is None:
         raise ValueError(f"Could not load spec for tool file: {path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as err:
+        # The user's own file is broken: say where, without gptme's stack.
+        lines = [
+            frame.lineno
+            for frame in traceback.extract_tb(err.__traceback__)
+            if frame.filename == str(resolved_path)
+        ]
+        where = f" (line {lines[-1]})" if lines else ""
+        raise ValueError(
+            f"Could not load tool file {path}: {type(err).__name__}: {err}{where}"
+        ) from err
 
     # Discover ToolSpec instances in the imported module
     tools = list(_iter_tool_specs(module))
@@ -1449,3 +1943,22 @@ def load_from_file(path: Path) -> list[ToolSpec]:
         logger.warning("No ToolSpec instances found in %s", path)
 
     return tools
+
+
+def unanswered_call_ids(messages: Sequence[Message]) -> list[str]:
+    """Native tool calls of the latest assistant turn that have no result yet."""
+    last = next(
+        (i for i in range(len(messages) - 1, -1, -1) if messages[i].role != "system"),
+        None,
+    )
+    if last is None or messages[last].role != "assistant":
+        return []
+    done = {m.call_id for m in messages[last + 1 :] if m.call_id}
+    return [
+        tooluse.call_id
+        for tooluse in ToolUse.iter_from_content(
+            messages[last].content,
+            (messages[last].metadata or {}).get("tool_format"),
+        )
+        if tooluse.call_id and tooluse.call_id not in done
+    ]

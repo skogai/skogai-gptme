@@ -161,6 +161,14 @@ def snapshot_update(request):
     return request.config.getoption("--snapshot-update", default=False)
 
 
+@pytest.fixture(autouse=True)
+def no_default_model(monkeypatch):
+    """Keep snapshots independent of the local model and name config."""
+    monkeypatch.setattr("gptme.tui.app.get_default_model", lambda: None)
+    monkeypatch.setattr("gptme.tui.app._role_label", lambda role: role.capitalize())
+    monkeypatch.setattr("gptme.tui.app.configured_role_color", lambda role: None)
+
+
 # ── tests ─────────────────────────────────────────────────────────────────────
 
 
@@ -237,6 +245,7 @@ async def test_stream_state_snapshot(tmp_path, snapshot_update):
     async with app.run_test(size=TERM_SIZE) as pilot:
         await pilot.pause()
         app._begin_stream()
+        await app.wait_rendered()
         await pilot.pause()
         svg = app.export_screenshot()
     _snapshot_check("tui_stream", svg, update=snapshot_update)

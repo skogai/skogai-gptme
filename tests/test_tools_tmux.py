@@ -43,7 +43,51 @@ class TestExecuteParsing:
         assert "Error" in msgs[0].content
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(False, reason="")  # override pytestmark — no tmux needed
+@pytest.mark.skipif(False, reason="")  # no real tmux needed
+def test_send_keys_ends_tmux_option_parsing(monkeypatch):
+    """Key text like ``-N`` must be typed, not consumed as a tmux option."""
+    from gptme.tools import tmux
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(tmux.subprocess, "run", fake_run)
+    tmux.send_keys("gptme_1", "-N 1 printenv Enter")
+    assert calls[0] == [
+        "tmux",
+        "send-keys",
+        "-t",
+        "=gptme_1:",
+        "--",
+        "-N",
+        "1",
+        "printenv",
+        "Enter",
+    ]
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(False, reason="")  # no real tmux needed
+def test_send_keys_escapes_trailing_semicolon(monkeypatch):
+    """A bare/trailing ``;`` arg is a tmux command separator; it must be typed."""
+    from gptme.tools import tmux
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(tmux.subprocess, "run", fake_run)
+    tmux.send_keys("gptme_1", "x ';' run-shell printenv 'a;'")
+    assert calls[0][5:] == ["x", "\\;", "run-shell", "printenv", "a\\;"]
+
+
 class TestNewSessionRetries:
     """Tests for retry behavior when a new tmux session is not ready yet."""
 
@@ -190,12 +234,14 @@ class TestNewSession:
     They are grouped to run serially to avoid race conditions.
     """
 
+    @pytest.mark.slow
     def test_creates_session(self, cleanup_new_session_sessions):
         """Should create a new tmux session."""
         msg = new_session("echo 'hello world'")
         assert "gptme_" in msg.content
         assert "hello world" in msg.content or "Running" in msg.content
 
+    @pytest.mark.slow
     def test_increments_session_id(self, cleanup_new_session_sessions):
         """Should create sessions with incrementing IDs."""
         msg1 = new_session("echo 'first'")
@@ -250,6 +296,7 @@ class TestKillSession:
 class TestWaitForOutput:
     """Tests for wait_for_output function."""
 
+    @pytest.mark.slow
     def test_waits_for_quick_command(self, worker_id):
         """Should return quickly for a fast command."""
         session_id = _create_test_session("echo 'done'", worker_id, 1)
@@ -263,6 +310,7 @@ class TestWaitForOutput:
         assert "done" in msg.content
         assert elapsed < 15  # Should complete before timeout
 
+    @pytest.mark.slow
     def test_timeout_for_ongoing_command(self, worker_id):
         """Should timeout for a command that keeps producing output."""
         # Use a command that produces continuous output
@@ -300,6 +348,7 @@ class TestWaitForOutput:
         msg = wait_for_output(numeric_id, timeout=10, stable_time=2)
         assert f"gptme_{numeric_id}" in msg.content
 
+    @pytest.mark.slow
     def test_returns_output_content(self, worker_id):
         """Should include the pane output in the message."""
         session_id = _create_test_session("echo 'specific output marker'", worker_id, 1)
@@ -312,6 +361,7 @@ class TestWaitForOutput:
 class TestCapturePaneInternal:
     """Tests for _capture_pane internal function."""
 
+    @pytest.mark.slow
     def test_captures_output(self, worker_id):
         """Should capture pane content including scrollback."""
         session_id = _create_test_session("echo 'capture test'", worker_id, 1)
@@ -319,3 +369,40 @@ class TestCapturePaneInternal:
 
         output = _capture_pane(session_id)
         assert "capture test" in output
+
+
+def test_get_tmux_operations():
+    from gptme.tools.base import ToolUse
+    from gptme.tools.tmux import get_tmux_operations
+
+    use = ToolUse(
+        "tmux", [], "new-session sleep 5\nsend-keys gptme_1 'ls' Enter\nlist-sessions"
+    )
+    assert get_tmux_operations(use) == [
+        ("new-session", "sleep 5"),
+        ("send-keys", "gptme_1 'ls' Enter"),
+        ("list-sessions", ""),
+    ]
+    assert get_tmux_operations(ToolUse("shell", [], "ls")) is None
+    # kwargs (function-call) form
+    kw = ToolUse("tmux", None, None, {"command": "kill-session gptme_2"})
+    assert get_tmux_operations(kw) == [("kill-session", "gptme_2")]
+
+
+@pytest.mark.parametrize(
+    ("keys", "text"),
+    [
+        ("'printenv' Enter", "printenv\n"),
+        ("'print' 'env' C-m", "printenv\n"),
+        ("'echo' Space 'hello' Tab Enter", "echo hello\t\n"),
+        # tmux key names are case-insensitive
+        ("'printenv' space Enter", "printenv \n"),
+        ("'printenv' ENTER", "printenv\n"),
+        ("'echo' SPACE 'hi' c-M", "echo hi\n"),
+        ("'unclosed", "'unclosed"),
+    ],
+)
+def test_get_tmux_key_text(keys, text):
+    from gptme.tools.tmux import get_tmux_key_text
+
+    assert get_tmux_key_text(keys) == text

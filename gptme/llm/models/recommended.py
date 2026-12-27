@@ -19,38 +19,41 @@ from .types import PROVIDERS, Provider
 # on that provider today. Providers without an entry (azure, nvidia, local,
 # ...) require an explicit model name.
 RECOMMENDED_MODELS: dict[str, str] = {
-    "anthropic": "claude-sonnet-4-6",
+    "anthropic": "claude-sonnet-5-5",
     "openai": "gpt-5.6-sol",
     # GPT-6 Astra is flat-rate on ChatGPT Plus/Pro via Codex OAuth, so the
     # subscription default can be the frontier model without a cost tradeoff.
     "openai-subscription": "gpt-6-astra",
-    # Unpinned so OpenRouter can route across the ~28 third-party hosts that
-    # satisfy gptme's default ``OPENROUTER_DATA_COLLECTION=deny`` policy;
-    # availability beats speed for a default. The official ``@deepseek``
-    # endpoint for this id was removed on 2026-09-10, and the newer
-    # ``deepseek/deepseek-v4.1-flash`` is only served by the official
-    # endpoint, which OpenRouter flags as training on prompts (so a deny
-    # policy finds no endpoint). v4.1-flash becomes the default once a
-    # no-train host serves it (recheck task in Bob's brain repo, 2026-09-17).
-    # See docs/evals.rst "Choosing an OpenRouter provider".
-    "openrouter": "deepseek/deepseek-v4-flash-0731",
-    "gemini": "gemini-3.1-pro-preview",
+    # Unpinned so OpenRouter can route across the 29 third-party hosts that
+    # satisfy gptme's default ``OPENROUTER_DATA_COLLECTION=deny`` *request*
+    # preference. Verified 2026-09-28: every listed endpoint reports
+    # ``data_collection: null``. Null is deny-compatible — OpenRouter's deny
+    # filter only excludes hosts that explicitly allow collection. The
+    # ``@deepseek`` endpoint for v4-flash-0731 was removed 2026-09-10; v4.1-
+    # flash became the default once those hosts appeared (recheck done
+    # 2026-09-17). See docs/providers-supported.rst "Choosing a subprovider".
+    "openrouter": "deepseek/deepseek-v4.1-flash",
+    "gemini": "gemini-4-hydrogen",
     "xai": "grok-4.6",
     "grok-subscription": "grok-4.6",
-    "gptme": "claude-sonnet-4-6",
-    "deepseek": "deepseek-v4-flash",
-    "groq": "llama-3.3-70b-versatile",
+    # Billing verified 2026-10-26: production messages v141 charges $2/$10 per
+    # million tokens for this path. Smoke test (streaming + tool call) passed.
+    "gptme": "openrouter/anthropic/claude-sonnet-5.5",
+    "deepseek": "deepseek-flash",
+    "opencode-go": "deepseek-v4.1-flash",
+    "groq": "openai/gpt-oss-120b",
+    "moonshot": "kimi-k3.1-pro",
 }
 
 # Cheaper/faster model per provider used for summaries, titles, and other
 # side tasks. Providers without an entry use the main model.
 SUMMARY_MODELS: dict[str, str] = {
-    "anthropic": "claude-haiku-4-5",
-    "openai": "gpt-5-mini",
-    "openrouter": "deepseek/deepseek-v4-flash-0731",
-    "gemini": "gemini-2.5-flash",
-    "deepseek": "deepseek-v4-flash",
-    "xai": "grok-4-1-fast",
+    "anthropic": "claude-haiku-5-5",
+    "openai": "gpt-6-luna",
+    "openrouter": "deepseek/deepseek-v4.1-flash",
+    "gemini": "gemini-3.8-flash",
+    "deepseek": "deepseek-flash",
+    "xai": "grok-4.3",
 }
 
 RecommendedFormat = Literal["table", "rst", "markdown", "json"]

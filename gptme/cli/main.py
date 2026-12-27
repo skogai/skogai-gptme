@@ -1,33 +1,48 @@
 from __future__ import annotations
 
 import atexit
+import gc
 import importlib
 import importlib.metadata as _ilm
-import json
 import logging
 import os
-import select
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
-import time
-import traceback
 from datetime import datetime, timezone
-from itertools import islice
+from difflib import get_close_matches
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import click
 from click.core import ParameterSource
 
-import gptme
-
 from ..constants import MULTIPROMPT_SEPARATOR
-from ..dirs import get_logs_dir
-from ..gears import parse_gear, resolve_gear
+from ..dirs import create_logs_dir, get_logs_dir
+from ..util.multiprompt import group_prompt_args as _group_prompt_args
+from ..util.multiprompt import parse_args_keeping_dash_text
+from ..util.stdio import reserve_json_stdout
+from .completion import complete_model, complete_prompt, complete_tools
+from .conversation_picker import pick_log
+from .fatal_error import EXIT_AUTH_ERROR as EXIT_AUTH_ERROR
+from .fatal_error import EXIT_MODEL_UNAVAIL as EXIT_MODEL_UNAVAIL
+from .fatal_error import EXIT_RATE_LIMIT as EXIT_RATE_LIMIT
+from .fatal_error import (
+    ReportLogsDirError,
+    _classify_fatal_error,
+    _format_fatal_error,
+    _log_fatal_error,
+    _write_terminal_error_to_log,
+)
+from .fatal_error import (
+    _is_conversation_lock_error as _is_conversation_lock_error,
+)
+from .named_resume import ensure_new_conversation, warn_named_resume
+from .persist_option import persist_option
+from .piped_input import read_stdin
 
 # NOTE: keep module-level imports of the wider gptme package out of this file.
 # Importing gptme.cli.main should stay cheap: `gptme --help`, `--version`, and
@@ -40,8 +55,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from types import FrameType
 
-    from ..logmanager import ConversationMeta
-    from ..prompts import ContextMode
+    from click.shell_completion import CompletionItem
+
+    from ..profiles import Profile
     from ..tools import ToolFormat
 
 logger = logging.getLogger(__name__)
@@ -87,29 +103,61 @@ def _discover_gptme_plugins() -> list[str]:
     return sorted(plugins)
 
 
-class _DynamicHelpCommand(click.Command):
+class _DynamicHelpCommand(ReportLogsDirError):
     """click.Command subclass that renders the dynamic parts of --help lazily.
 
     Computing the command list, tool availability, and recommended models
-    imports most of gptme, so it happens here — at --help render time — rather
-    than at module import time. Placeholders like ``{commands_help}`` in the
-    command/option help strings are substituted on first render. Also appends
-    discovered gptme-* plugin subcommands.
+    imports most of gptme, so it happens at --help render time, not at import
+    time: placeholders like ``{commands_help}`` in the help strings are
+    substituted on first render. Also appends gptme-* plugin subcommands.
     """
 
     _help_expanded = False
 
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Console-script/``python -m gptme`` path: this run owns the process.
+
+        Both call the command object, and in standalone mode it ends with
+        ``sys.exit``. CliRunner calls ``.main()`` instead; embedders may also
+        call this object with ``standalone_mode=False``. Neither owns GC.
+        """
+        global _owns_process_gc
+        previous_owner = _owns_process_gc
+        # Click also accepts standalone_mode as its fourth positional argument.
+        _owns_process_gc = (
+            args[3] if len(args) > 3 else kwargs.get("standalone_mode", True)
+        )
+        try:
+            return super().__call__(*args, **kwargs)
+        finally:
+            _owns_process_gc = previous_owner
+
+    def shell_complete(
+        self, ctx: click.Context, incomplete: str
+    ) -> list[CompletionItem]:
+        """Complete a dash token from gptme-util when the words dispatch to it."""
+        if incomplete.startswith("-"):
+            from .completion import complete_shortcut
+
+            delegated = complete_shortcut(ctx, incomplete)
+            if delegated is not None:
+                return delegated
+        return super().shell_complete(ctx, incomplete)
+
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
-        """Keep arguments after a mirrored utility command opaque to Click."""
+        return parse_args_keeping_dash_text(self, ctx, args, self._parse_args)
+
+    def _parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        """Reject unknown leading options; keep utility arguments opaque to Click."""
         # Build the set of option names that consume a following value token
         # (non-flag options).  These must be skipped over when scanning for
         # the first true positional so that option *values* are not mistaken
         # for subcommands (e.g. `--model gpt-4` must not yield 'gpt-4').
         value_opts: set[str] = set()
         known_opts: set[str] = set()  # all known option names (flags + value-takers)
-        for param in self.params:
+        for param in self.get_params(ctx):
             if isinstance(param, click.Option):
-                known_opts.update(param.opts)
+                known_opts.update(param.opts + param.secondary_opts)
                 if not param.is_flag and param.nargs != 0:
                     value_opts.update(param.opts)
 
@@ -137,11 +185,13 @@ class _DynamicHelpCommand(click.Command):
                     # Long option: --opt=val (inline) or --opt val (next token).
                     opt_name = a.split("=")[0]
                     if opt_name not in known_opts:
-                        # Unknown long option: with ignore_unknown_options=True,
-                        # Click treats it as a positional.  Mirror that here so
-                        # the scan doesn't skip past the real first positional.
-                        first_positional = a
-                        break
+                        raise click.NoSuchOption(
+                            opt_name,
+                            possibilities=get_close_matches(
+                                opt_name, sorted(known_opts)
+                            ),
+                            ctx=ctx,
+                        )
                     if "=" not in a and opt_name in value_opts:
                         skip_next = True
                     continue
@@ -153,12 +203,7 @@ class _DynamicHelpCommand(click.Command):
                 for idx, ch in enumerate(chars):
                     opt_name = f"-{ch}"
                     if opt_name not in known_opts:
-                        # With ignore_unknown_options=True, Click preserves an
-                        # unknown short option as a positional argument.  Stop
-                        # here rather than treating a later utility name as the
-                        # first positional (e.g. `-x chats list --help`).
-                        first_positional = a
-                        break
+                        raise click.NoSuchOption(opt_name, ctx=ctx)
                     if opt_name in value_opts:
                         # No characters after the option means its value is the
                         # next token.  Otherwise the remainder (including an '='
@@ -166,8 +211,6 @@ class _DynamicHelpCommand(click.Command):
                         if idx == len(chars) - 1:
                             skip_next = True
                         break
-                if first_positional is not None:
-                    break
                 continue
             first_positional = a
             break
@@ -175,9 +218,17 @@ class _DynamicHelpCommand(click.Command):
         if first_positional is not None:
             from .util import UTIL_SUBCOMMANDS
 
-            if first_positional in UTIL_SUBCOMMANDS:
-                # Otherwise eager or recognized top-level options such as --help
-                # are consumed before main() can forward them to gptme-util.
+            # Commands dispatched inline by main() — they handle args themselves
+            # even when a gptme-<cmd> binary of the same name is installed.
+            _inline_subcommands = frozenset({"search"})
+            if first_positional in UTIL_SUBCOMMANDS or (
+                first_positional not in _inline_subcommands
+                and shutil.which(f"gptme-{first_positional}")
+            ):
+                # Otherwise eager or recognized top-level options such as --help,
+                # --name or --model are consumed before main() can forward them
+                # to gptme-util or to the gptme-<cmd> plugin (e.g.
+                # `gptme service init --name ada` lost its --name).
                 ctx.allow_interspersed_args = False
         return super().parse_args(ctx, args)
 
@@ -257,13 +308,6 @@ def _validate_model_param(
 
 
 script_path = Path(os.path.realpath(__file__))
-_STDIN_PIPE_GRACE_PERIOD = 1.0
-
-# Sub-timeout used by the inner read loop in `_read_stdin` to disambiguate
-# "data ready" from "pipe fd is readable but write end is open and idle".
-# Tuned to 100ms — generous enough to bridge small producer gaps without
-# being so long that an idle pipe stalls the prompt for a noticeable beat.
-_STDIN_PIPE_INTER_CHUNK_TIMEOUT = 0.1
 
 
 class CommaSeparatedChoice(click.ParamType):
@@ -280,7 +324,12 @@ class CommaSeparatedChoice(click.ParamType):
         | None = None,
         lenient_prefixes: list[str] | None = None,
         metavar: str | None = None,
+        tool_allowlist_semantics: bool = False,
     ):
+        # Option-specific leniency for `--tools`: MCP names are accepted before
+        # discovery, and a managed child may defer unknown bare names. An
+        # explicit flag keeps this off every other option of the same type.
+        self.tool_allowlist_semantics = tool_allowlist_semantics
         # Choices may be a zero-arg callable, resolved on first use, so that
         # expensive sources (tool discovery) don't run at CLI definition time.
         self._choices_src = choices
@@ -322,6 +371,8 @@ class CommaSeparatedChoice(click.ParamType):
         # Click keeps the leading "=" for short options passed as `-x=value`.
         # Normalize that form so documented examples like `-t=-browser` work.
         value = value.removeprefix("=")
+        if ctx is not None and ctx.resilient_parsing:
+            return value
         parts = [v.strip() for v in value.split(",") if v.strip()]
         if not parts:
             self.fail("value cannot be empty.", param, ctx)
@@ -336,6 +387,18 @@ class CommaSeparatedChoice(click.ParamType):
             # Allow file paths (e.g. path/to/tool.py) to pass through
             if check.endswith(".py") or "/" in check or "\\" in check:
                 continue
+            # MCP tools are discovered only after configuration is loaded, so
+            # accept exact qualified names here, bare or additive
+            # (`+server.tool`). Additive syntax is not a widening path: a
+            # restricted subprocess child is only ever sent a replacement list.
+            from ..tools._allowlist import is_mcp_allowlist_entry
+
+            if (
+                self.tool_allowlist_semantics
+                and is_mcp_allowlist_entry(check)
+                and not any(c in check for c in "*?[")
+            ):
+                continue
             # Defer validation for lenient prefixes (e.g. "+tts" plugin tools)
             if matched_prefix in self.lenient_prefixes:
                 continue
@@ -345,12 +408,50 @@ class CommaSeparatedChoice(click.ParamType):
                 else set()
             )
             if check not in self._choice_set and check not in extra_choices:
+                # A managed subprocess child receives its allowlist from the
+                # parent, which cannot see this workspace's plugins or
+                # credentials (#5379). Defer unknown bare names to the child's
+                # own toolchain init, which skips tools it cannot find. Only
+                # the replacement list the parent sends is affected; an
+                # interactive `--tools` stays strict.
+                from ..tools._allowlist import tool_allowlist_deferral
+
+                if (
+                    matched_prefix is None
+                    and self.tool_allowlist_semantics
+                    and tool_allowlist_deferral()
+                ):
+                    continue
+                # Bare glob entries (`p*`, `?atch`, `[ps]ave`) are documented
+                # allowlist syntax, matched with fnmatchcase like
+                # TOOL_ALLOWLIST. Accept one that matches a known tool and
+                # reject one that matches nothing, so a typo still fails here.
+                if (
+                    matched_prefix is None
+                    and self.tool_allowlist_semantics
+                    and any(c in check for c in "*?[")
+                    and _glob_matches_tool(check, self._choice_set)
+                ):
+                    continue
                 self.fail(
                     f"invalid choice: {part}. (choose from {', '.join(self.choices)})",
                     param,
                     ctx,
                 )
         return value
+
+    def shell_complete(self, ctx, param, incomplete):
+        from click.shell_completion import CompletionItem
+
+        head, separator, tail = incomplete.rpartition(",")
+        prefix = next((p for p in self.allow_prefixes if tail.startswith(p)), "")
+        partial = tail[len(prefix) :]
+        choices = self._choice_set | self._extra_choices(prefix)
+        return [
+            CompletionItem((head + separator if separator else "") + prefix + choice)
+            for choice in sorted(choices)
+            if choice.startswith(partial)
+        ]
 
     def get_metavar(
         self, param: click.Parameter, ctx: click.Context | None = None
@@ -365,14 +466,20 @@ class WorkspacePath(click.ParamType):
 
     name = "DIRECTORY"
 
+    def shell_complete(self, ctx, param, incomplete):
+        from click.shell_completion import CompletionItem
+
+        return [CompletionItem(incomplete, type="dir")]
+
     def convert(self, value, param, ctx):
         if value == "@log":
             return value
         path = Path(value).expanduser()
-        if not path.exists():
+        # os.path, not Path: returns False on OSError (ENAMETOOLONG) instead of raising
+        if not os.path.exists(path):
             self.fail(f"directory '{value}' does not exist.", param, ctx)
-        if not path.is_dir():
-            self.fail(f"'{value}' is not a directory.", param, ctx)
+        if not os.path.isdir(path) or not os.access(path, os.R_OK | os.X_OK):
+            self.fail(f"'{value}' is not a readable directory.", param, ctx)
         return str(path.resolve())
 
 
@@ -380,6 +487,19 @@ class ConversationName(click.ParamType):
     """Click type for conversation names stored under the logs directory."""
 
     name = "TEXT"
+
+    def shell_complete(self, ctx, param, incomplete):
+        from click.shell_completion import CompletionItem
+
+        logs = get_logs_dir(create=False)
+        if not logs.is_dir():
+            return []
+        return [
+            CompletionItem(path.name)
+            for path in sorted(logs.iterdir())
+            if path.name.startswith(incomplete)
+            and (path / "conversation.jsonl").is_file()
+        ]
 
     def convert(self, value, param, ctx):
         if value == "random":
@@ -470,21 +590,18 @@ def _find_missing_explicit_local_path(prompts: list[str]) -> str | None:
     return None
 
 
-def _group_prompt_args(prompts: list[str] | tuple[str, ...]) -> list[str]:
-    """Group CLI prompt arguments on exact standalone separator arguments."""
-    if len(prompts) == 1:
-        return [prompts[0].strip()] if prompts[0].strip() else []
+def _glob_matches_tool(pattern: str, choices: set[str]) -> bool:
+    """Return True if a ``--tools`` glob matches a known tool name.
 
-    grouped: list[str] = []
-    current: list[str] = []
-    for prompt in prompts:
-        if prompt == MULTIPROMPT_SEPARATOR:
-            grouped.append("\n\n".join(current))
-            current = []
-        else:
-            current.append(prompt)
-    grouped.append("\n\n".join(current))
-    return [stripped for group in grouped if (stripped := group.strip())]
+    Presets and ``none`` are option values, not tools, so a glob that only
+    matches them selects nothing.
+    """
+    from fnmatch import fnmatchcase
+
+    from ..tools._allowlist import TOOL_PRESET_NAMES
+
+    non_tools = {"none", *TOOL_PRESET_NAMES}
+    return any(fnmatchcase(name, pattern) for name in choices - non_tools)
 
 
 def _known_tool_names() -> list[str]:
@@ -523,11 +640,11 @@ PROMPTS can be chained with the '{MULTIPROMPT_SEPARATOR}' separator.
 \b
 Examples:
   gptme "hello"                              Start a conversation
-  gptme "fix TODOs" main.py                  Include file or URL in context
-  gptme "review" github.com/org/repo/pull/1  Include a GitHub PR in context
+  gptme "fix TODOs" @main.py                 Include a file in context
+  gptme "review" https://github.com/org/repo/pull/1  Include a URL or GitHub PR
   gptme --tools none "what is 2+2"           No tools, just chat
   gptme -t read-only "summarize this repo"   Read files only; no writes or execution
-  gptme -t patch,save "fix typo" main.py     Only specific tools (comma-separated)
+  gptme -t patch,save "fix typo" @main.py    Only specific tools (comma-separated)
   gptme -t +subagent "plan a refactor"       Default tools + subagent
   gptme -t=-browser "summarize code"         Default tools minus browser
   gptme --context files "do task"             Skip context_cmd, keep project files
@@ -559,10 +676,76 @@ Utilities:
   gptme chats rename      Rename a conversation
   gptme models list       List available models
   gptme snapshot list     List workspace snapshots outside a session
-  gptme context index     Index project files for RAG
+  gptme context index DIR Index project files for RAG
   gptme llm generate      Direct LLM generation without chat
 
 Run 'gptme-util --help' for all utility commands."""
+
+
+def _resolve_resume_profile(persisted_name: str | None) -> Profile | None:
+    """Resolve the agent profile recorded with a conversation, if any.
+
+    Used when resuming without ``--agent-profile``: the profile is part of the
+    conversation's identity, so it is re-applied. A profile that is no longer
+    available (removed or renamed) logs a warning and resumes without one
+    rather than failing the resume.
+    """
+    if not persisted_name:
+        return None
+    from ..profiles import get_profile
+
+    profile = get_profile(persisted_name)
+    if profile is None:
+        logger.warning(
+            f"Persisted agent profile {persisted_name!r} is no longer available; "
+            "resuming without a profile"
+        )
+    return profile
+
+
+def _env_bin_dir() -> Path:
+    """Directory holding this interpreter's console scripts."""
+    return Path(sys.executable).parent
+
+
+def _same_env_executable(name: str) -> str | None:
+    """Resolve a gptme console script from this interpreter's environment first.
+
+    A PATH lookup can find a different install (e.g. ``~/.local/bin`` ahead of a
+    venv), so ``gptme chats ...`` would run another version's ``gptme-util``.
+    """
+    sibling = _env_bin_dir() / name
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    return shutil.which(name)
+
+
+# Scoped to a standalone call of the command object (console script, ``python
+# -m gptme``). CliRunner and embedders keep their own GC state.
+_owns_process_gc = False
+_startup_heap_frozen = False
+
+
+def _freeze_startup_heap(*, interactive: bool = False) -> None:
+    """Move the startup heap into the permanent generation before chatting.
+
+    Startup imports and initialization leave ~60k long-lived objects that every
+    later full collection rescans. Freezing them after a successful startup cut
+    ~100 ms from ``gptme -n`` wall time in an isolated A/B.
+    Collect first so cyclic garbage from startup (e.g. plugin initializers) is
+    freed instead of becoming uncollectable. No-op unless this process is the
+    non-interactive CLI entrypoint and GC is enabled. Interactive sessions keep
+    normal collection: their long-lived retention trade-off is not measured.
+    Never unfreezes: objects the interpreter or a caller already froze stay frozen.
+    """
+    global _startup_heap_frozen
+    if interactive or not _owns_process_gc or _startup_heap_frozen:
+        return
+    if not gc.isenabled():
+        return
+    _startup_heap_frozen = True
+    gc.collect()
+    gc.freeze()
 
 
 @click.command(
@@ -581,6 +764,7 @@ Run 'gptme-util --help' for all utility commands."""
     default=None,
     required=False,
     nargs=-1,
+    shell_complete=complete_prompt,
 )
 @click.option(
     "--name",
@@ -593,6 +777,7 @@ Run 'gptme-util --help' for all utility commands."""
     "--model",
     default=None,
     callback=_validate_model_param,
+    shell_complete=complete_model,
     help="Model to use, e.g. {model_examples}. If only provider given then a default is used.",
 )
 @click.option(
@@ -616,6 +801,7 @@ Run 'gptme-util --help' for all utility commands."""
     is_flag=True,
     help="Load the most recent conversation in this workspace. Use --name ID to select one.",
 )
+@click.option("--new", is_flag=True, help="Fail if the --name conversation exists.")
 @click.option(
     "-y",
     "--no-confirm",
@@ -623,17 +809,17 @@ Run 'gptme-util --help' for all utility commands."""
     help="Skip all confirmation prompts.",
 )
 @click.option(
-    "--gear",
-    type=click.IntRange(0, 4),
-    default=None,
-    help="Autonomy preset: 0=observe, 1=review, 2=plan, 3=execute, 4=integrate. Explicit --tools/--agent-profile/--no-confirm override preset parts.",
-)
-@click.option(
     "-n",
     "--non-interactive",
     "non_interactive",
     is_flag=True,
     help="Non-interactive mode. Implies --no-confirm.",
+)
+@click.option(
+    "--stop-on-answer",
+    is_flag=True,
+    allow_from_autoenv=False,
+    help="With -n, accept a final text answer without asking for a separate complete call.",
 )
 @click.option(
     "--output-format",
@@ -646,6 +832,11 @@ Run 'gptme-util --help' for all utility commands."""
     "--system",
     "prompt_system",
     default=None,
+    shell_complete=lambda ctx, param, incomplete: [
+        name
+        for name in ("full", "full-noexamples", "short")
+        if name.startswith(incomplete)
+    ],
     help="System prompt [full|full-noexamples|short|<custom>]. Defaults to 'full', or the value of `system` in gptme.toml [prompt] if set. 'full-noexamples' omits tool examples (~40% token reduction).",
 )
 @click.option(
@@ -654,6 +845,7 @@ Run 'gptme-util --help' for all utility commands."""
     "tool_allowlist",
     default=None,
     multiple=True,
+    shell_complete=complete_tools,
     type=CommaSeparatedChoice(
         # Accept all *known* tools, not just currently-available ones, so a tool
         # that exists but is temporarily unavailable (e.g. 'tts' when its server
@@ -671,6 +863,7 @@ Run 'gptme-util --help' for all utility commands."""
         # typos like '-shel' or 'hint:red-only' fail before tool loading.
         lenient_prefixes=["+"],
         metavar="TOOL",
+        tool_allowlist_semantics=True,
     ),
     help="Tools to allow. Comma-separated or repeated. Use '+tool' to add to defaults (e.g., '-t +subagent'). Use '-tool' to exclude from defaults (e.g., '-t=-browser'). Use 'none' to disable all tools. Supports .py file paths for custom tools (e.g., '-t path/to/tool.py'). See 'Available tools' above for the list.",
 )
@@ -716,13 +909,6 @@ Run 'gptme-util --help' for all utility commands."""
     help="Show verbose output.",
 )
 @click.option(
-    "--multi-tool/--no-multi-tool",
-    "multi_tool",
-    default=None,
-    hidden=True,
-    help="Allow multiple tool calls per LLM response (disables break-on-tooluse). Enables efficient API usage with sequential execution.",
-)
-@click.option(
     "--version",
     is_flag=True,
     help="Show version. With -v/--verbose, show full configuration info.",
@@ -737,6 +923,12 @@ Run 'gptme-util --help' for all utility commands."""
     "--profile",
     is_flag=True,
     help="Enable profiling and save results to gptme-profile-{timestamp}.prof",
+)
+@click.option(
+    "--context-budget",
+    type=float,
+    default=None,
+    help="Compaction threshold as a window fraction (0<x<=1) or absolute tokens (>1).",
 )
 @click.option(
     "--context",
@@ -757,31 +949,7 @@ Run 'gptme-util --help' for all utility commands."""
     "--no-workspace",
     "no_workspace",
     is_flag=True,
-    help="Skip all workspace context (prompt files and context_cmd). Tools and agent config are still included.",
-)
-@click.option(
-    "--architect",
-    "architect_enabled",
-    is_flag=True,
-    help="Enable architect/editor split mode: plan with strong model, execute with cheap model.",
-)
-@click.option(
-    "--architect-model",
-    "architect_model",
-    default=None,
-    help="Model to use for the architect (planning) turn. E.g. openai/o3, anthropic/claude-opus-4-7.",
-)
-@click.option(
-    "--editor-model",
-    "editor_model",
-    default=None,
-    help="Model to use for the editor (execution) turn. E.g. anthropic/claude-sonnet-4-5, openai/gpt-5-mini.",
-)
-@click.option(
-    "--auto-accept-architect",
-    "auto_accept_architect",
-    is_flag=True,
-    help="Skip user confirmation between architect and editor turns.",
+    help="Skip all workspace context (prompt files, context_cmd, and the dirty-tree diff). Tools and agent config are still included.",
 )
 @click.option(
     "--output-schema",
@@ -791,22 +959,13 @@ Run 'gptme-util --help' for all utility commands."""
     help="Schema for structured output in format 'module:ClassName'. The class should be a Pydantic BaseModel.",
 )
 @click.option(
-    "--injection-hygiene",
-    "injection_hygiene",
-    type=click.Choice(["off", "warn", "block"]),
+    "--allow-hosts",
+    "allow_hosts",
     default=None,
-    envvar="GPTME_INJECTION_HYGIENE",
-    help="Prompt injection hygiene for tool outputs: off (disabled), warn (flag suspicious content), block (redact HIGH-severity patterns). Overrides GPTME_INJECTION_HYGIENE env var.",
+    envvar="GPTME_ALLOW_HOSTS",
+    help="Comma-separated hostnames the agent may access via web tools (e.g. 'github.com,*.googleapis.com'). Default: unrestricted. An empty value blocks every host. Wildcard subdomains supported.",
 )
-@click.option(
-    "--manifest-dir",
-    "manifest_dir",
-    default=None,
-    type=click.Path(file_okay=False, path_type=Path),
-    envvar="GPTME_MANIFEST_DIR",
-    help="Write a JSON record before and after each tool call to this directory. "
-    "Records can be committed alongside session artifacts for tool-call-level attribution.",
-)
+@persist_option
 def main(
     ctx: click.Context,
     prompts: list[str],
@@ -814,7 +973,6 @@ def main(
     name: str,
     model: str | None,
     tool_allowlist: tuple[str, ...],
-    gear: int | None,
     agent_profile: str | None,
     tool_format: ToolFormat | None,
     prune_tool_output: bool | None,
@@ -822,30 +980,34 @@ def main(
     verbose: bool,
     no_confirm: bool,
     non_interactive: bool,
+    stop_on_answer: bool,
     output_format: str,
     show_hidden: bool,
     show_prompt_stats: bool,
     version: bool,
     version_json: bool,
     resume: bool,
+    new: bool,
     workspace: str | None,
     agent_path: str | None,
     profile: bool,
-    multi_tool: bool | None,
-    architect_enabled: bool,
-    architect_model: str | None,
-    editor_model: str | None,
-    auto_accept_architect: bool,
+    context_budget: float | None,
     context_include: tuple[str, ...],
     no_workspace: bool,
     output_schema: str | None,
-    injection_hygiene: str | None,
-    manifest_dir: Path | None,
+    allow_hosts: str | None,
 ):
     """Main entrypoint for the CLI."""
     show_version = version or version_json
     dispatch_suppressed = click.get_current_context().meta.get(
         "shortcut_dispatch_suppressed", False
+    )
+    # Only an explicit --stream/--no-stream overrides a resumed conversation's
+    # saved setting; the click default is indistinguishable from "not given".
+    explicit_stream = (
+        stream
+        if ctx.get_parameter_source("stream") is not click.core.ParameterSource.DEFAULT
+        else None
     )
 
     # Dispatch: `gptme search QUERY` → chats search (discoverability alias)
@@ -874,7 +1036,7 @@ def main(
         from .util import UTIL_SUBCOMMANDS  # cheap: just a sorted list constant
 
         if prompts[0] in UTIL_SUBCOMMANDS and not dispatch_suppressed:
-            if util_exec := shutil.which("gptme-util"):
+            if util_exec := _same_env_executable("gptme-util"):
                 env = {**os.environ, "GPTME_PARENT_PROG": "gptme"}
                 sys.exit(subprocess.call([util_exec, *prompts], env=env))
             else:
@@ -892,12 +1054,6 @@ def main(
         plugin = f"gptme-{prompts[0]}"
         if plugin_path := shutil.which(plugin):
             sys.exit(subprocess.call([plugin_path, *prompts[1:]]))
-
-    # Register manifest hooks early so they are in the registry before any tool call.
-    if manifest_dir is not None:
-        from ..hooks.manifest import register_manifest_hooks  # fmt: skip
-
-        register_manifest_hooks(manifest_dir)
 
     # Defense-in-depth: handle empty/whitespace names in case Click bypasses convert()
     # (observed to occur in some Click versions when --name "" is passed)
@@ -936,28 +1092,26 @@ def main(
             "--no-workspace strips all workspace context, so --context values would be silently ignored."
         )
 
-    # Apply gear defaults before explicit profile/tools/no-confirm flags.
-    selected_gear = parse_gear(gear)
-    if selected_gear is not None:
-        gear_resolution = resolve_gear(selected_gear)
-        if agent_profile is None and gear_resolution.profile_name:
-            agent_profile = gear_resolution.profile_name
-        if (
-            ctx.get_parameter_source("tool_allowlist") == ParameterSource.DEFAULT
-            and gear_resolution.tool_allowlist is not None
-        ):
-            tool_allowlist = gear_resolution.tool_allowlist
-        if (
-            ctx.get_parameter_source("no_confirm") == ParameterSource.DEFAULT
-            and gear_resolution.no_confirm
-        ):
-            no_confirm = True
-        logger.info(
-            "Using gear %s (%s): %s",
-            gear_resolution.gear,
-            gear_resolution.name,
-            gear_resolution.description,
-        )
+    # Click's auto_envvar_prefix also maps GPTME_CONTEXT_BUDGET onto this option.
+    # Keep that value in the environment layer rather than persisting it as a
+    # one-chat CLI override.
+    if ctx.get_parameter_source("context_budget") != ParameterSource.COMMANDLINE:
+        context_budget = None
+
+    # Same for GPTME_MODEL: as a CLI override it would replace the model saved
+    # with a resumed conversation. The config layer reads it below that model.
+    if ctx.get_parameter_source("model") != ParameterSource.COMMANDLINE:
+        model = None
+
+    # Same rule for --agent-profile: only a profile passed on the command line
+    # becomes the conversation's persisted identity. An ambient
+    # GPTME_AGENT_PROFILE still applies to this run, but must not be written
+    # into the chat config as a one-conversation override.
+    persisted_agent_profile = (
+        agent_profile
+        if ctx.get_parameter_source("agent_profile") == ParameterSource.COMMANDLINE
+        else None
+    )
 
     # Apply agent profile if specified
     selected_profile = None
@@ -982,18 +1136,6 @@ def main(
         ):
             tool_allowlist = tuple(selected_profile.tools)
 
-    # Handle multi-tool flag - controls break_on_tooluse
-    if multi_tool is not None:
-        # Only set GPTME_BREAK_ON_TOOLUSE - multi-tool mode allows multiple tool calls
-        # per LLM response but executes them sequentially (no thread-safety issues)
-        os.environ["GPTME_BREAK_ON_TOOLUSE"] = "0" if multi_tool else "1"
-
-    # Propagate --injection-hygiene to the env var read by the hook at call time.
-    # envvar= on the option means Click already reads GPTME_INJECTION_HYGIENE if set,
-    # so this only fires when the flag was explicitly passed on the command line.
-    if injection_hygiene is not None:
-        os.environ["GPTME_INJECTION_HYGIENE"] = injection_hygiene
-
     # Convert tool_allowlist from tuple to string or None
     # Use get_parameter_source to distinguish between default (None) and explicit empty list
 
@@ -1004,75 +1146,31 @@ def main(
     ):
         # Not provided by user, use None to indicate "use defaults"
         tool_allowlist_str = None
-    elif tool_allowlist and any(
-        t.strip().lower() == "none" for spec in tool_allowlist for t in spec.split(",")
-    ):
-        # --tools none: disable all tools
-        all_specs = [
-            t.strip() for spec in tool_allowlist for t in spec.split(",") if t.strip()
-        ]
-        non_none = [t for t in all_specs if t.lower() != "none"]
-        if non_none:
-            raise click.UsageError(
-                f"Cannot combine 'none' with other tools: {', '.join(non_none)}"
-            )
-        tool_allowlist_str = ""
     elif tool_allowlist:
-        # User provided tools - flatten any comma-separated values and join
-        tools_list: list[str] = []
-        for tool_spec in tool_allowlist:
-            # Each tool_spec might be comma-separated
-            tools_list.extend(t.strip() for t in tool_spec.split(",") if t.strip())
+        # Shared with TOOL_ALLOWLIST so both accept the same +tool/-tool/none syntax
+        from ..config.cli_setup import parse_tool_specs
 
-        # Check if any tool starts with '+' (additive syntax)
-        additive_mode = any(t.startswith("+") for t in tools_list)
-        # Check if any tool starts with '-' (exclusion syntax)
-        exclusion_mode = any(t.startswith("-") for t in tools_list)
-
-        if additive_mode and exclusion_mode:
-            raise click.UsageError(
-                "Cannot mix '+tool' (additive) and '-tool' (exclusion) syntax. "
-                "Use one or the other."
-            )
-
-        if additive_mode:
-            # Strip '+' prefix from all tools
-            additional_tools = [t.removeprefix("+") for t in tools_list]
-            # Filter out empty strings (e.g., from '+' alone)
-            additional_tools = [t for t in additional_tools if t]
-
-            if additional_tools:
-                # Prefix with '+' to signal additive mode to config layer
-                tool_allowlist_str = "+" + ",".join(additional_tools)
-            else:
-                # Just '+' means use defaults
-                tool_allowlist_str = None
-        elif exclusion_mode:
-            # Guard: bare tool names mixed with '-' exclusion tools is ambiguous
-            bare_tools = [t for t in tools_list if not t.startswith("-")]
-            if bare_tools:
-                raise click.UsageError(
-                    f"Cannot mix bare tool names ({', '.join(bare_tools)}) with '-tool' exclusion syntax. "
-                    "Prefix all tools with '-' to exclude them."
-                )
-            # Strip '-' prefix from all tools
-            excluded_tools = [t.removeprefix("-") for t in tools_list]
-            # Filter out empty strings
-            excluded_tools = [t for t in excluded_tools if t]
-
-            if excluded_tools:
-                # Prefix with '-' to signal exclusion mode to config layer
-                tool_allowlist_str = "-" + ",".join(excluded_tools)
-            else:
-                tool_allowlist_str = None
-        else:
-            # Normal mode - replace defaults with specified tools
-            tool_allowlist_str = ",".join(tools_list) if tools_list else None
+        try:
+            tool_allowlist_str = parse_tool_specs(tool_allowlist)
+        except ValueError as e:
+            raise click.UsageError(str(e)) from e
     else:
         # User explicitly provided empty list (e.g., no -t flags with multiple=True)
         tool_allowlist_str = None
 
     _validate_custom_tool_paths(tool_allowlist_str)
+
+    if not show_version:
+        try:
+            Path.cwd()
+        except FileNotFoundError as e:
+            raise click.UsageError(
+                "Current working directory no longer exists. "
+                "Change to an existing directory and retry."
+            ) from e
+
+    if output_format == "json" and not show_version:
+        click.get_current_context().with_resource(reserve_json_stdout(_owns_process_gc))
 
     if profile and not show_version:
         import cProfile
@@ -1127,12 +1225,17 @@ def main(
 
     # Everything below is an actual chat session: import the heavy parts of
     # gptme now, after the cheap early-exit paths (--help/--version/dispatch).
-    from ..chat import _log_token_usage, chat
+    from ..chat import chat
+    from ..commands.resume_prompt import (
+        ResumePromptArgs,
+        context_selection,
+        stamp_prompt_args,
+    )
     from ..config import ensure_workspace_dir, get_config, setup_config_from_cli
     from ..init import init_logging
     from ..llm import get_provider_from_model, is_custom_provider
-    from ..llm import reply as llm_reply
-    from ..llm.models import PROVIDERS, get_model
+    from ..llm.models import get_model
+    from ..logmanager.manager import UnreadableConversationError
     from ..message import Message
     from ..profiles import get_profile
     from ..prompts import (
@@ -1141,12 +1244,19 @@ def main(
         get_prompt,
         get_prompt_stats,
     )
+    from ..prompts.workspace import mark_no_workspace
     from ..telemetry import init_telemetry, shutdown_telemetry
     from ..tools import init_tools
+    from ..tools.mcp_adapter import close_mcp_clients
     from ..util.context import md_codeblock
-    from ..util.interrupt import handle_keyboard_interrupt, set_interruptible
-    from ..util.prompt import add_history
+    from ..util.interrupt import (
+        CliTermination,
+        handle_keyboard_interrupt,
+        set_interruptible,
+    )
     from ..util.tokens import len_tokens
+
+    ctx.call_on_close(close_mcp_clients)
 
     # init logging
     # Route log output through stdout (via shared Rich Console) when interactive
@@ -1166,7 +1276,7 @@ def main(
     piped_input = None
     if not sys.stdin.isatty():
         # fetch prompt from stdin
-        piped_input = _read_stdin()
+        piped_input = read_stdin()
         if piped_input:
             was_piped = True
 
@@ -1183,18 +1293,20 @@ def main(
                 interactive = False
                 no_confirm = True
                 auto_switched_noninteractive = True
-                # Reconfigure logging to stderr: the handler was set up before
-                # the auto-switch (when interactive was True, stderr=False), so
-                # it still points at stdout.  Re-init with stderr=True so that
-                # subsequent logger.info calls (e.g. from init_telemetry) don't
-                # contaminate JSON stdout.
+                # The handler set up before the auto-switch still points at stdout.
                 init_logging(verbose, stderr=True)
 
-    # add prompts to prompt-toolkit history
-    for prompt in prompts:
+    if stop_on_answer and interactive:
+        raise click.UsageError("--stop-on-answer requires --non-interactive (-n)")
+
+    # add prompts to prompt-toolkit history (only useful, and only safe: it
+    # creates a PromptSession that warns on non-TTY input, when interactive)
+    for prompt in prompts if interactive else []:
         if prompt and len(prompt) > 1000:
             # skip adding long prompts to history (slows down startup, unlikely to be useful)
             continue
+        from ..util.prompt import add_history
+
         add_history(prompt)
 
     if missing_path := _find_missing_explicit_local_path(prompts):
@@ -1226,7 +1338,11 @@ def main(
 
     # Split only when `-` is its own CLI argument. Splitting joined text on
     # "\n\n-" also matches Markdown list items and silently truncates turns.
-    prompts = _group_prompt_args(prompts)
+    raw_prompt_args = tuple(prompts)
+    early_prompt_workspace = (
+        Path(workspace) if workspace and workspace != "@log" else None
+    )
+    prompts = _group_prompt_args(prompts, early_prompt_workspace)
     # File paths in multiprompts are expanded at runtime by include_paths() in
     # _run_chat_loop (gptme/chat.py:194), not at parse time. Each prompt from the
     # queue goes through include_paths when popped, ensuring fresh content.
@@ -1263,21 +1379,16 @@ def main(
                     tool_allowlist=tool_allowlist_str,
                     tool_format=tool_format,
                     prune_tool_output=prune_tool_output,
-                    gear=selected_gear,
                     no_confirm=no_confirm or None,
-                    stream=stream,
+                    stream=explicit_stream,
                     interactive=interactive,
                     agent_path=Path(agent_path) if agent_path else None,
+                    context_budget=context_budget,
+                    discover_plugins=True,
                 )
             except ValueError as e:
                 raise click.UsageError(str(e)) from e
             assert config.chat and config.chat.tool_format
-            if selected_profile is None and config.chat.gear is not None:
-                gear_profile_name = resolve_gear(config.chat.gear).profile_name
-                selected_profile = (
-                    get_profile(gear_profile_name) if gear_profile_name else None
-                )
-
             # Resolve prompt type using project config if --system was not set
             effective_prompt_system = prompt_system
             if effective_prompt_system is None:
@@ -1291,17 +1402,8 @@ def main(
             except ValueError as e:
                 raise click.UsageError(str(e)) from e
 
-            stats_context_mode: ContextMode | None = (
-                "selective" if (context_include or no_workspace) else None
-            )
-            stats_context_include: list[str] | None = (
-                []
-                if no_workspace
-                else (
-                    [item for val in context_include for item in val.split(",")]
-                    if context_include
-                    else None
-                )
+            stats_context_mode, stats_context_include = context_selection(
+                context_include, no_workspace
             )
             stats = get_prompt_stats(
                 tools=tools,
@@ -1343,6 +1445,9 @@ def main(
 
     logdir_preexisting = True
 
+    if resume and new:
+        raise click.UsageError("--new cannot be combined with --resume.")
+
     if resume:
         if workspace == "@log":
             resume_workspace_filter: Path | None = None
@@ -1364,10 +1469,19 @@ def main(
         and sys.stdin.isatty()
     ):
         logdir = pick_log()
+        # the menu lists only conversations that have a file, even an empty one
+        logdir_preexisting = (logdir / "conversation.jsonl").exists()
     else:
-        logdir_preexisting = name != "random" and (get_logs_dir() / name).exists()
+        logdir_preexisting = ensure_new_conversation(get_logs_dir() / name, new=new)
         logdir = get_logdir(name)
         prompt_msgs = inject_stdin(prompt_msgs, piped_input)
+
+    if name == "random":
+        # Whatever ends a new conversation before anything is saved, such as
+        # Ctrl-C during startup or setup, leaves no directory behind.
+        ctx.call_on_close(
+            lambda: _cleanup_aborted_new_logdir(logdir, preexisting=logdir_preexisting)
+        )
 
     show_resume_hint_on_exit = False
 
@@ -1396,6 +1510,20 @@ def main(
     else:
         workspace_path = Path(workspace) if workspace else Path.cwd()
 
+    # Imported lazily: a module-level import of gptme.tools initializes the
+    # whole tools package even for --help/--version/external dispatch, which
+    # is startup-benchmarked.
+    from ..tools._url_safety import parse_allow_hosts
+
+    # "" is a deliberate empty allowlist (block all), None is unrestricted. click
+    # reports an empty GPTME_ALLOW_HOSTS as unset, so recover that case here.
+    if allow_hosts is None and os.environ.get("GPTME_ALLOW_HOSTS") == "":
+        allow_hosts = ""
+    try:
+        allow_hosts_list = parse_allow_hosts(allow_hosts)
+    except ValueError as e:  # e.g. a bare '*': a usage error, not a traceback
+        raise click.UsageError(str(e)) from e
+
     # Setup complete configuration from CLI arguments and workspace
     try:
         config = setup_config_from_cli(
@@ -1405,19 +1533,33 @@ def main(
             tool_allowlist=tool_allowlist_str,
             tool_format=tool_format,
             prune_tool_output=prune_tool_output,
-            gear=selected_gear,
             no_confirm=no_confirm or None,
-            stream=stream,
+            stream=explicit_stream,
             interactive=interactive,
             agent_path=Path(agent_path) if agent_path else None,
+            allow_hosts=allow_hosts_list,
+            context_budget=context_budget,
+            agent_profile=persisted_agent_profile,
+            discover_plugins=True,
+            workspace_explicit=ctx.get_parameter_source("workspace")
+            == ParameterSource.COMMANDLINE,
         )
     except ValueError as e:
         raise click.UsageError(str(e)) from e
     assert config.chat and config.chat.tool_format
-    if selected_profile is None and config.chat.gear is not None:
-        gear_profile_name = resolve_gear(config.chat.gear).profile_name
-        selected_profile = get_profile(gear_profile_name) if gear_profile_name else None
-
+    # The workspace attachments resolve against is only known now: a resumed
+    # conversation brings its saved one. Group again so a name with spaces is
+    # looked up there, not in the current folder.
+    if config.chat.workspace != (early_prompt_workspace or Path.cwd()):
+        regrouped = _group_prompt_args(raw_prompt_args, config.chat.workspace)
+        if regrouped != prompts:
+            prompts = regrouped
+            prompt_msgs = inject_stdin(
+                [Message("user", p) for p in prompts], piped_input
+            )
+    # Only an explicit --system may override the conversation's own saved system
+    # prompt on a resume; the defaults resolved below must not.
+    explicit_system = prompt_system
     # Resolve effective system prompt type: CLI flag > gptme.toml [prompt] system > "full"
     if prompt_system is None:
         prompt_system = (config.project.system if config.project else None) or "full"
@@ -1426,10 +1568,26 @@ def main(
     # We pass the tool_allowlist CLI argument. If it's not provided, init_tools
     # will load it from the environment variable TOOL_ALLOWLIST or the chat config.
     logger.debug(f"Using tools: {config.chat.tools}")
+    # Check if we're opening an existing conversation (via --resume, --name, or pick)
+    # If so, skip generating initial messages (including expensive context_cmd)
+    # as they're already in the loaded log
+    log_file = logdir / "conversation.jsonl"
+    is_existing_conversation = log_file.exists() and log_file.stat().st_size > 0
+    # Resolve the persisted profile before loading tools: its read_only
+    # behavior restricts the toolset, not just the prompt.
+    if selected_profile is None and is_existing_conversation:
+        selected_profile = _resolve_resume_profile(config.chat.agent_profile)
+        if selected_profile:
+            logger.info(f"Using persisted agent profile: {selected_profile.name}")
     try:
-        tools = init_tools(config.chat.tools)
+        tools = init_tools(
+            config.chat.tools,
+            read_only=bool(selected_profile and selected_profile.behavior.read_only),
+        )
     except ValueError as e:
         raise click.UsageError(str(e)) from e
+    if is_existing_conversation and name != "random" and not resume:
+        warn_named_resume(logdir, config.chat.workspace, prompt_given=bool(prompt_msgs))
 
     # init telemetry with agent name and interactive mode
     agent_config = config.chat.agent_config
@@ -1439,12 +1597,6 @@ def main(
         agent_name=agent_name,
         interactive=interactive,
     )
-
-    # Check if we're opening an existing conversation (via --resume, --name, or pick)
-    # If so, skip generating initial messages (including expensive context_cmd)
-    # as they're already in the loaded log
-    log_file = logdir / "conversation.jsonl"
-    is_existing_conversation = log_file.exists() and log_file.stat().st_size > 0
 
     # Validate --output-format json and --non-interactive requirements early,
     # before the expensive get_prompt() call (which can take 10+ seconds).
@@ -1483,13 +1635,12 @@ def main(
         try:
             if "/" in config.chat.model:
                 get_provider_from_model(config.chat.model)
-            elif (
-                (not is_existing_conversation or model_from_cli)
-                and config.chat.model not in PROVIDERS
-                and not is_custom_provider(config.chat.model)
-            ):
+            elif not is_existing_conversation or model_from_cli:
+                # Raises for a provider that has no default model
                 resolved = get_model(config.chat.model)
-                if resolved.provider == "unknown":
+                if resolved.provider == "unknown" and not is_custom_provider(
+                    config.chat.model
+                ):
                     raise ValueError(
                         f"Unknown model {config.chat.model!r}. Use 'provider/model' "
                         "with a known provider "
@@ -1504,6 +1655,11 @@ def main(
     if prompt_system == "full-noexamples":
         os.environ["GPTME_NO_EXAMPLES"] = "1"
 
+    # Messages to (re-)apply *after* an existing conversation is loaded. These
+    # cannot ride on ``initial_msgs``: ``LogManager.load`` keeps the persisted
+    # history and discards ``initial_msgs`` when the log is non-empty.
+    resume_msgs: list[Message] | None = None
+
     if is_existing_conversation:
         logger.debug("Existing conversation found, skipping initial prompt generation")
         if prompt_system == "full-noexamples":
@@ -1512,31 +1668,31 @@ def main(
                 "the persisted system prompt is kept unchanged"
             )
         initial_msgs = []
-        # Re-inject profile system prompt on resume: the persisted log has no profile
-        # message when first created without a profile (or with an older version), so
-        # --agent-profile must still take effect even for existing conversations.
+        # With -m, chat() appends a replacement prompt for the new model and tool
+        # format, from this run's prompt choices or else the recorded ones.
+        config._cli_resume_prompt = ResumePromptArgs(
+            explicit_system, *context_selection(context_include, no_workspace)
+        )
+        # Re-apply the profile's system prompt on resume: the persisted log has no
+        # profile message when first created without a profile (or with an older
+        # version), so the profile must still take effect for existing conversations.
+        # An explicit --agent-profile wins; otherwise fall back to the profile
+        # persisted with the conversation, so a resume or interface switch keeps
+        # the same identity without passing the flag again. ``resume_key`` makes
+        # the application idempotent across resumes without content sniffing.
         if selected_profile and selected_profile.system_prompt:
-            initial_msgs = [
+            resume_msgs = [
                 Message(
                     "system",
                     f"# Agent Profile: {selected_profile.name}\n\n{selected_profile.system_prompt}",
                     hide=True,
                     pinned=True,
+                    metadata={"resume_key": "agent_profile"},
                 )
             ]
     else:
-        # Infer context mode: --context-include / --no-workspace both imply selective mode
-        effective_context_mode: ContextMode | None = (
-            "selective" if (context_include or no_workspace) else None
-        )
-        effective_context_include: list[str] | None = (
-            []
-            if no_workspace
-            else (
-                [item for val in context_include for item in val.split(",")]
-                if context_include
-                else None
-            )
+        effective_context_mode, effective_context_include = context_selection(
+            context_include, no_workspace
         )
 
         # get initial system prompt
@@ -1546,142 +1702,39 @@ def main(
             interactive=config.chat.interactive,
             tool_format=config.chat.tool_format,
             model=config.chat.model,
-            workspace=workspace_path,
+            workspace=config.chat.workspace,
             agent_path=config.chat.agent,
             context_mode=effective_context_mode,
             context_include=effective_context_include,
             initial_prompt=prompt_msgs[0].content if prompt_msgs else None,
             profile=selected_profile,
         )
+        if no_workspace:
+            initial_msgs = mark_no_workspace(initial_msgs)
+        initial_msgs = stamp_prompt_args(
+            initial_msgs,
+            ResumePromptArgs(
+                explicit_system, effective_context_mode, effective_context_include
+            ),
+        )
 
     # register a handler for Ctrl-C
     set_interruptible()  # prepare, user should be able to Ctrl+C until user prompt ready
     signal.signal(signal.SIGINT, handle_keyboard_interrupt)
 
-    # Architect/editor split: if enabled via CLI flag OR via TOML config
-    _toml_architect_enabled = bool(
-        config.project and config.project.architect and config.project.architect.enabled
-    )
-    if (
-        (architect_enabled or _toml_architect_enabled)
-        and prompt_msgs
-        and not is_existing_conversation
-    ):
-        # Determine architect model: CLI flag > config > default model
-        _arch_model = architect_model or (
-            config.project
-            and config.project.architect
-            and config.project.architect.architect_model
-        )
-        # Determine editor model: CLI flag > config > current model
-        _editor_model = editor_model or (
-            config.project
-            and config.project.architect
-            and config.project.architect.editor_model
-        )
-        _auto_accept = auto_accept_architect or (
-            config.project
-            and config.project.architect
-            and config.project.architect.auto_accept
-        )
-
-        # Use the architect model for the planning turn, or fall back
-        _arch_model = _arch_model or config.chat.model
-        assert _arch_model, "Architect mode requires a model to be configured"
-
-        # Validate architect/editor model names up front so a malformed value
-        # (e.g. missing provider prefix) surfaces as a clean usage error rather
-        # than a raw traceback from llm_reply mid-planning. Mirrors the main
-        # --model path, which validates inside setup_config_from_cli above.
-        for _flag, _value in (
-            ("--architect-model", _arch_model),
-            ("--editor-model", _editor_model),
-        ):
-            if _value:
-                try:
-                    get_provider_from_model(_value)
-                except ValueError as e:
-                    raise click.UsageError(f"{_flag}: {e}") from e
-
-        # Construct architect messages from first user prompt
-        from ..prompts.architect import (
-            make_architect_messages,
-            make_editor_injection,
-        )
-
-        # Build architect messages: stripped context (no tool docs).
-        # Do NOT include initial_msgs — the full tool-laden system prompt contradicts
-        # the design intent of a stripped planning context where the model sees
-        # only ARCHITECT_SYSTEM_PROMPT + the user's request.
-        first_prompt = prompt_msgs[0]
-        architect_msgs = make_architect_messages(first_prompt.content)
-
-        logger.info(
-            "Architect mode: planning with %s, will edit with %s",
-            _arch_model,
-            _editor_model or _arch_model,
-        )
-
-        # Run architect turn
-        architect_response = llm_reply(
-            architect_msgs,
-            model=_arch_model,
-            stream=False,
-            tools=None,  # architect has no tools (planning only)
-            workspace=workspace_path,
-        )
-        # Architect calls llm_reply outside chat()/step(), so the per-step
-        # track-tokens hook never sees this turn. Log it here when enabled.
-        # chat() then resets the accumulator for the editor session — the
-        # planning context is a different window/model, not editor occupancy.
-        if get_config().get_env_bool("GPTME_TRACK_TOKENS"):
-            _log_token_usage(architect_msgs, architect_response, _arch_model)
-
-        plan_text = architect_response.content.strip()
-        logger.info("Architect plan generated (%d chars)", len(plan_text))
-
-        # Confirmation gate: show plan and ask before handing off to editor
-        if not _auto_accept and not no_confirm:
-            from ..util import console
-
-            console.print("\n[bold]Architect plan:[/bold]")
-            console.print(plan_text)
-            console.print()
-            answer = input("Proceed with editor turn? [y/N] ").strip().lower()
-            if answer not in ("y", "yes"):
-                logger.info("Architect turn cancelled by user.")
-                return
-
-        if len(prompt_msgs) > 1:
-            logger.warning(
-                "Architect mode: %d extra prompt message(s) beyond the first will be dropped. "
-                "Only the first user message is used for planning.",
-                len(prompt_msgs) - 1,
-            )
-
-        # Inject plan as system message + editor prompt, replace original prompt
-        editor_injection = make_editor_injection(plan_text)
-        config.chat.model = _editor_model or _arch_model
-        prompt_msgs = [
-            Message(
-                first_prompt.role,
-                f"The architect's plan is in the system message above. "
-                f"Implement it now.\n\nOriginal request: {first_prompt.content}",
-            )
-        ]
-        initial_msgs = list(initial_msgs) + [editor_injection]
-
     # Default SIGTERM skips Python cleanup, leaving detached shell jobs alive.
     # Scope graceful termination to CLI chat; library/server hosts own signals.
     def handle_sigterm(signum: int, frame: FrameType | None) -> None:
-        raise SystemExit(128 + signum)
+        raise CliTermination(128 + signum)
 
     previous_sigterm = signal.getsignal(signal.SIGTERM)
     if previous_sigterm == signal.SIG_DFL:
         signal.signal(signal.SIGTERM, handle_sigterm)
 
+    _freeze_startup_heap(interactive=config.chat.interactive)
+
     try:
-        chat(
+        interrupted = chat(
             prompt_msgs,
             initial_msgs,
             logdir,
@@ -1697,38 +1750,45 @@ def main(
             config.chat.tool_format,
             output_schema_type,
             output_format,
+            resume_msgs=resume_msgs,
+            stop_on_answer=stop_on_answer,
         )
         show_resume_hint_on_exit = True
+        if interrupted:
+            sys.exit(130)  # 128 + SIGINT, like a shell; the resume hint still prints
     except click.ClickException:
         raise  # let Click handle proper exit code (2 for UsageError)
+    except UnreadableConversationError as e:
+        # Do not append a terminal-error row to a transcript we cannot read.
+        # That row would make it appear resumable on the next attempt.
+        raise click.ClickException(str(e)) from e
     except (RuntimeError, Exception) as e:
-        logger.error("Fatal error occurred")
-        if verbose:
-            logger.exception(e)
-        else:
-            logger.error(e)
-            # Print last call site in gptme code for context
-            tb = traceback.extract_tb(sys.exc_info()[2])
+        _log_fatal_error(e, verbose=verbose)
+        lock_error = _is_conversation_lock_error(e)
+        from ..init import NoProviderError
 
-            # Get actual gptme package directory
-
-            gptme_dir = Path(gptme.__file__).parent.resolve()
-
-            # Filter for frames actually in gptme source code
-            gptme_frames = [
-                frame for frame in tb if Path(frame.filename).is_relative_to(gptme_dir)
-            ]
-
-            if gptme_frames:
-                last_frame = gptme_frames[-1]
-                logger.error(
-                    f"  at {last_frame.filename}:{last_frame.lineno} in {last_frame.name}"
-                )
+        # A missing provider stops a new conversation before the prompt is
+        # saved. Unless the caller named it, leave nothing behind.
+        if isinstance(e, NoProviderError) and name == "random":
+            _cleanup_aborted_new_logdir(logdir, preexisting=logdir_preexisting)
         if not config.chat.interactive:
             error_class, exit_code = _classify_fatal_error(e)
-            _write_terminal_error_to_log(logdir, error_class, exit_code, str(e))
+            if not lock_error:
+                _write_terminal_error_to_log(
+                    logdir, error_class, exit_code, _format_fatal_error(e)
+                )
         else:
             exit_code = 1
+        # the conversation is saved; say how to get back to it once the
+        # cause is fixed (printed at exit if the log is nonempty).
+        # A live lock is the exception: resume is the same failing command
+        # (gptme#2607).
+        # So is a missing provider in a new conversation: it stops before the
+        # prompt is saved, so there is nothing to resume.
+        if not lock_error and (
+            logdir_preexisting or not isinstance(e, NoProviderError)
+        ):
+            show_resume_hint_on_exit = True
         sys.exit(exit_code)
     finally:
         if signal.getsignal(signal.SIGTERM) is handle_sigterm:
@@ -1741,64 +1801,6 @@ def main(
                 print_exit_stats()
             except Exception:
                 pass
-
-
-def pick_log(limit=20) -> Path:  # pragma: no cover
-    # let user select between starting a new conversation and loading a previous one
-    # using the library
-    from ..logmanager import get_user_conversations
-    from ..util import epoch_to_age
-
-    try:
-        pick = importlib.import_module("pick").pick
-    except (ImportError, AttributeError):
-        pick = None
-
-    title = "New conversation or load previous? "
-    NEW_CONV = "New conversation"
-    LOAD_MORE = "Load more"
-    gen_convs = get_user_conversations()
-    convs: list[ConversationMeta] = []
-
-    # load conversations
-    convs.extend(islice(gen_convs, limit))
-
-    try:
-        terminal_width = os.get_terminal_size().columns
-    except OSError:
-        terminal_width = 80  # Default fallback for Windows/non-TTY
-
-    prev_convs: list[str] = []
-    for conv in convs:
-        name = conv.name
-        metadata = f"{epoch_to_age(conv.modified)}  {conv.messages:4d} msgs"
-        spacing = terminal_width - len(name) - len(metadata) - 6
-        prev_convs.append(" ".join([name, spacing * " ", metadata]))
-
-    options = (
-        [
-            NEW_CONV,
-        ]
-        + prev_convs
-        + [LOAD_MORE]
-    )
-
-    index: int
-    if pick is None:
-        # Fallback when pick library is unavailable (e.g. Windows)
-        from ..util import console
-
-        console.print(f"[bold]{title}[/bold]")
-        for i, option in enumerate(options):
-            console.print(f"  {i}: {option}")
-        index = int(input("Select option number: "))
-    else:
-        _, index = pick(options, title)
-    if index == 0:
-        return get_logdir("random")
-    if index == len(options) - 1:
-        return pick_log(limit + 100)
-    return get_logdir(convs[index - 1].id)
 
 
 def get_logdir(logdir: Path | str | Literal["random"]) -> Path:
@@ -1814,7 +1816,7 @@ def get_logdir(logdir: Path | str | Literal["random"]) -> Path:
             raise ValueError(error)
         logdir = logs_dir / logdir
 
-    logdir.mkdir(parents=True, exist_ok=True)
+    create_logs_dir(logdir)
     return logdir
 
 
@@ -1836,14 +1838,34 @@ def get_logdir_resume(name: str = "random", workspace: Path | None = None) -> Pa
             if Path(conv.workspace).resolve() == workspace
         )
 
-    if conv := next(conversations, None):
-        return Path(conv.path).parent
+    for conv in conversations:
+        if _has_conversation_turn(Path(conv.path)):
+            return Path(conv.path).parent
 
     if workspace is not None:
         raise ValueError(
             f"No previous conversations to resume for workspace '{workspace}'"
         )
     raise ValueError("No previous conversations to resume")
+
+
+def _has_conversation_turn(log_file: Path) -> bool:
+    """Keep startup-only logs out of automatic resume without deleting them."""
+    import json
+
+    try:
+        with log_file.open("rb") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if isinstance(row, dict) and row.get("role") in ("user", "assistant"):
+                    return True
+    except OSError:
+        # A conversation may disappear or become unreadable during the scan.
+        pass
+    return False
 
 
 def _should_print_resume_hint(logdir: Path, output_format: str) -> bool:
@@ -1877,125 +1899,3 @@ def _cleanup_aborted_new_logdir(logdir: Path, *, preexisting: bool) -> None:
         shutil.rmtree(logdir)
     except OSError:
         pass
-
-
-# Exit codes for non-interactive fatal failures (documented in docs/cli.rst).
-# These mirror POSIX sysexits.h conventions where applicable.
-EXIT_RATE_LIMIT = 75  # EX_TEMPFAIL — quota exhausted, retry later
-EXIT_AUTH_ERROR = 76  # EX_PROTOCOL — credential / permission problem
-EXIT_MODEL_UNAVAIL = 77  # EX_NOPERM   — model/service not reachable
-
-
-def _classify_fatal_error(e: BaseException) -> tuple[str, int]:
-    """Classify a fatal exception into (error_class, exit_code).
-
-    Returns a string class name and an exit code.  The default for
-    unclassified exceptions is ("generic", 1) to preserve the existing
-    behaviour.
-    """
-    etype = type(e).__name__
-    emsg = str(e)
-    emsg_lower = emsg.lower()
-
-    # Rate-limit / quota exhausted — temporary, retry later (exit 75)
-    if etype == "RateLimitError" or (
-        "429" in emsg
-        and (
-            "rate" in emsg_lower
-            or "usage_limit_reached" in emsg_lower
-            or "quota" in emsg_lower
-            or "too many requests" in emsg_lower
-        )
-    ):
-        return "rate_limit", EXIT_RATE_LIMIT
-
-    # Authentication / permission denied — needs credential update (exit 76)
-    if etype in ("AuthenticationError", "PermissionDeniedError", "GptmeAuthError") or (
-        "401" in emsg or "403" in emsg
-    ):
-        return "auth_error", EXIT_AUTH_ERROR
-
-    # Model / service unavailable — 404 or 503 response (exit 77).
-    # SDK-native: NotFoundError (404) and ServiceUnavailableError (503) match by type
-    # name.  InternalServerError covers HTTP 500/502/504 — those are generic server
-    # errors, not a predictable availability failure, so they fall through to exit 1.
-    if etype in ("NotFoundError", "ServiceUnavailableError") or (
-        "404" in emsg or "503" in emsg or "model_unavailable" in emsg_lower
-    ):
-        return "model_unavailable", EXIT_MODEL_UNAVAIL
-
-    return "generic", 1
-
-
-def _write_terminal_error_to_log(
-    logdir: Path, error_class: str, exit_code: int, message: str
-) -> None:
-    """Append a terminal error system message to the conversation log.
-
-    This gives machine-readable evidence of the failure in the same
-    ``conversation.jsonl`` that callers inspect for assistant output, instead
-    of silently ending the log at the user prompt.
-    """
-    log_file = logdir / "conversation.jsonl"
-    if not logdir.exists():
-        return
-    event = {
-        "role": "system",
-        "content": f"error: {error_class}\n{message}",
-        "timestamp": datetime.now(tz=timezone.utc).isoformat(),
-        "metadata": {
-            "error": True,
-            "error_class": error_class,
-            "exit_code": exit_code,
-        },
-    }
-    try:
-        with open(log_file, "a") as f:
-            f.write(json.dumps(event) + "\n")
-    except OSError:
-        pass  # best-effort — don't mask the original failure
-
-
-def _read_stdin() -> str:
-    # In automation, stdin is often an open pipe with no bytes pending yet.
-    # Wait briefly for readability so we don't block forever on read-until-EOF,
-    # while still giving moderately slow pipeline producers time to write.
-    try:
-        readable, _, _ = select.select(
-            [sys.stdin.fileno()], [], [], _STDIN_PIPE_GRACE_PERIOD
-        )
-    except (AttributeError, OSError, ValueError):
-        readable = [True]
-
-    if not readable:
-        return ""
-
-    # stdin is readable (data available or pipe open but idle).
-    # Use os.read + select with sub-timeouts rather than sys.stdin.read() which
-    # blocks until EOF on a pipe — "readable" from select on a pipe fd can
-    # fire even when the write end is open but idle (e.g. under uv run).
-    try:
-        fd = sys.stdin.fileno()
-    except (OSError, ValueError, AttributeError):
-        # No real fd (e.g. StringIO in tests or piped stdin where fileno fails).
-        # Use blocking read — safe because non-pipe fds return immediately.
-        return sys.stdin.read()
-
-    all_data = ""
-    deadline = time.monotonic() + _STDIN_PIPE_GRACE_PERIOD
-
-    try:
-        while time.monotonic() < deadline:
-            r, _, _ = select.select([fd], [], [], _STDIN_PIPE_INTER_CHUNK_TIMEOUT)
-            if not r:
-                # No data arrived within the sub-timeout — pipe is open but idle.
-                # Don't block on read; return what we have.
-                break
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break  # EOF
-            all_data += chunk.decode("utf-8", errors="replace")
-    except (OSError, ValueError):
-        pass
-
-    return all_data

@@ -33,7 +33,7 @@ cd "$REPO_ROOT"
 
 # --- Read version metadata from git/pyproject ---
 
-VERSION=$(poetry version --short)
+VERSION=$(uv version --short)
 TAG="v${VERSION}"
 
 # Verify the tag exists on HEAD
@@ -63,7 +63,11 @@ else
     NOTES_START="$PREV_STABLE"
 fi
 
-PRERELEASE_FLAG=""
+# A stable release is created as NOT latest: GitHub would otherwise point
+# /releases/latest (the desktop updater's latest.json, the download links) at it
+# before its installers exist. The final job of tauri.yml runs
+# scripts/release_finish.py, which marks it latest once its files are there.
+PRERELEASE_FLAG="--latest=false"
 if [ "$PRERELEASE" = "true" ]; then
     PRERELEASE_FLAG="--prerelease"
 fi
@@ -75,25 +79,21 @@ echo "Publishing release: ${TAG} (pre-release=${PRERELEASE})"
 echo "Pushing ${TAG} to origin..."
 if [ "$DRY_RUN" = "false" ]; then
     if [ "$PRERELEASE" = "false" ]; then
-        # Stable releases: push version bump commit to master.
-        # Requires branch ruleset bypass rights: in CI this is the deploy
-        # key from the `release` environment (set up via actions/checkout
-        # ssh-key); locally it's the maintainer's own credentials.
-        git push origin HEAD:master
-    else
-        # Pre-releases: skip the branch push entirely.
-        # The tag push (below) will carry the version-bump commit to GitHub
-        # as an unreachable-from-branch object — that's fine for dev builds.
-        # This avoids hitting branch protection rules in CI.
-        echo "  Skipping branch push for pre-release (branch protection safe)."
+        # bump_version.sh creates one release commit on top of the source
+        # (make release may amend that commit with changelog files). Validate
+        # its parent here too: local callers do not pass the workflow's gate.
+        git fetch origin master
+        RELEASE_SOURCE=$(git rev-parse HEAD^)
+        if ! git merge-base --is-ancestor "$RELEASE_SOURCE" origin/master; then
+            echo "Error: release source is not on origin/master. Merge it before publishing." >&2
+            exit 1
+        fi
     fi
+    # Publish by tag only, for stable and dev alike. master requires the merge
+    # queue and status checks, which a fresh version-bump commit cannot have.
+    # The tag push carries that commit to GitHub.
     git push origin "${TAG}"
 else
-    if [ "$PRERELEASE" = "false" ]; then
-        echo "  [dry-run] git push origin HEAD:master"
-    else
-        echo "  [dry-run] Skipping branch push for pre-release"
-    fi
     echo "  [dry-run] git push origin ${TAG}"
 fi
 
@@ -147,6 +147,16 @@ if [ "$DRY_RUN" = "false" ]; then
     fi
 else
     echo "  [dry-run] gh release create ${TAG} ..."
+fi
+
+# --- Step 3: Drop the bump commit from a local branch ---
+
+# Local `make release*` bumps on the current branch (CI runs detached). The tag
+# keeps that commit; leaving it on the branch would make it the next release's
+# parent, which is not on master. --keep refuses to touch uncommitted changes.
+if [ "$DRY_RUN" = "false" ] && BRANCH=$(git symbolic-ref -q --short HEAD); then
+    git reset --keep HEAD^ ||
+        echo "Warning: could not drop the release commit from ${BRANCH}; run 'git reset --keep ${TAG}^' before the next release." >&2
 fi
 
 echo "✓ Release published: ${TAG}"

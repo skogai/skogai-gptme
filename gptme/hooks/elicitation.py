@@ -54,8 +54,11 @@ MCP Elicitation:
 
 import getpass
 import logging
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol, cast
+
+from ..util.program_status import program_status
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +76,7 @@ class FormField:
     type: Literal["text", "secret", "choice", "boolean", "number"] = "text"
     options: list[str] | None = None  # For "choice" type
     required: bool = True
-    default: str | None = None
+    default: str | bool | int | float | None = None
 
 
 @dataclass
@@ -96,7 +99,7 @@ class ElicitationRequest:
     prompt: str
     options: list[str] | None = None
     fields: list[FormField] | None = None
-    default: str | None = None
+    default: str | bool | int | float | None = None
     sensitive: bool = False
     description: str | None = None
 
@@ -116,12 +119,15 @@ class ElicitationResponse:
         values: For ``multi_choice``, list of selected options. None otherwise.
         cancelled: True if the user cancelled (e.g. Ctrl+C).
         sensitive: Whether the value should be kept out of LLM context.
+        unavailable: No backend handled the request and no terminal was available.
+                     Distinguishes lack of a channel from a person's cancellation.
     """
 
     value: str | None = None
     values: list[str] | None = None
     cancelled: bool = False
     sensitive: bool = False
+    unavailable: bool = False
 
     @classmethod
     def cancel(cls) -> "ElicitationResponse":
@@ -166,6 +172,7 @@ class ElicitationHook(Protocol):
 # ============================================================================
 
 
+@program_status("blocked", "question")
 def cli_elicit(request: ElicitationRequest) -> ElicitationResponse:
     """Handle elicitation via CLI terminal input.
 
@@ -179,6 +186,10 @@ def cli_elicit(request: ElicitationRequest) -> ElicitationResponse:
         ElicitationResponse with the user's input, or cancelled on interrupt.
     """
     try:
+        if request.description:
+            # The prompt alone is a one-line question; the description holds
+            # what is being asked about (e.g. the exact payload to approve).
+            print(f"\n{request.description}\n")
         if request.type == "secret":
             return _cli_secret(request)
         if request.type == "choice":
@@ -188,27 +199,45 @@ def cli_elicit(request: ElicitationRequest) -> ElicitationResponse:
         if request.type == "confirmation":
             return _cli_confirmation(request)
         if request.type == "form":
-            return _cli_form(request)
+            # Already displayed above, including when an empty form falls back.
+            return _cli_form(replace(request, description=None))
         # Default: free-form text
         return _cli_text(request)
     except (KeyboardInterrupt, EOFError):
         return ElicitationResponse.cancel()
 
 
+def _emit_blocked(request: ElicitationRequest) -> None:
+    """Notify out-of-band sinks that terminal input is about to block.
+
+    Called at the actual input boundary, after any validation that may cancel
+    without asking, so a notification is never sent for a prompt that is never
+    shown. Form requests do not emit here: each field emits via its own ask.
+    """
+    from .types import emit_turn_blocked
+
+    emit_turn_blocked("elicitation", request.prompt)
+
+
 def _cli_text(request: ElicitationRequest) -> ElicitationResponse:
     """CLI handler for text elicitation."""
     prompt = request.prompt
-    if request.default:
-        prompt = f"{prompt} [{request.default}]"
+    default = str(request.default) if request.default is not None else ""
+    if default:
+        prompt = f"{prompt} [{default}]"
     prompt = f"{prompt}: "
-    value = input(prompt).strip() or request.default or ""
+    _emit_blocked(request)
+    value = input(prompt).strip() or default
     return ElicitationResponse.text(value)
 
 
 def _cli_secret(request: ElicitationRequest) -> ElicitationResponse:
     """CLI handler for secret elicitation using getpass."""
     prompt = f"{request.prompt}: "
+    _emit_blocked(request)
     value = getpass.getpass(prompt)
+    if not value and request.default is not None:
+        value = str(request.default)
     return ElicitationResponse.text(value, sensitive=True)
 
 
@@ -218,12 +247,19 @@ def _cli_choice(request: ElicitationRequest) -> ElicitationResponse:
         logger.warning("choice elicitation without options, falling back to text")
         return _cli_text(request)
 
+    default = request.default
+    if default is not None and default not in request.options:
+        logger.warning("choice elicitation has a default outside its options")
+        return ElicitationResponse.cancel()
+
+    _emit_blocked(request)
     try:
         import questionary
 
         value = questionary.select(
             request.prompt,
             choices=request.options,
+            default=default,
             use_shortcuts=True,
         ).ask()
 
@@ -237,7 +273,10 @@ def _cli_choice(request: ElicitationRequest) -> ElicitationResponse:
         for i, opt in enumerate(request.options, 1):
             print(f"  {i}. {opt}")
         while True:
-            raw = input("Enter number: ").strip()
+            suffix = f" [{default}]" if default is not None else ""
+            raw = input(f"Enter number{suffix}: ").strip()
+            if not raw and isinstance(default, str):
+                return ElicitationResponse.text(default)
             try:
                 idx = int(raw) - 1
                 if 0 <= idx < len(request.options):
@@ -253,6 +292,7 @@ def _cli_multi_choice(request: ElicitationRequest) -> ElicitationResponse:
         logger.warning("multi_choice elicitation without options, falling back to text")
         return _cli_text(request)
 
+    _emit_blocked(request)
     try:
         import questionary
 
@@ -282,35 +322,77 @@ def _cli_multi_choice(request: ElicitationRequest) -> ElicitationResponse:
         return ElicitationResponse.multi(selected)
 
 
+def _confirmation_default(request: ElicitationRequest) -> bool:
+    """Normalize a confirmation default, rejecting unsupported explicit values."""
+    default = request.default
+    if default is None:
+        return True
+    if isinstance(default, bool):
+        return default
+    if isinstance(default, str):
+        normalized = default.strip().lower()
+        if normalized in ("yes", "true", "1", "y", "no", "false", "0", "n"):
+            return normalized in ("yes", "true", "1", "y")
+    raise ValueError("confirmation elicitation has an unsupported default")
+
+
 def _cli_confirmation(request: ElicitationRequest) -> ElicitationResponse:
-    """CLI handler for yes/no confirmation."""
+    """Confirm with bool or yes/no, true/false, y/n, 1/0 string defaults.
+
+    Missing defaults retain the historical affirmative choice. Unsupported
+    explicit defaults cancel rather than silently selecting yes.
+    """
+    try:
+        default = _confirmation_default(request)
+    except ValueError:
+        logger.warning("confirmation elicitation has an unsupported default")
+        return ElicitationResponse.cancel()
+
+    _emit_blocked(request)
     try:
         import questionary
 
-        result = questionary.confirm(request.prompt, default=True).ask()
+        result = questionary.confirm(request.prompt, default=default).ask()
         if result is None:
             return ElicitationResponse.cancel()
         return ElicitationResponse.text("yes" if result else "no")
 
     except ImportError:
-        prompt = f"{request.prompt} [Y/n]: "
-        raw = input(prompt).strip().lower()
-        if raw in ("n", "no"):
-            return ElicitationResponse.text("no")
-        return ElicitationResponse.text("yes")
+        prompt = f"{request.prompt} {'[Y/n]' if default else '[y/N]'}: "
+        while True:
+            raw = input(prompt).strip().lower()
+            if not raw:
+                return ElicitationResponse.text("yes" if default else "no")
+            if raw in ("n", "no"):
+                return ElicitationResponse.text("no")
+            if raw in ("y", "yes"):
+                return ElicitationResponse.text("yes")
+            print("Please enter yes or no")
 
 
-def _cli_form(request: ElicitationRequest) -> ElicitationResponse:
-    """CLI handler for multi-field form elicitation."""
+def _cli_form(
+    request: ElicitationRequest,
+    ask: Callable[[ElicitationRequest], ElicitationResponse] | None = None,
+    say: Callable[[str], None] = print,
+) -> ElicitationResponse:
+    """Multi-field form elicitation, one field at a time.
+
+    ``ask`` answers each field's sub-request (default: the terminal) and
+    ``say`` shows validation messages, so a UI other than the terminal
+    (the TUI) can reuse the field handling, validation and output format.
+    """
     import json
+    import math
+
+    ask = ask or cli_elicit
 
     fields = request.fields or []
     if not fields:
         logger.warning("form elicitation without fields, falling back to text")
-        return _cli_text(request)
+        return ask(replace(request, type="text"))
 
     if request.prompt:
-        print(f"\n{request.prompt}")
+        say(f"\n{request.prompt}")
 
     results: dict[str, object] = {}
     secret_fields: set[str] = set()
@@ -333,20 +415,37 @@ def _cli_form(request: ElicitationRequest) -> ElicitationResponse:
             default=f.default,
         )
 
-        response = cli_elicit(sub_request)
-        if response.cancelled:
-            return ElicitationResponse.cancel()
+        while True:
+            response = ask(sub_request)
+            if response.cancelled:
+                return ElicitationResponse.cancel()
 
-        val: object = response.value
-        if f.type == "boolean":
-            val = response.value in ("yes", "true", "1", "y")
-        elif f.type == "number":
-            try:
-                v = response.value or ""
-                val = float(v) if "." in v else int(v)
-            except (ValueError, TypeError):
-                val = response.value
-        elif f.type == "secret":
+            raw = response.value or ""
+            if f.required and not raw.strip():
+                say("This field is required")
+                continue
+
+            val: object = raw
+            if f.type == "boolean":
+                val = raw == "yes"
+            elif f.type == "number":
+                # An omitted optional number is null, never zero or invalid text.
+                if not raw.strip():
+                    val = None
+                else:
+                    try:
+                        val = int(raw)
+                    except ValueError:
+                        try:
+                            val = float(raw)
+                            if not math.isfinite(val):
+                                raise ValueError
+                        except ValueError:
+                            say("Please enter a finite number")
+                            continue
+            break
+
+        if f.type == "secret":
             # Track secret fields so we can redact them from visible form output.
             # Secret values are not safe to include in the form JSON in plaintext.
             secret_fields.add(f.name)
@@ -415,7 +514,7 @@ def elicit(request: ElicitationRequest) -> ElicitationResponse:
 
     # Non-interactive environment with no hook
     logger.warning("No elicitation hook and non-interactive stdin - cancelling")
-    return ElicitationResponse.cancel()
+    return ElicitationResponse(cancelled=True, unavailable=True)
 
 
 def register_cli_elicitation_hook() -> None:

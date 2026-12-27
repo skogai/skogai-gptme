@@ -13,7 +13,7 @@ itself; the others cover setup, utilities, agents, and evaluation. Every tool ac
 - :doc:`gptme-server <cli/gptme-server>` — the web UI and REST API server; see :doc:`server`.
 - :doc:`gptme-tui <cli/gptme-tui>` — the interactive terminal UI; see :doc:`tui`.
 - :doc:`gptme-mcp-server <cli/gptme-mcp-server>` — expose gptme's tools as an MCP server over stdio; see :doc:`mcp`.
-- ``gptme-acp`` — run gptme as an Agent Client Protocol agent for editors; see :doc:`acp`.
+- ``gptme-acp`` — run gptme as an Agent Client Protocol agent. See :doc:`acp`.
 
 **Utilities**
 
@@ -26,6 +26,7 @@ itself; the others cover setup, utilities, agents, and evaluation. Every tool ac
 
 - ``gptme-agent`` — create and manage autonomous agents; see :doc:`agents`.
 - ``gptme-service`` — scaffold a persistent headless agent as a systemd or launchd service.
+- ``gptme-cloud`` — run a prompt in a gptme.ai ephemeral sandbox and fetch the patch.
 
 **Setup and diagnostics** (:doc:`reference <cli/setup>`)
 
@@ -57,7 +58,7 @@ Reference pages:
 - :doc:`cli/gptme-server` — web UI and REST API server
 - :doc:`cli/gptme-tui` — terminal UI
 - :doc:`cli/gptme-util` — utilities (chats, models, memory, tools, …)
-- :doc:`cli/agents` — ``gptme-agent`` and ``gptme-service``
+- :doc:`cli/agents` — ``gptme-agent``, ``gptme-service`` and ``gptme-cloud``
 - :doc:`cli/gptme-mcp-server` — expose gptme tools over MCP
 - :doc:`cli/setup` — onboarding, auth, init, tutorial, doctor
 - :doc:`cli/sessions` — status, resume, checkpoint, stats
@@ -76,16 +77,77 @@ Reference pages:
    cli/sessions
    cli/evaluation
 
+Shell completions
+-----------------
+
+Install or refresh completions without starting a chat:
+
+.. code-block:: bash
+
+    gptme-util completions --shell bash   # or zsh / fish
+
+    # From a source checkout:
+    make install-completions COMPLETION_SHELL=fish
+
+The in-chat ``/setup`` command also installs completions for the detected shell.
+Re-run installation after upgrading to add newly shipped commands. Existing
+completions, including legacy Fish symlinks, are updated with confirmation.
+
+Options, subcommands, and choices come from the CLI definitions, so each command
+gets its own options rather than inheriting those of ``gptme``. Model completion
+in ``gptme``, ``gptme-tui``, and ``gptme-server serve`` uses bundled model metadata
+and custom-provider defaults without network requests or authentication. You can
+still enter model IDs that are not in the bundled list.
+
+Fish loads files from ``$XDG_CONFIG_HOME/fish/completions`` (default:
+``~/.config/fish/completions``). Bash needs ``bash-completion`` installed and
+enabled; files are installed under ``$XDG_DATA_HOME/bash-completion/completions``
+(default: ``~/.local/share/bash-completion/completions``). Without bash-completion,
+source those generated files from ``~/.bashrc``. For Zsh, add the installation
+directory printed by the installer before ``compinit`` in ``~/.zshrc``. With the
+default ``XDG_DATA_HOME``, this is:
+
+.. code-block:: zsh
+
+    fpath=(~/.local/share/zsh/completions $fpath)
+    autoload -Uz compinit
+    compinit
+
+Shortcuts complete like the command they dispatch to: ``gptme ch<Tab>`` suggests
+``chats``, and ``gptme chats l<Tab>`` completes from ``gptme-util chats``. Other
+prompt words complete as file paths.
+
+Restart the shell after installation. These completions cover every entry point,
+including optional commands when their extras are installed. ``gptme-wut``,
+``gptme-convert``, and ``gptme-eval-trends`` use argparse: their scripts are
+generated from the parser at install time and never run the command, so pressing
+Tab cannot capture a tmux pane, convert a file, or read eval results. Rerun the
+installer after upgrading gptme to pick up new options. ``gptme-acp`` is a stdio
+protocol transport, not an interactive CLI, and has no completion.
+
+On Bash 3.2, these argparse completions use Readline's native filename fallback
+when there are no generated matches. This preserves path quoting and directory
+completion, but can also suggest filenames for free-text values such as
+``gptme-eval-trends --model``. Bash 4 and newer limit filename handling to path
+arguments.
+
 Common invocations
 ------------------
 
 .. code-block:: bash
 
     gptme                                   # pick or start a conversation
-    gptme "summarize this" README.md        # start with a prompt, and a file as context
+    gptme "summarize this" @README.md        # start with a prompt, and a file as context
     gptme -r                                # resume the most recent conversation
     gptme -n "run the tests and fix failures"   # non-interactive: no confirmations
+    gptme -n --stop-on-answer -t read "Compare a.py and b.py"
     gptme --help                            # all options
+
+For bounded questions, ``-n --stop-on-answer`` lets the model use tools across
+multiple turns, then finish with plain text. The first visible answer without
+tool calls can end the run, even if it is only a progress update. Keep the
+default for autonomous work. Incomplete todos, malformed tool calls and
+configured completion verification retain the usual completion prompts.
 
 See :doc:`usage` for a guided tour, :doc:`commands` for the slash commands available
 inside a session, and :doc:`config` for configuration files and environment variables.
@@ -104,6 +166,7 @@ inside a session, and :doc:`config` for configuration files and environment vari
        "gptme-mcp-server": "cli/gptme-mcp-server.html",
        "gptme-agent": "cli/agents.html",
        "gptme-service": "cli/agents.html",
+       "gptme-cloud": "cli/agents.html",
        "gptme-onboard": "cli/setup.html",
        "gptme-auth": "cli/setup.html",
        "gptme-init": "cli/setup.html",

@@ -29,6 +29,7 @@ References:
 
 import json
 import logging
+import os
 import re
 import subprocess
 from collections import Counter
@@ -37,7 +38,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from ..dirs import get_logs_dir
-from ..logmanager.conversations import _is_test_conversation_id
+from ..logmanager.conversations import is_test_conversation_id
 
 logger = logging.getLogger(__name__)
 
@@ -61,14 +62,17 @@ class TaskEnvironment:
     entry_commit: str
     """SHA of the commit immediately before the first session commit.
 
-    ``git checkout entry_commit`` restores the workspace to the state when
-    the session started.
+    Earlier foreign history is part of this starting state; the actual wall-clock
+    session start is not inferred from attribution.
     """
 
     solution_commits: list[str]
     """Ordered list of commit SHAs produced during the session.
 
-    These are the ground-truth changes the model should replicate.
+    These form a contiguous single-parent chain after ``entry_commit``. Root
+    solutions, merges and interleaved/nonlinear attributed histories are skipped,
+    even if intervening work appears independent. This is a structural replay
+    guarantee, not proof of task correctness or runtime dependency completeness.
     """
 
     files_changed: list[str]
@@ -94,7 +98,13 @@ class TaskEnvironment:
 
     def to_jsonl(self) -> str:
         """Serialise to a single JSONL line."""
-        return json.dumps(asdict(self), ensure_ascii=False)
+        # POSIX paths may contain surrogateescaped bytes. Escape those lone
+        # surrogates for UTF-8 JSONL while keeping ordinary Unicode readable.
+        return (
+            json.dumps(asdict(self), ensure_ascii=False)
+            .encode("utf-8", errors="backslashreplace")
+            .decode("utf-8")
+        )
 
     @classmethod
     def from_dict(cls, d: dict) -> "TaskEnvironment":
@@ -133,7 +143,7 @@ def _attribution_ids(conversation_id: str) -> list[str]:
 
 
 def _find_session_commits(session_id: str, repo: Path) -> list[str]:
-    """Return reachable commits exactly attributed to a session, oldest first."""
+    """Return reachable, exactly attributed commits in ancestor-first order."""
     attribution_ids = _attribution_ids(session_id)
     grep_args: list[str] = []
     for attribution_id in attribution_ids:
@@ -144,6 +154,7 @@ def _find_session_commits(session_id: str, repo: Path) -> list[str]:
             "HEAD",
             *grep_args,
             "--format=%H%x1f%B%x1e",
+            "--topo-order",
             "--reverse",
         ],
         cwd=repo,
@@ -190,18 +201,67 @@ def _get_entry_commit(first_session_commit: str, repo: Path) -> str:
     return parent
 
 
+def _get_solution_entry(session_id: str, commits: list[str], repo: Path) -> str:
+    """Return the entry for a contiguous single-parent solution, or warn and skip.
+
+    The format cannot represent merge mainlines or omitted intervening commits.
+    Inspect all attributed commits, rather than silently truncating a session or
+    including foreign work. Shallow boundaries without a visible parent also skip.
+    """
+    output = _run_git(
+        ["rev-list", "--parents", "--no-walk=unsorted", *commits], cwd=repo
+    )
+    parents = {}
+    for line in output.splitlines():
+        sha, *commit_parents = line.split()
+        parents[sha] = commit_parents
+
+    entry = ""
+    previous = ""
+    for sha in commits:
+        reason = ""
+        if sha not in parents:
+            reason = "cannot inspect commit parents"
+        elif not parents[sha]:
+            reason = "no parent (root commit or shallow boundary)"
+        elif len(parents[sha]) != 1:
+            reason = "merge commit requires an unsupported mainline"
+        elif previous and parents[sha][0] != previous:
+            reason = "not contiguous (interleaved or nonlinear history)"
+        if reason:
+            logger.warning("Skipping %s: %s at %s", session_id, reason, sha)
+            return ""
+        if not entry:
+            entry = parents[sha][0]
+        previous = sha
+
+    if entry and not _run_git(
+        ["rev-parse", "--verify", f"{entry}^{{commit}}"], cwd=repo
+    ):
+        logger.warning("Skipping %s: cannot inspect entry commit %s", session_id, entry)
+        return ""
+    return entry
+
+
 def _get_files_changed(commits: list[str], repo: Path) -> list[str]:
     """Return files changed versus each commit's first parent."""
     files: set[str] = set()
     for sha in commits:
-        output = _run_git(
-            ["diff", "--name-only", f"{sha}^", sha],
-            cwd=repo,
-        )
-        for line in output.splitlines():
-            line = line.strip()
-            if line:
-                files.add(line)
+        try:
+            result = subprocess.run(
+                ["git", "diff", "--name-only", "-z", f"{sha}^", sha],
+                cwd=repo,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            if result.returncode != 0:
+                logger.debug("git diff %s failed: %r", sha, result.stderr)
+                continue
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.debug("git diff %s exception: %s", sha, exc)
+            continue
+        files.update(os.fsdecode(path) for path in result.stdout.split(b"\0") if path)
     return sorted(files)
 
 
@@ -229,7 +289,199 @@ def _categorise_files(files: list[str]) -> str:
 
 
 def _extract_tool_call_counts(messages: list[dict]) -> dict[str, int]:
-    """Count tool calls by tool name across all *messages*."""
+    """Count assistant tool syntax without initializing the live tool registry."""
+    from contextvars import copy_context
+
+    from ..codeblock import Codeblock
+    from ..tools.base import (
+        ToolUse,
+        _codeblock_char_ranges,
+        find_json_end,
+        toolcall_re,
+    )
+
+    # Offline exports have no loaded tools. Recognize built-in Markdown tags
+    # without discovery/importing tool modules (which may check availability or
+    # connect to services). Explicit XML/native calls can retain plugin names.
+    # Keep the historical `python` dataset key; `py` is an ipython block alias.
+    markdown_tools = {
+        name: name
+        for name in (
+            "shell python ipython save append patch patch_many read hashline_edit "
+            "todo form memory complete clarify morph tmux vent choice progress "
+            "watch elicit restart gh mcp request_tool_change"
+        ).split()
+    }
+    markdown_tools["py"] = "ipython"
+
+    from ..tools import get_tools
+
+    # Consult only already-loaded registrations; never discover/import plugins.
+    loaded_markdown_tools = {
+        tag: tool.name
+        for tool in copy_context().run(get_tools)
+        for tag in tool.block_types
+    }
+
+    class DatasetToolUse(ToolUse):
+        @classmethod
+        def _from_codeblock(cls, codeblock: Codeblock) -> ToolUse | None:
+            tag = codeblock.lang.split(" ")[0]
+            if name := markdown_tools.get(tag) or loaded_markdown_tools.get(tag):
+                return cls(name, None, codeblock.content, start=codeblock.start)
+            return None
+
+    def parse(content: str) -> list[ToolUse]:
+        # The outer syntax owns its body: XML can contain fenced/native examples,
+        # and native JSON arguments can contain XML examples (and vice versa).
+        def fence_ranges(text: str) -> list[tuple[int, int]]:
+            # Extend basic example-fence bounds with heredoc/string-aware
+            # blocks. Check prefixes ending at closers as well: later prose
+            # otherwise changes Codeblock's Markdown nesting look-ahead.
+            lines = text.split("\n")
+            offsets = [0]
+            for line in lines:
+                offsets.append(offsets[-1] + len(line) + 1)
+            recovered: dict[int, int] = {}
+            prefix_start = 0
+            for i, line in enumerate(lines):
+                if not re.fullmatch(r"`{3,}[ \t]*", line):
+                    continue
+                # Thinking-tag stripping makes Codeblock.start relative to a
+                # shortened string. Neutralize only those delimiters for this
+                # position pass, preserving all offsets and line boundaries.
+                prefix = re.sub(
+                    r"</?(?:think|thinking)>",
+                    lambda m: " " * len(m.group()),
+                    "\n".join(lines[prefix_start : i + 1]),
+                )
+                next_prefix_start = prefix_start
+                for block in Codeblock.iter_from_markdown(prefix):
+                    if block.start is not None:
+                        body_lines = (
+                            block.content.count("\n") + 1 if block.content else 0
+                        )
+                        start_line = prefix_start + block.start
+                        close_line = start_line + body_lines + 1
+                        start = offsets[start_line]
+                        end = min(offsets[close_line + 1], len(text))
+                        recovered[start] = max(recovered.get(start, end), end)
+                        # Executable blocks close unambiguously outside their
+                        # heredocs/strings. Later prose cannot extend them, so
+                        # do not replay them at every subsequent closing fence.
+                        if (
+                            block.lang in {"shell", "ipython"}
+                            and "<<" not in block.content
+                        ):
+                            next_prefix_start = close_line + 1
+                prefix_start = next_prefix_start
+            # A recovered block owns its literal fences, including apparent
+            # openers whose basic range extends beyond the real closing fence.
+            # Rescan the suffix instead of merging those false overlapping
+            # ranges: the next real block may not have been discovered at all.
+            ranges: list[tuple[int, int]] = []
+            basic = iter(_codeblock_char_ranges(text))
+            scan_start = 0
+            while entry := next(basic, None):
+                start, end = entry
+                start += scan_start
+                end += scan_start
+                recovered_end = max(end, recovered.get(start, end))
+                ranges.append((start, recovered_end))
+                if recovered_end != end:
+                    # Only changed ownership invalidates the remaining basic
+                    # ranges. Ordinary blocks share one scan, not N suffix scans.
+                    scan_start = recovered_end
+                    basic = iter(_codeblock_char_ranges(text[scan_start:]))
+            return ranges
+
+        def body_ranges(text: str) -> list[tuple[int, int]]:
+            fenced_ranges = fence_ranges(text)
+            ranges = list(fenced_ranges)
+            search_from = 0
+            while match := toolcall_re.search(text, search_from):
+                block_end = next(
+                    (
+                        end
+                        for start, end in fenced_ranges
+                        if start <= match.start() < end
+                    ),
+                    None,
+                )
+                if block_end is not None:
+                    search_from = block_end
+                    continue
+                end = find_json_end(text, match.start(3))
+                if end is None:
+                    break
+                ranges.append((match.start(), end))
+                search_from = end
+            return ranges
+
+        non_xml = content
+        ranges = body_ranges(non_xml)
+        xml_ranges: list[tuple[int, int]] = []
+        # Consume comments/CDATA as units both outside and inside wrappers.
+        # Skip openers owned by native/fenced bodies before consuming their
+        # apparent closing delimiter, which may belong to a later real call.
+        xml_pattern = re.compile(
+            r"<!--.*?-->|<!\[CDATA\[.*?\]\]>|<(tool-use|function_calls)>"
+            r"(?><!\[CDATA\[.*?\]\]>|<!--.*?-->|(?!<!\[CDATA\[|<!--).)*?</\1>"
+            r"|^<(?P<thought>think|thinking)>.*?(?:</(?P=thought)>|\Z)",
+            re.DOTALL | re.MULTILINE,
+        )
+        search_from = 0
+        while match := xml_pattern.search(content, search_from):
+            body_end = next(
+                (end for start, end in ranges if start <= match.start() < end),
+                None,
+            )
+            if body_end is not None:
+                search_from = body_end
+                continue
+            # Reasoning owns its examples just like comments do. Only accept
+            # standalone tags outside fenced/native bodies; literal tags saved
+            # by a tool must not hide subsequent real calls.
+            if match.group("thought") is None:
+                xml_ranges.append((match.start(), match.end()))
+            # Mask the outer region before rebuilding body ranges: a fence
+            # opener in its body may have hidden a later real fenced block.
+            # Preserve offsets and line boundaries for every remaining pass.
+            masked = re.sub(r"[^\n]", " ", match.group())
+            non_xml = non_xml[: match.start()] + masked + non_xml[match.end() :]
+            if "```" in match.group() or toolcall_re.search(match.group()):
+                ranges = body_ranges(non_xml)
+            search_from = match.end()
+        calls: list[ToolUse] = []
+        for start, end in xml_ranges:
+            xml_content = re.sub(
+                r"<!\[CDATA\[.*?\]\]>|<!--.*?-->",
+                lambda match: re.sub(r"[^\n]", " ", match.group()),
+                content[start:end],
+                flags=re.DOTALL,
+            )
+            calls.extend(DatasetToolUse.iter_from_content(xml_content, "xml"))
+        for start, end in fence_ranges(non_xml):
+            # Thinking regions outside tools were already masked. Delimiters
+            # inside a surviving fenced body are literal tool arguments.
+            block_content = re.sub(
+                r"</?(?:think|thinking)>",
+                lambda match: " " * len(match.group()),
+                non_xml[start:end],
+            )
+            calls.extend(DatasetToolUse.iter_from_content(block_content, "markdown"))
+        # The native parser uses a simpler fence scanner. Mask complete parsed
+        # blocks first so literal fences cannot expose native examples either.
+        native_content = non_xml
+        for start, end in fence_ranges(non_xml):
+            native_content = (
+                native_content[:start]
+                + re.sub(r"[^\n]", " ", native_content[start:end])
+                + native_content[end:]
+            )
+        calls.extend(DatasetToolUse.iter_from_content(native_content, "tool"))
+        return calls
+
     counts: Counter[str] = Counter()
     for msg in messages:
         role = msg.get("role", "")
@@ -237,9 +489,12 @@ def _extract_tool_call_counts(messages: list[dict]) -> dict[str, int]:
             continue
         content = msg.get("content", "")
         if isinstance(content, str):
-            # Markdown tool-use pattern: ```tool_name\n...```
-            for m in re.finditer(r"```(\w[\w-]*)\n", content):
-                counts[m.group(1)] += 1
+            # Native alias resolution reads the context registry; on a cold
+            # context get_tools() creates an empty list. Isolate that lazy write
+            # while retaining any existing transport-name aliases for replay.
+            content = content.replace("\r\n", "\n").replace("\r", "\n")
+            for call in copy_context().run(parse, content):
+                counts[markdown_tools.get(call.tool, call.tool)] += 1
         elif isinstance(content, list):
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
@@ -337,7 +592,7 @@ def scan_sessions(
         if limit is not None and scanned >= limit:
             break
         conv_id = conv_path.parent.name
-        if not include_test and _is_test_conversation_id(conv_id):
+        if not include_test and is_test_conversation_id(conv_id):
             continue
         messages = _load_session_messages(conv_path)
         if not messages:
@@ -365,8 +620,9 @@ def extract_environments(
     """Yield ``TaskEnvironment`` instances from the local gptme session corpus.
 
     Each environment is derived from a session that produced at least
-    *min_commits* commits in *repo_path*.  Sessions with no matching commits
-    are skipped (they are not convertible into reproducible environments).
+    *min_commits* commits in *repo_path*. Only contiguous single-parent attributed
+    histories with an existing entry parent are supported. Unsupported histories
+    are skipped with a warning; foreign commits are never added to the solution.
 
     Args:
         repo_path: Git repository to mine for session-attributed commits.
@@ -401,9 +657,8 @@ def extract_environments(
             )
             continue
 
-        entry = _get_entry_commit(commits[0], repo)
+        entry = _get_solution_entry(session_id, commits, repo)
         if not entry:
-            logger.debug("Skipping %s: no parent commit for %s", session_id, commits[0])
             continue
 
         files_changed = _get_files_changed(commits, repo)
@@ -458,7 +713,7 @@ def corpus_stats(
     ):
         total += 1
         commits = _find_session_commits(session_id, repo)
-        if commits:
+        if commits and _get_solution_entry(session_id, commits, repo):
             convertible += 1
             files = _get_files_changed(commits, repo)
             categories[_categorise_files(files)] += 1

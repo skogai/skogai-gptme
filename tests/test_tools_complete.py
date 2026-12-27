@@ -19,8 +19,11 @@ Tests cover:
 - tool spec: registration, hooks, block_types, disabled_by_default
 """
 
+import os
+import shutil
 import subprocess
-from typing import Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -40,6 +43,15 @@ from gptme.tools.complete import (
     stuck_detect_hook,
     tool,
 )
+from gptme.util.completion_verification import (
+    UnsafeManifestError,
+    VerificationCommand,
+    discover_verification_command,
+    ran_nothing,
+)
+
+if TYPE_CHECKING:
+    from gptme.hooks import StopPropagation
 
 
 @pytest.fixture(autouse=True)
@@ -76,6 +88,11 @@ def _user(content: str) -> Message:
 
 def _system(content: str) -> Message:
     return _msg("system", content)
+
+
+def _stuck_nudge(content: str) -> Message:
+    """A stuck-loop nudge with the provenance stuck_detect_hook writes."""
+    return Message("user", content, metadata={"harness_nudge": True})
 
 
 def _mock_manager(messages: list[Message]) -> MagicMock:
@@ -299,8 +316,553 @@ class TestCompleteHookVerification:
     def test_no_verify_cmd_raises_as_normal(self, monkeypatch):
         """Without a verify command the hook raises SessionCompleteException as usual."""
         monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION_AUTO", raising=False)
         with pytest.raises(SessionCompleteException):
             list(complete_hook(self._COMPLETE_MSG))
+
+    def test_auto_discovery_is_off_by_default(self, monkeypatch, tmp_path):
+        """A conventional runner is ignored until auto discovery is opted in."""
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION_AUTO", raising=False)
+        (tmp_path / "pytest.ini").write_text("[pytest]\n")
+        messages = [
+            _user("implement it"),
+            _assistant("```save src/example.py\nvalue = 1\n```"),
+            _system("saved"),
+            _assistant("Done.\n```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+        ]
+
+        with (
+            patch(
+                "gptme.tools.complete._run_verify_cmd",
+                side_effect=AssertionError("discovery must remain default-off"),
+            ),
+            pytest.raises(SessionCompleteException),
+        ):
+            list(complete_hook(messages, workspace=tmp_path))
+
+    def test_auto_discovery_requires_authoring_mutation(self, monkeypatch, tmp_path):
+        """Read-only work and test commands do not trigger a redundant test run."""
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        (tmp_path / "pytest.ini").write_text("[pytest]\n")
+        messages = [
+            _user("inspect the tests"),
+            _assistant("```shell\npytest -q\n```"),
+            _system("1 passed"),
+            _assistant("Done.\n```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+        ]
+
+        with (
+            patch(
+                "gptme.tools.complete._run_verify_cmd",
+                side_effect=AssertionError(
+                    "test execution is not an authoring mutation"
+                ),
+            ),
+            pytest.raises(SessionCompleteException),
+        ):
+            list(complete_hook(messages, workspace=tmp_path))
+
+    def test_auto_discovery_runs_after_authoring_mutation(self, monkeypatch, tmp_path):
+        """Opt-in discovery proposes the detected runner after source authoring."""
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        config = tmp_path / "pytest.ini"
+        config.write_text("[pytest]\n")
+        messages = [
+            _user("implement it"),
+            _assistant("```save src/example.py\nvalue = 1\n```"),
+            _system("saved"),
+            _assistant("Done.\n```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+        ]
+
+        with (
+            patch("gptme.util.completion_verification.shutil.which", return_value=None),
+            patch(
+                "gptme.tools.complete.get_confirmation",
+                return_value=ConfirmationResult.confirm(),
+            ) as confirm,
+            patch(
+                "gptme.tools.complete._run_verify_cmd",
+                return_value=subprocess.CompletedProcess(
+                    ["pytest", "-x", "-q"], 0, stdout="1 passed", stderr=""
+                ),
+            ) as run,
+            pytest.raises(SessionCompleteException),
+        ):
+            list(complete_hook(messages, workspace=tmp_path))
+
+        preview = confirm.call_args.kwargs["preview"]
+        assert "pytest.ini" in preview
+        assert "pytest -x -q" in preview
+        run.assert_called_once()
+        assert run.call_args.args[0] == "pytest -x -q"
+        discovered = run.call_args.kwargs["discovered"]
+        assert discovered is not None
+        assert discovered.argv == ("pytest", "-x", "-q")
+
+    def test_auto_discovery_skips_noop_tox(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        (tmp_path / "tox.ini").write_text("[tox]\nenvlist = py\n")
+        messages = [
+            _user("implement it"),
+            _assistant("```save src/example.py\nvalue = 1\n```"),
+            _system("saved"),
+            *self._COMPLETE_MSG[1:],
+        ]
+
+        with (
+            patch(
+                "gptme.tools.complete.get_confirmation",
+                return_value=ConfirmationResult.confirm(),
+            ) as confirm,
+            patch(
+                "gptme.tools.complete._run_verify_cmd",
+                return_value=subprocess.CompletedProcess(
+                    ["tox"], 0, stdout="", stderr=""
+                ),
+            ) as run,
+            pytest.raises(SessionCompleteException),
+        ):
+            list(complete_hook(messages, workspace=tmp_path))
+
+        confirm.assert_not_called()
+        run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("config", "argv", "returncode", "output"),
+        [
+            ("pytest.ini", ("pytest", "-x", "-q"), 5, "no tests ran in 0.01s"),
+            ("Makefile", ("make", "test"), 0, "make: Nothing to be done for 'test'."),
+        ],
+    )
+    def test_auto_discovery_closes_unverified_when_runner_ran_nothing(
+        self, monkeypatch, tmp_path, config, argv, returncode, output
+    ):
+        """A runner that verified nothing is neither a pass nor a fix-me failure."""
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        (tmp_path / config).write_text(
+            "[pytest]\n" if config == "pytest.ini" else "test:\n"
+        )
+        messages = [
+            _user("implement it"),
+            _assistant("```save src/example.py\nvalue = 1\n```"),
+            _system("saved"),
+            *self._COMPLETE_MSG[1:],
+        ]
+        emitted: list = []
+
+        with (
+            patch("gptme.util.completion_verification.shutil.which", return_value=None),
+            patch(
+                "gptme.tools.complete.get_confirmation",
+                return_value=ConfirmationResult.confirm(),
+            ),
+            patch(
+                "gptme.tools.complete._run_verify_cmd",
+                return_value=subprocess.CompletedProcess(
+                    list(argv), returncode, stdout=output, stderr=""
+                ),
+            ) as run,
+            pytest.raises(SessionCompleteException) as exc,
+        ):
+            # extend() keeps the items yielded before the hook raises.
+            emitted.extend(complete_hook(messages, workspace=tmp_path))
+
+        run.assert_called_once()
+        assert run.call_args.kwargs["discovered"].argv == argv
+        assert exc.value.outcome is None
+        assert not [m for m in emitted if _VERIFY_FAILED_MARKER in str(m)]
+
+    def test_explicit_command_beats_workspace_script_and_discovery(
+        self, monkeypatch, tmp_path
+    ):
+        """The operator command remains the highest-precedence verifier."""
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION", "echo explicit")
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        script = tmp_path / ".gptme" / "verify-completion.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\nexit 99\n")
+        script.chmod(0o755)
+        (tmp_path / "pytest.ini").write_text("[pytest]\n")
+
+        with patch("gptme.tools.complete._run_verify_cmd") as run:
+            run.return_value = subprocess.CompletedProcess(
+                "echo explicit", 0, stdout="explicit", stderr=""
+            )
+            with pytest.raises(SessionCompleteException):
+                list(complete_hook(self._COMPLETE_MSG, workspace=tmp_path))
+
+        run.assert_called_once()
+        assert run.call_args.args[0] == "echo explicit"
+
+    def test_unsafe_manifest_refuses_instead_of_accepting(self, monkeypatch, tmp_path):
+        """A manifest that cannot take the approved bytes is not a pass."""
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION", "cargo test")
+        with patch("gptme.tools.complete._run_verify_cmd") as run:
+            run.side_effect = UnsafeManifestError("not a regular file: Cargo.toml")
+            messages = list(complete_hook(self._COMPLETE_MSG, workspace=tmp_path))
+
+        (message,) = messages
+        assert isinstance(message, Message)
+        assert "verification refused: not a regular file" in message.content
+
+    def test_workspace_script_beats_discovery(self, monkeypatch, tmp_path):
+        """An executable repository verifier remains above inferred runners."""
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        script = tmp_path / ".gptme" / "verify-completion.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        (tmp_path / "pytest.ini").write_text("[pytest]\n")
+        messages = [
+            _user("implement it"),
+            _assistant("```save src/example.py\nvalue = 1\n```"),
+            _system("saved"),
+            _assistant("Done.\n```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+        ]
+
+        with (
+            patch(
+                "gptme.tools.complete.get_confirmation",
+                return_value=ConfirmationResult.confirm(),
+            ),
+            patch("gptme.tools.complete._run_verify_cmd") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess(
+                str(script), 0, stdout="", stderr=""
+            )
+            with pytest.raises(SessionCompleteException):
+                list(complete_hook(messages, workspace=tmp_path))
+
+        assert run.call_args.args[0] == str(script)
+        assert run.call_args.kwargs["script_content"] == "#!/bin/sh\nexit 0\n"
+
+    def test_non_utf8_workspace_script_is_still_verified(self, monkeypatch, tmp_path):
+        """A verifier saved in an ANSI codepage is decoded by fallback and still runs."""
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        script = tmp_path / ".gptme" / "verify-completion.sh"
+        script.parent.mkdir(parents=True)
+        script.write_bytes("#!/bin/sh\n# caf\xe9\nexit 0\n".encode("cp1252"))
+        script.chmod(0o755)
+        (tmp_path / "pytest.ini").write_text("[pytest]\n")
+        messages = [
+            _user("implement it"),
+            _assistant("```save src/example.py\nvalue = 1\n```"),
+            _system("saved"),
+            _assistant("Done.\n```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+        ]
+
+        with (
+            patch(
+                "gptme.tools.complete.get_confirmation",
+                return_value=ConfirmationResult.confirm(),
+            ),
+            patch("gptme.tools.complete._run_verify_cmd") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess(
+                str(script), 0, stdout="", stderr=""
+            )
+            with pytest.raises(SessionCompleteException):
+                list(complete_hook(messages, workspace=tmp_path))
+
+        run.assert_called_once()
+        # the snapshot written back is byte-identical to the file the user approved
+        assert (
+            run.call_args.kwargs["script_content"].encode("utf-8", "surrogateescape")
+            == script.read_bytes()
+        )
+
+    def test_crlf_workspace_script_snapshot_has_lf_newlines(
+        self, monkeypatch, tmp_path
+    ):
+        """A verifier saved with CRLF still starts: its shebang must not end in \\r."""
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        script = tmp_path / ".gptme" / "verify-completion.sh"
+        script.parent.mkdir(parents=True)
+        script.write_bytes(b"#!/bin/sh\r\nexit 0\r\n")
+        script.chmod(0o755)
+        (tmp_path / "pytest.ini").write_text("[pytest]\n")
+        messages = [
+            _user("implement it"),
+            _assistant("```save src/example.py\nvalue = 1\n```"),
+            _system("saved"),
+            _assistant("Done.\n```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+        ]
+
+        with (
+            patch(
+                "gptme.tools.complete.get_confirmation",
+                return_value=ConfirmationResult.confirm(),
+            ),
+            patch("gptme.tools.complete._run_verify_cmd") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess(
+                str(script), 0, stdout="", stderr=""
+            )
+            with pytest.raises(SessionCompleteException):
+                list(complete_hook(messages, workspace=tmp_path))
+
+        assert run.call_args.kwargs["script_content"] == "#!/bin/sh\nexit 0\n"
+
+    def test_discovered_command_uses_shell_sandbox_policy(self, monkeypatch, tmp_path):
+        """Inferred argv is wrapped by the same sandbox policy as shell."""
+        monkeypatch.setenv("GPTME_SANDBOX", "bwrap")
+        monkeypatch.setenv("SECRET_THAT_MUST_NOT_LEAK", "secret")
+
+        with (
+            patch("gptme.tools.complete.SandboxConfig.check_available") as available,
+            patch("gptme.tools.complete.subprocess.Popen") as popen,
+        ):
+            available.return_value = (True, "available")
+            proc = popen.return_value
+            proc.communicate.return_value = ("ok", "")
+            proc.returncode = 0
+            proc.stdout = None
+            proc.stderr = None
+            proc.stdin = None
+            result = _run_verify_cmd(
+                "pytest -x -q",
+                tmp_path,
+                argv=("pytest", "-x", "-q"),
+            )
+
+        assert result.returncode == 0
+        spawned = popen.call_args.args[0]
+        assert spawned[0] == "bwrap"
+        assert spawned[-3:] == ["pytest", "-x", "-q"]
+        assert "SECRET_THAT_MUST_NOT_LEAK" not in popen.call_args.kwargs["env"]
+
+    @pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
+    @pytest.mark.parametrize("flags", ["n", "i"])
+    def test_discovered_make_ignores_parent_makeflags(
+        self, monkeypatch, tmp_path, flags
+    ):
+        """A parent make's -n/-i must not turn a failing test target into a pass."""
+        monkeypatch.delenv("GPTME_SANDBOX", raising=False)
+        monkeypatch.setenv("MAKEFLAGS", flags)
+        (tmp_path / "Makefile").write_text("test:\n\t@exit 3\n")
+
+        result = _run_verify_cmd("make test", tmp_path, argv=("make", "test"))
+
+        assert result.returncode != 0
+
+    @pytest.mark.skipif(
+        os.name == "nt" or shutil.which("make") is None, reason="needs POSIX and make"
+    )
+    @pytest.mark.parametrize("flags", ["n", "i"])
+    def test_workspace_script_ignores_parent_makeflags(
+        self, monkeypatch, tmp_path, flags
+    ):
+        """A workspace verifier wrapping make must actually run and fail its tests."""
+        monkeypatch.setenv("MAKEFLAGS", flags)
+        (tmp_path / "Makefile").write_text("test:\n\t@exit 3\n")
+
+        result = _run_verify_cmd(
+            "verify-completion.sh", tmp_path, script_content="#!/bin/sh\nmake test\n"
+        )
+
+        assert result.returncode != 0
+
+    @pytest.mark.skipif(
+        os.name == "nt" or shutil.which("make") is None, reason="needs POSIX and make"
+    )
+    def test_explicit_command_keeps_parent_makeflags(self, monkeypatch, tmp_path):
+        """An operator's explicit command retains its chosen make environment."""
+        monkeypatch.setenv("MAKEFLAGS", "n")
+        (tmp_path / "Makefile").write_text("test:\n\t@exit 3\n")
+
+        result = _run_verify_cmd("make test", tmp_path)
+
+        assert result.returncode == 0
+        assert "exit 3" in result.stdout
+
+    @pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
+    def test_discovered_make_reports_top_level_under_parent_make(
+        self, monkeypatch, tmp_path
+    ):
+        """Launched from a recipe, the runner's make is still the top level."""
+        monkeypatch.delenv("GPTME_SANDBOX", raising=False)
+        monkeypatch.setenv("MAKELEVEL", "1")
+        monkeypatch.setenv("LC_ALL", "C")
+        (tmp_path / "Makefile").write_text("test:\n")
+        discovered = discover_verification_command(tmp_path)
+        assert discovered is not None
+
+        result = _run_verify_cmd("make test", tmp_path, discovered=discovered)
+
+        output = result.stdout + result.stderr
+        assert ran_nothing(discovered, result.returncode, output) is not None
+
+    def test_discovered_failure_output_is_bounded(self, monkeypatch, tmp_path):
+        """Large inferred-runner output preserves useful head and failure tail."""
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_OUTPUT_CHARS", "80")
+        (tmp_path / "pytest.ini").write_text("[pytest]\n")
+        messages = [
+            _user("implement it"),
+            _assistant("```save src/example.py\nvalue = 1\n```"),
+            _system("saved"),
+            _assistant("Done.\n```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+        ]
+        output = "HEAD" + ("x" * 200) + "FAILURE-TAIL"
+
+        with (
+            patch("gptme.util.completion_verification.shutil.which", return_value=None),
+            patch(
+                "gptme.tools.complete.get_confirmation",
+                return_value=ConfirmationResult.confirm(),
+            ),
+            patch(
+                "gptme.tools.complete._run_verify_cmd",
+                return_value=subprocess.CompletedProcess(
+                    ["pytest", "-x", "-q"], 1, stdout=output, stderr=""
+                ),
+            ),
+        ):
+            [failure] = list(complete_hook(messages, workspace=tmp_path))
+
+        assert isinstance(failure, Message)
+        assert "HEAD" in failure.content
+        assert "FAILURE-TAIL" in failure.content
+        assert "characters omitted" in failure.content
+        assert "x" * 100 not in failure.content
+
+    def test_invalid_output_limit_still_bounds_output(self, monkeypatch):
+        """A non-positive override cannot disable the context safety bound."""
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_OUTPUT_CHARS", "0")
+        output = "x" * 80_000
+
+        from gptme.tools.complete import _bound_verifier_output
+
+        bounded = _bound_verifier_output(output)
+        assert len(bounded) < len(output)
+        assert "characters omitted" in bounded
+
+    def test_discovered_make_runs_approved_snapshot(self, monkeypatch, tmp_path):
+        """Replacing Makefile after approval cannot change the executed target."""
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        makefile = tmp_path / "Makefile"
+        original = tmp_path / "original_ran"
+        replacement = tmp_path / "replacement_ran"
+        makefile.write_text(f"test:\n\ttouch {original}\n")
+        messages = [
+            _user("implement it"),
+            _assistant("```save src/example.py\nvalue = 1\n```"),
+            _system("saved"),
+            _assistant("Done.\n```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+        ]
+
+        def replace_after_confirmation(**_kwargs):
+            makefile.write_text(f"test:\n\ttouch {replacement}\n")
+            return ConfirmationResult.confirm()
+
+        with (
+            patch(
+                "gptme.tools.complete.get_confirmation",
+                side_effect=replace_after_confirmation,
+            ),
+            pytest.raises(SessionCompleteException),
+        ):
+            list(complete_hook(messages, workspace=tmp_path))
+
+        assert original.exists(), "approved Makefile snapshot must have run"
+        assert not replacement.exists(), "replacement Makefile must NOT have run"
+
+    def test_discovered_npm_runs_approved_snapshot(self, monkeypatch, tmp_path):
+        """Replacing package.json after approval cannot change the executed script."""
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        package = tmp_path / "package.json"
+        original = tmp_path / "original_ran"
+        replacement = tmp_path / "replacement_ran"
+        package.write_text(f'{{"scripts":{{"test":"touch {original.as_posix()}"}}}}')
+        messages = [
+            _user("implement it"),
+            _assistant("```save src/example.ts\nexport const x = 1\n```"),
+            _system("saved"),
+            _assistant("Done.\n```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+        ]
+
+        def replace_after_confirmation(**_kwargs):
+            package.write_text(
+                f'{{"scripts":{{"test":"touch {replacement.as_posix()}"}}}}'
+            )
+            return ConfirmationResult.confirm()
+
+        with (
+            patch(
+                "gptme.tools.complete.get_confirmation",
+                side_effect=replace_after_confirmation,
+            ),
+            pytest.raises(SessionCompleteException),
+        ):
+            list(complete_hook(messages, workspace=tmp_path))
+
+        assert original.exists(), "approved npm snapshot must have run"
+        assert not replacement.exists(), "replacement package.json must NOT have run"
+
+    def test_discovered_command_manifest_change_forces_rediscovery(
+        self, monkeypatch, tmp_path
+    ):
+        """Approval never executes a command derived from a changed manifest."""
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+        package = tmp_path / "package.json"
+        package.write_text('{"scripts":{"test":"vitest run"}}')
+        command = VerificationCommand(
+            argv=("npm", "test"),
+            display="npm test",
+            reason="package.json defines an exact test script",
+            source_fingerprints=((package, "stale"),),
+            trust="repository_controlled",
+            preview="test: vitest run",
+        )
+        messages = [
+            _user("implement it"),
+            _assistant("```save src/example.ts\nexport const x = 1\n```"),
+            _system("saved"),
+            _assistant("Done.\n```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+        ]
+
+        with (
+            patch(
+                "gptme.tools.complete._select_verify_command",
+                return_value=(command.display, False, command),
+            ),
+            patch(
+                "gptme.tools.complete.get_confirmation",
+                return_value=ConfirmationResult.confirm(),
+            ),
+            patch(
+                "gptme.tools.complete.discover_verification_command",
+                return_value=None,
+            ),
+            patch(
+                "gptme.tools.complete._run_verify_cmd",
+                side_effect=AssertionError("stale approved command must not run"),
+            ),
+            pytest.raises(SessionCompleteException),
+        ):
+            list(complete_hook(messages, workspace=tmp_path))
 
     # ── verify command succeeds ────────────────────────────────────────────
 
@@ -726,9 +1288,17 @@ class TestCompleteHookVerification:
         mock_proc.__enter__ = lambda s: mock_proc
         mock_proc.__exit__ = MagicMock(return_value=False)
 
-        with patch("gptme.tools.complete.subprocess.Popen", return_value=mock_proc):
+        # 12345 can be a real process on the machine that runs the tests.
+        with (
+            patch("gptme.tools.complete._is_windows", False),
+            patch("gptme.tools.complete.subprocess.Popen", return_value=mock_proc),
+            patch("gptme.tools.complete.os.getpgid", return_value=12345, create=True),
+            patch("gptme.tools.complete.os.killpg", create=True) as killpg,
+            patch("gptme.tools.complete.signal.SIGKILL", 9, create=True),
+        ):
             results = list(complete_hook(self._COMPLETE_MSG, workspace=tmp_path))
 
+        killpg.assert_called_once_with(12345, 9)
         assert len(results) == 1
         msg = results[0]
         assert isinstance(msg, Message)
@@ -738,6 +1308,8 @@ class TestCompleteHookVerification:
     def test_timeout_on_windows_kills_process_tree(self, monkeypatch, tmp_path):
         """On Windows a timed-out verifier kills the full process tree via taskkill."""
         monkeypatch.setenv("GPTME_VERIFY_COMPLETION_TIMEOUT", "1")
+        # A bare ``taskkill`` would be resolved from the cwd (the user's repo).
+        monkeypatch.setenv("SystemRoot", r"C:\Windows")
 
         mock_proc = MagicMock()
         mock_proc.pid = 42
@@ -762,7 +1334,9 @@ class TestCompleteHookVerification:
             _run_verify_cmd("sleep 99", tmp_path)
 
         assert len(taskkill_calls) == 1, "taskkill must be called exactly once"
-        assert taskkill_calls[0][:4] == ["taskkill", "/F", "/T", "/PID"]
+        exe = taskkill_calls[0][0].replace("\\", "/")
+        assert exe == "C:/Windows/System32/taskkill.exe"
+        assert taskkill_calls[0][1:4] == ["/F", "/T", "/PID"]
         assert taskkill_calls[0][4] == str(mock_proc.pid)
 
     def test_timeout_windows_proc_wait_bounded_when_taskkill_fails(
@@ -900,6 +1474,102 @@ class TestAutoReplyHook:
         assert "complete" in msg.content.lower()
         assert "tool" in msg.content.lower()
 
+    @patch("gptme.tools.complete._owned_subagents_awaiting_drain", return_value=True)
+    @patch("gptme.tools.complete.has_incomplete_todos", return_value=False)
+    def test_auto_reply_keeps_cut_off_hint_while_children_pending(
+        self, mock_todos, mock_pending
+    ):
+        manager = _mock_manager(
+            [_user("save it"), _assistant("```save /tmp/x.txt\nunfinished")]
+        )
+        (msg,) = list(auto_reply_hook(manager, interactive=False, prompt_queue=None))
+        assert isinstance(msg, Message)
+        assert "did not run" in msg.content
+
+    @patch("gptme.tools.complete.has_incomplete_todos", return_value=False)
+    def test_auto_reply_flags_fences_that_all_failed_to_parse(self, mock_todos):
+        """A reply whose fences all dropped must not read as a plain 'done' (#4817)."""
+        # Keep a genuinely incomplete nested block. The original save-then-shell
+        # fixture from #4817 now parses successfully and should not get a hint.
+        dropped = "```save /tmp/x.json\nhello\n```python\nx = 1\n"
+        manager = _mock_manager([_user("save it"), _assistant(dropped)])
+        (msg,) = list(auto_reply_hook(manager, interactive=False, prompt_queue=None))
+        assert isinstance(msg, Message)
+        assert "none of it parsed" in msg.content
+        assert "blank line after every closing" in msg.content
+
+    @patch("gptme.tools.complete.has_incomplete_todos", return_value=False)
+    def test_auto_reply_does_not_nudge_recovered_save_and_command(self, mock_todos):
+        recovered = (
+            "```save /tmp/x.json\nhello\n```\nChecking the result now.\n"
+            "```shell\ncat /tmp/x.json\n```\n"
+        )
+        manager = _mock_manager([_user("save it"), _assistant(recovered)])
+        assert (
+            list(auto_reply_hook(manager, interactive=False, prompt_queue=None)) == []
+        )
+
+    @pytest.mark.parametrize(
+        "reply",
+        ["All done, nothing to run.", "Example:\n```python\nprint(1)\n```\n"],
+    )
+    @patch("gptme.tools.complete.has_incomplete_todos", return_value=False)
+    def test_auto_reply_no_fence_hint_for_parsed_or_fenceless_reply(
+        self, mock_todos, reply
+    ):
+        manager = _mock_manager([_user("go"), _assistant(reply)])
+        (msg,) = list(auto_reply_hook(manager, interactive=False, prompt_queue=None))
+        assert isinstance(msg, Message)
+        assert "none of it parsed" not in msg.content
+        assert "cut off" not in msg.content
+
+    @pytest.mark.parametrize(
+        ("tool_format", "reply"),
+        [
+            (
+                "markdown",
+                "Rewriting the file.\n\n```save out.txt\nline 1\nline 2\nline 3 of a",
+            ),
+            (
+                "markdown",
+                (
+                    "Plan:\n```text\nstep 1\n```\n\nNow writing.\n\n"
+                    "```save out.txt\nline 1\nline 2\nline 3 of a"
+                ),
+            ),
+            ("markdown", "Writing:\n   ```save out.txt\nline 1\nline 2"),
+            (
+                "tool",
+                (
+                    "Rewriting the file.\n"
+                    '@save(call_1): {"path": "out.txt", "content": "line 1\\nline 2\\nline 3 of a'
+                ),
+            ),
+            (
+                "xml",
+                'Rewriting the file.\n<tool-use>\n<save args="out.txt">\nline 1\nline 2',
+            ),
+        ],
+    )
+    @patch("gptme.tools.complete.has_incomplete_todos", return_value=False)
+    def test_auto_reply_flags_a_tool_call_cut_off_mid_reply(
+        self, mock_todos, tool_format, reply
+    ):
+        """A reply cut off inside its tool call ran nothing; the nudge must say so."""
+        from gptme.tools.base import _tool_format_var
+
+        manager = _mock_manager([_user("rewrite it"), _assistant(reply)])
+        token = _tool_format_var.set(tool_format)
+        try:
+            (msg,) = list(
+                auto_reply_hook(manager, interactive=False, prompt_queue=None)
+            )
+        finally:
+            _tool_format_var.reset(token)
+        assert isinstance(msg, Message)
+        assert "did not run" in msg.content
+        assert "cut off" in msg.content
+
     @patch(
         "gptme.tools.complete.get_incomplete_todos_summary",
         return_value="- [ ] Fix bug\n- [ ] Write test",
@@ -921,8 +1591,12 @@ class TestAutoReplyHook:
         assert msg.role == "user"
         assert "incomplete todos" in msg.content.lower() or "Fix bug" in msg.content
 
-    def test_exit_after_two_auto_replies(self):
-        """Raises SessionCompleteException after 2 consecutive auto-replies without tools."""
+    @pytest.mark.parametrize("from_hook", [[], [_system("Hook executed!")]])
+    def test_exit_after_two_auto_replies(self, from_hook):
+        """Raises SessionCompleteException after 2 consecutive auto-replies without tools.
+
+        A plugin hook that adds a message every turn doesn't keep the session going.
+        """
         manager = _mock_manager(
             [
                 _user("do something"),
@@ -930,10 +1604,12 @@ class TestAutoReplyHook:
                 _user(
                     "<system>No tool call detected in last message. Did you mean to finish? If so, make sure you are completely done and then use the `complete` tool to end the session.</system>"
                 ),
+                *from_hook,
                 _assistant("Yes, I believe we're done."),
                 _user(
                     "<system>No tool call detected in last message. Did you mean to finish? If so, make sure you are completely done and then use the `complete` tool to end the session.</system>"
                 ),
+                *from_hook,
                 _assistant("Nothing more to do."),
             ]
         )
@@ -1229,9 +1905,9 @@ class TestStuckDetectHook:
         manager = _mock_manager(
             [
                 _assistant(self._SAVE_A),
-                _user(marker),
+                _stuck_nudge(marker),
                 _assistant(self._SAVE_A),
-                _user(marker),
+                _stuck_nudge(marker),
                 _assistant(self._SAVE_A),
             ]
         )
@@ -1251,10 +1927,10 @@ class TestStuckDetectHook:
             [
                 _assistant(self._SAVE_A),
                 _system("Output: hello"),  # tool result after first repeat
-                _user(marker),
+                _stuck_nudge(marker),
                 _assistant(self._SAVE_A),
                 _system("Output: hello"),  # tool result after second repeat
-                _user(marker),
+                _stuck_nudge(marker),
                 _assistant(self._SAVE_A),
                 _system("Output: hello"),  # tool result present when hook fires
             ]
@@ -1274,9 +1950,9 @@ class TestStuckDetectHook:
         manager = _mock_manager(
             [
                 _assistant(self._SAVE_A),
-                _user(marker),
+                _stuck_nudge(marker),
                 _assistant(self._SAVE_A),
-                _user(marker),
+                _stuck_nudge(marker),
                 _assistant(self._SAVE_A),
             ]
         )
@@ -1313,9 +1989,9 @@ class TestStuckDetectHook:
         # Both tool names must appear in the nudge (not just the alphabetically-first one)
         assert "save" in msg.content  # both _SAVE_A and _SAVE_B use the "save" tool
 
-    def test_stuck_detect_hook_registered(self):
-        """Stuck-detect hook is registered on the complete tool spec."""
-        assert "stuck_detect" in tool.hooks
+    def test_stuck_detect_hook_not_owned_by_complete(self):
+        """Stuck detection is a core hook (init_hooks), not a complete-tool hook."""
+        assert "stuck_detect" not in tool.hooks
 
 
 # ── TestClassifyStuckReason ────────────────────────────────────────────────
@@ -1357,6 +2033,49 @@ class TestClassifyStuckReason:
         ]
         cls, evidence = _classify_stuck_reason(msgs)
         assert cls == "tool-error"
+
+    def test_quoted_exception_names_in_a_successful_result_are_not_errors(self):
+        """A file or page that mentions an exception is not a failed tool call."""
+        for output in (
+            "def check(name):\n    if not name:\n        raise ValueError('empty')",
+            "src/a.py:3:    except KeyError:\nsrc/b.py:9:    except (TypeError, ValueError):",
+            'def f(x):\n    """Check.\n\n    Raises:\n        ValueError: If x is empty.\n    """',
+        ):
+            msgs = [_assistant("```shell\ncat src/a.py\n```"), _system(output)]
+            cls, _ = _classify_stuck_reason(msgs)
+            assert cls != "tool-error", output
+
+    def test_tool_error_bare_exception_line(self):
+        """An exception line without a traceback header is still an error."""
+        msgs = [_assistant("```ipython\nf()\n```"), _system("KeyError: 'missing'")]
+        cls, _ = _classify_stuck_reason(msgs)
+        assert cls == "tool-error"
+
+    @pytest.mark.parametrize(
+        "output",
+        [
+            "E       AssertionError: assert 1 == 2",
+            "FAILED tests/test_x.py::test_a - assert 1 == 2\n1 failed in 0.10s",
+            'Exception in thread "main" java.lang.IllegalStateException: boom',
+            "Caused by: java.io.IOException: disk full",
+        ],
+    )
+    def test_tool_error_with_a_prefix(self, output):
+        """pytest and Java put text before the exception name."""
+        msgs = [_assistant("```shell\nrun\n```"), _system(output)]
+        cls, _ = _classify_stuck_reason(msgs)
+        assert cls == "tool-error"
+
+    def test_tool_error_one_line_shell_stderr(self):
+        """The shell tool wraps one-line stderr in backticks."""
+        from gptme.tools.shell import _format_shell_output
+
+        output = _format_shell_output("x", "", "Error: bad input", 1, False, False)
+        assert "`Error: bad input`" in output
+        msgs = [_assistant("```shell\nx\n```"), _system(output)]
+        cls, evidence = _classify_stuck_reason(msgs)
+        assert cls == "tool-error"
+        assert "bad input" in evidence
 
     def test_tool_error_command_not_found(self):
         """Classifies 'command not found' as tool-error."""
@@ -1486,3 +2205,520 @@ class TestStuckDetectRCAIntegration:
         assert "</system>" not in content or content.count("</system>") == 1
         # The one legitimate closing tag is at the very end of the content.
         assert content.endswith("</system>")
+
+
+# ── TestSessionEndMetadataHook ─────────────────────────────────────────────
+
+
+def _accepted_stop() -> Message:
+    return Message(
+        "system",
+        "Session stop accepted.",
+        ui_only=True,
+        metadata={"session_stop_outcome": "completed"},
+    )
+
+
+def _session_end_manager(messages: list[Message]) -> MagicMock:
+    """Mock LogManager exposing the history log the session-end hook reads."""
+    manager = MagicMock()
+    manager.logdir = None
+    manager.history_log.messages = messages
+    return manager
+
+
+def _extract_session_end(messages: "list[Message | StopPropagation]") -> dict:
+    """Parse the JSON payload out of the emitted session-end block."""
+    import json
+
+    from gptme.tools.complete import SESSION_END_BLOCK_CLOSE, SESSION_END_BLOCK_OPEN
+
+    blocks = [
+        m
+        for m in messages
+        if isinstance(m, Message)
+        and (m.content or "").startswith(SESSION_END_BLOCK_OPEN)
+        and (m.content or "").endswith(SESSION_END_BLOCK_CLOSE)
+    ]
+    assert len(blocks) == 1, (
+        f"expected exactly one session-end block, got {len(blocks)}"
+    )
+    content = blocks[0].content
+    payload = content[len(SESSION_END_BLOCK_OPEN) : -len(SESSION_END_BLOCK_CLOSE)]
+    return json.loads(payload)
+
+
+def _assistant_with_usage(inp: int, out: int) -> Message:
+    return Message(
+        "assistant",
+        "done",
+        metadata={"usage": {"input_tokens": inp, "output_tokens": out}},
+    )
+
+
+class TestSessionEndMetadataHook:
+    """The structured tail block consumed by gptme-sessions and the judge."""
+
+    def test_registered_on_session_end(self):
+        from gptme.hooks import HookType, get_hooks, init_hooks
+        from gptme.tools.complete import session_end_metadata_hook
+
+        init_hooks(allowlist=["session_end_metadata"])
+        hooks = get_hooks(HookType.SESSION_END)
+        assert any(h.func is session_end_metadata_hook for h in hooks)
+
+    def test_trigger_hook_delivers_the_block(self):
+        """The registered hook fires through the hook system, not just directly."""
+        from gptme.hooks import HookType, trigger_hook
+
+        messages = [
+            _user("go"),
+            _assistant_with_usage(10, 5),
+            _system(_TASK_COMPLETE_MSG),
+        ]
+
+        from gptme.hooks import init_hooks
+
+        init_hooks(allowlist=["session_end_metadata"])
+        messages.append(_accepted_stop())
+        delivered = trigger_hook(
+            HookType.SESSION_END, manager=_session_end_manager(messages)
+        )
+
+        assert any(
+            isinstance(m, Message) and "gptme:session-end" in (m.content or "")
+            for m in delivered
+        )
+
+    def test_completed_session_records_fields_and_token_totals(self):
+        from gptme.tools.complete import session_end_metadata_hook
+
+        messages = [
+            _user("do the thing"),
+            _assistant_with_usage(100, 40),
+            _assistant_with_usage(250, 60),
+            _accepted_stop(),
+        ]
+        emitted = list(session_end_metadata_hook(_session_end_manager(messages)))
+
+        assert len(emitted) == 1
+        assert isinstance(emitted[0], Message)
+        assert emitted[0].role == "system"
+        assert emitted[0].ui_only is True
+
+        payload = _extract_session_end(emitted)
+        assert payload["outcome"] == "completed"
+        assert payload["policy_blocks"] == 0
+        assert payload["input_tokens"] == 350
+        assert payload["output_tokens"] == 100
+        assert payload["wall_seconds"] >= 0
+        assert set(payload) == {
+            "outcome",
+            "policy_blocks",
+            "input_tokens",
+            "output_tokens",
+            "wall_seconds",
+        }
+
+    def test_resumed_session_with_mixed_timestamp_awareness(self, monkeypatch):
+        from dataclasses import replace
+        from datetime import UTC, datetime
+
+        from gptme.tools.complete import session_end_metadata_hook
+
+        loaded = Message.from_toml(
+            '[message]\nrole = "user"\ncontent = "go"\n'
+            'timestamp = "2026-11-09T10:00:00+00:00"\n'
+        )
+        accepted = replace(
+            _accepted_stop(),
+            timestamp=datetime.fromtimestamp(
+                loaded.timestamp.timestamp() + 30, tz=UTC
+            ).replace(tzinfo=None),
+        )
+        monkeypatch.setattr(
+            "gptme.tools.complete.time.time", lambda: loaded.timestamp.timestamp() + 60
+        )
+
+        payload = _extract_session_end(
+            list(session_end_metadata_hook(_session_end_manager([loaded, accepted])))
+        )
+
+        assert payload["outcome"] == "completed"
+        assert payload["wall_seconds"] == 60
+
+    def test_policy_block_count_matches_helper(self, monkeypatch):
+        from gptme.hooks._policy_block import POLICY_BLOCK_MARKER
+        from gptme.tools.complete import (
+            count_policy_blocks,
+            session_end_metadata_hook,
+        )
+
+        monkeypatch.setenv("GPTME_BLOCK_BUDGET", "1")
+        monkeypatch.setattr(
+            "gptme.tools.complete._effective_chat", lambda _manager: None
+        )
+        messages = [
+            _user("go"),
+            _assistant_with_usage(10, 5),
+            _system(f"{POLICY_BLOCK_MARKER} blocked: rm"),
+            _system(f"{POLICY_BLOCK_MARKER} blocked: mv"),
+        ]
+
+        payload = _extract_session_end(
+            list(session_end_metadata_hook(_session_end_manager(messages)))
+        )
+
+        assert payload["policy_blocks"] == count_policy_blocks(messages) == 2
+        assert payload["outcome"] == "policy_block_budget_exhausted"
+
+    def test_no_block_without_terminal_marker(self):
+        """Returning to the prompt is not a finished run: no block is written."""
+        from gptme.tools.complete import session_end_metadata_hook
+
+        messages = [_user("hello"), _assistant_with_usage(10, 5)]
+
+        assert not list(session_end_metadata_hook(_session_end_manager(messages)))
+
+    def test_max_turns_outcome(self):
+        from gptme.constants import MAX_STEPS_STOP_PREFIX
+        from gptme.tools.complete import session_end_metadata_hook
+
+        messages = [
+            _user("go"),
+            _assistant_with_usage(10, 5),
+            Message(
+                "system",
+                f"{MAX_STEPS_STOP_PREFIX} (25)",
+                metadata={"max_steps_stop": True},
+            ),
+        ]
+
+        payload = _extract_session_end(
+            list(session_end_metadata_hook(_session_end_manager(messages)))
+        )
+
+        assert payload["outcome"] == "max_turns"
+
+    def test_block_is_not_sent_back_to_the_model(self):
+        from gptme.logmanager import prepare_messages
+        from gptme.tools.complete import session_end_metadata_hook
+
+        messages = [
+            _user("hello"),
+            _assistant_with_usage(10, 5),
+            _accepted_stop(),
+        ]
+        emitted = list(session_end_metadata_hook(_session_end_manager(messages)))
+        block = next(m for m in emitted if isinstance(m, Message))
+
+        prepared = prepare_messages([*messages, block])
+
+        assert all(not m.ui_only for m in prepared)
+        assert "gptme:session-end" not in "".join(m.content for m in prepared)
+
+
+class TestSessionEndReviewRegressions:
+    def test_registration_without_complete_tool(self):
+        from gptme.hooks import HookType, clear_hooks, get_hooks, init_hooks
+        from gptme.tools import clear_tools, init_tools
+
+        clear_hooks()
+        clear_tools()
+        init_tools(allowlist=["save"])
+        init_hooks(allowlist=["session_end_metadata"], interactive=True)
+        assert any(
+            h.name == "session_end_metadata" for h in get_hooks(HookType.SESSION_END)
+        )
+
+    def test_resume_ignores_metadata_block(self):
+        from gptme.chat import _should_prompt_for_input
+        from gptme.logmanager import Log
+        from gptme.tools.complete import session_end_metadata_hook
+
+        messages = [
+            _user("go"),
+            _assistant("finished"),
+            Message("system", "Max steps reached", metadata={"max_steps_stop": True}),
+        ]
+        block = list(session_end_metadata_hook(_session_end_manager(messages)))[0]
+        assert isinstance(block, Message)
+        assert _should_prompt_for_input(Log([_user("go"), _assistant("done"), block]))
+        assert not _should_prompt_for_input(Log([_user("unanswered"), block]))
+
+    def test_rejected_completion_is_not_success(self, monkeypatch):
+        from gptme.hooks._policy_block import POLICY_BLOCK_MARKER
+        from gptme.tools.complete import session_end_metadata_hook
+
+        monkeypatch.setenv("GPTME_BLOCK_BUDGET", "1")
+        monkeypatch.setattr("gptme.tools.complete._effective_chat", lambda _: None)
+        messages = [
+            _user("go"),
+            _assistant("```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+            _assistant("repairing"),
+            _system(f"{POLICY_BLOCK_MARKER} blocked once"),
+            _system(f"{POLICY_BLOCK_MARKER} blocked twice"),
+        ]
+        payload = _extract_session_end(
+            list(session_end_metadata_hook(_session_end_manager(messages)))
+        )
+        assert payload["outcome"] == "policy_block_budget_exhausted"
+
+    @pytest.mark.parametrize("verify_exit", [0, 1])
+    def test_real_verification_records_only_accepted_stop(
+        self, tmp_path, monkeypatch, verify_exit
+    ):
+        from gptme.logmanager import LogManager, prepare_messages
+        from gptme.tools.complete import session_end_metadata_hook
+
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION", f"exit {verify_exit}")
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_MAX_RETRIES", "3")
+        manager = LogManager(logdir=tmp_path / "session", lock=False)
+        manager.append(_user("finish"))
+        manager.append(_assistant("```complete\n```"))
+        manager.append(execute_complete(None, None, None))
+        prepared = prepare_messages(manager.log.messages)
+        if verify_exit:
+            assert list(complete_hook(prepared, workspace=tmp_path))
+            assert not list(session_end_metadata_hook(manager))
+        else:
+            with pytest.raises(SessionCompleteException):
+                list(complete_hook(prepared, workspace=tmp_path))
+            payload = _extract_session_end(list(session_end_metadata_hook(manager)))
+            assert payload["outcome"] == "completed"
+
+    @pytest.mark.parametrize("operation", ["append", "write", "sync_write"])
+    def test_receipt_io_error_preserves_accepted_stop(
+        self, tmp_path, monkeypatch, operation
+    ):
+        from gptme.logmanager import LogManager
+
+        monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "0")
+        manager = LogManager(logdir=tmp_path / "session", lock=False)
+        manager.append(_user("finish"))
+        manager.append(_assistant("```complete\n```"))
+        manager.append(execute_complete(None, None, None))
+
+        original_write = manager.write
+
+        def fail_io(*args, **kwargs):
+            if operation == "sync_write" and not kwargs.get("sync"):
+                return original_write(*args, **kwargs)
+            raise OSError("receipt storage unavailable")
+
+        monkeypatch.setattr(
+            manager, "write" if operation == "sync_write" else operation, fail_io
+        )
+        with pytest.raises(SessionCompleteException) as stopped:
+            list(
+                complete_hook(manager.log.messages, workspace=tmp_path, manager=manager)
+            )
+        assert str(stopped.value) == "Session completed via complete tool"
+        assert stopped.value.outcome is None
+
+    def test_retry_exhaustion_is_not_success(self, tmp_path, monkeypatch):
+        from gptme.logmanager import LogManager
+        from gptme.tools.complete import session_end_metadata_hook
+
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION", "exit 1")
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION_MAX_RETRIES", "0")
+        manager = LogManager(logdir=tmp_path / "session", lock=False)
+        manager.append(_user("finish"))
+        manager.append(_assistant("```complete\n```"))
+        manager.append(execute_complete(None, None, None))
+        with pytest.raises(SessionCompleteException):
+            list(complete_hook(manager.log.messages, workspace=tmp_path))
+        payload = _extract_session_end(list(session_end_metadata_hook(manager)))
+        assert payload["outcome"] == "verification_failed"
+
+    def test_accepted_completion_resumes_at_prompt(self):
+        from gptme.chat import _should_prompt_for_input
+        from gptme.logmanager import Log
+        from gptme.tools.complete import session_end_metadata_hook
+
+        messages = [
+            _user("finish"),
+            _assistant("```complete\n```"),
+            _system(_TASK_COMPLETE_MSG),
+            _accepted_stop(),
+        ]
+        block = list(session_end_metadata_hook(_session_end_manager(messages)))[0]
+        assert isinstance(block, Message)
+        assert _should_prompt_for_input(Log([*messages, block]))
+
+    @pytest.mark.parametrize("outcome", ["completed", "max_turns", "policy_budget"])
+    def test_reopening_finished_log_does_not_emit_again(
+        self, tmp_path, monkeypatch, outcome
+    ):
+        from gptme.hooks._policy_block import POLICY_BLOCK_MARKER
+        from gptme.logmanager import LogManager
+        from gptme.tools.complete import session_end_metadata_hook
+
+        monkeypatch.setenv("GPTME_BLOCK_BUDGET", "1")
+        monkeypatch.setattr("gptme.tools.complete._effective_chat", lambda _: None)
+        manager = LogManager(logdir=tmp_path / "session", lock=False)
+        manager.append(_user("work"))
+        manager.append(_assistant("done"))
+        if outcome == "completed":
+            manager.append(_accepted_stop())
+        elif outcome == "max_turns":
+            manager.append(
+                Message("system", "Stopped", metadata={"max_steps_stop": True})
+            )
+        else:
+            manager.append(_system(f"{POLICY_BLOCK_MARKER} blocked once"))
+            manager.append(_system(f"{POLICY_BLOCK_MARKER} blocked twice"))
+        block = list(session_end_metadata_hook(manager))[0]
+        assert isinstance(block, Message)
+        manager.append(block)
+        manager.write(sync=True)
+
+        reopened = LogManager.load(manager.logdir, lock=False)
+        assert len(reopened.history_log.messages) == len(manager.history_log.messages)
+        reopened.append(_system("Session opened and closed without new work"))
+        assert not list(session_end_metadata_hook(reopened))
+
+        # An old end block must not suppress a newly accepted stop.
+        reopened.append(_user("more work"))
+        reopened.append(_assistant("finished again"))
+        reopened.append(_accepted_stop())
+        payload = _extract_session_end(list(session_end_metadata_hook(reopened)))
+        assert payload["outcome"] == "completed"
+
+    def test_continued_turn_invalidates_previous_stop(self):
+        from gptme.tools.complete import session_end_metadata_hook
+
+        messages = [
+            _user("finish"),
+            _assistant("```complete\n```"),
+            _accepted_stop(),
+            _assistant("new repair attempt"),
+        ]
+        assert not list(session_end_metadata_hook(_session_end_manager(messages)))
+
+    def test_post_turn_notice_does_not_hide_step_limit(self):
+        from gptme.tools.complete import session_end_metadata_hook
+
+        messages = [
+            _user("work"),
+            _assistant("changed files"),
+            Message("system", "Stopped", metadata={"max_steps_stop": True}),
+            _system("Pre-commit checks passed"),
+        ]
+        payload = _extract_session_end(
+            list(session_end_metadata_hook(_session_end_manager(messages)))
+        )
+        assert payload["outcome"] == "max_turns"
+
+    @pytest.mark.parametrize("role", ["user", "assistant"])
+    def test_quoted_step_limit_is_not_terminal(self, role):
+        from gptme.constants import MAX_STEPS_STOP_PREFIX
+        from gptme.tools.complete import session_end_metadata_hook
+
+        messages = [_user("go"), Message(role, MAX_STEPS_STOP_PREFIX)]
+        assert not list(session_end_metadata_hook(_session_end_manager(messages)))
+
+    def test_metadata_is_hidden_from_terminal(self):
+        from gptme.tools.complete import session_end_metadata_hook
+
+        messages = [_user("go"), _assistant("done"), _accepted_stop()]
+        block = list(session_end_metadata_hook(_session_end_manager(messages)))[0]
+        assert isinstance(block, Message)
+        assert block.hide
+
+    @pytest.mark.parametrize("call_id", [None, "call-1"])
+    def test_system_text_without_stop_provenance_is_not_terminal(self, call_id):
+        from gptme.constants import MAX_STEPS_STOP_PREFIX
+        from gptme.tools.complete import session_end_metadata_hook
+
+        messages = [
+            _user("work"),
+            _assistant("running a tool"),
+            Message("system", MAX_STEPS_STOP_PREFIX, call_id=call_id),
+        ]
+        assert not list(session_end_metadata_hook(_session_end_manager(messages)))
+
+
+@pytest.mark.parametrize(
+    ("answer", "pending", "verify", "nudge"),
+    [
+        ("The result is 42.", False, "", False),
+        ("<think>working</think> Done.", False, "", False),
+        ("<think>\n```\nnotes\n```\n</think>\nDone.", False, "", False),
+        ("<think>working</think>", False, "", True),
+        ("<think>working", False, "", True),
+        ("", False, "", True),
+        ("Reading\n```save file.txt\npartial", False, "", True),
+        ("Done.", True, "", True),
+        ("Done.", False, "true", True),
+        ("Done.", False, "auto", False),
+        ("Done.", False, "workspace", True),
+    ],
+)
+def test_stop_on_answer(
+    answer: str,
+    pending: bool,
+    verify: str,
+    nudge: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _mock_manager([_user("Question"), _assistant(answer)])
+    manager.workspace = tmp_path
+    monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+    monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1" if verify == "auto" else "0")
+    if verify == "true":
+        monkeypatch.setenv("GPTME_VERIFY_COMPLETION", "true")
+    if verify == "workspace":
+        script = tmp_path / ".gptme" / "verify-completion.sh"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+    with patch("gptme.tools.complete.has_incomplete_todos", return_value=pending):
+        replies = list(
+            auto_reply_hook(
+                manager, interactive=False, prompt_queue=[], stop_on_answer=True
+            )
+        )
+    assert bool(replies) is nudge
+    if nudge:
+        manager.append.assert_not_called()
+    else:
+        from gptme.tools.complete import session_end_metadata_hook
+
+        manager.append.assert_called_once()
+        receipt = manager.append.call_args.args[0]
+        assert receipt.ui_only and receipt.hide
+        manager.history_log.messages = [*manager.log.messages, receipt]
+        assert (
+            _extract_session_end(list(session_end_metadata_hook(manager)))["outcome"]
+            == "completed"
+        )
+        manager.history_log.messages.append(_user("follow up"))
+        assert not list(session_end_metadata_hook(manager))
+
+
+def test_stop_on_answer_keeps_inferred_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GPTME_VERIFY_COMPLETION", raising=False)
+    monkeypatch.setenv("GPTME_VERIFY_COMPLETION_AUTO", "1")
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    manager = _mock_manager(
+        [
+            _user("implement it"),
+            _assistant("```save src/example.py\nvalue = 1\n```"),
+            _system("saved"),
+            _assistant("Done."),
+        ]
+    )
+    manager.workspace = tmp_path
+    with patch("gptme.tools.complete.has_incomplete_todos", return_value=False):
+        assert list(
+            auto_reply_hook(
+                manager, interactive=False, prompt_queue=[], stop_on_answer=True
+            )
+        )

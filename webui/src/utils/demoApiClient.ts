@@ -23,6 +23,7 @@ import type {
 } from '@/types/api';
 import type { Message, ConversationSummary, ToolUse } from '@/types/conversation';
 import { ToolFormat } from '@/types/api';
+import { DEMO_AGENT, DEMO_USER_COLOR } from '@/democonversations';
 import { initConversation, setMaxTokens, setTemperature, setTopP } from '@/stores/conversations';
 
 /** Thrown by demo-client paths that have no recorded fixture yet. */
@@ -156,10 +157,12 @@ const DEMO_CONV_RESPONSE: ConversationResponse = {
   logfile: DEMO_CONV_ID,
   branches: { main: DEMO_MESSAGES },
   workspace: '/demo',
+  agent: DEMO_AGENT,
 };
 
 const DEMO_USER_INFO: UserInfo = {
   name: 'Demo User',
+  color: DEMO_USER_COLOR,
 };
 
 const DEMO_CHAT_CONFIG: ChatConfig = {
@@ -290,7 +293,9 @@ export function createDemoApiClient(baseUrl: string = DEMO_BASE_URL): IApiClient
   const client: IApiClient = {
     baseUrl,
     authHeader: null,
+    sseToken: null,
     isConnected$,
+    signInEnded$: observable(false),
     lastConnectionResult$,
     compatibilityWarning$,
     sessions$,
@@ -302,6 +307,7 @@ export function createDemoApiClient(baseUrl: string = DEMO_BASE_URL): IApiClient
       isConnected$.set(connected);
     },
     cancelPendingRequests: async () => {},
+    dispose: () => {},
 
     // Streaming — replay a deterministic in-memory fixture instead of opening SSE.
     subscribeToEvents: async (conversationId, callbacks) => {
@@ -311,14 +317,18 @@ export function createDemoApiClient(baseUrl: string = DEMO_BASE_URL): IApiClient
       callbacks.onConnectionState?.({ status: 'connected' });
       callbacks.onConnected?.();
     },
+    refreshEventState: async () => {},
     closeEventStream: (conversationId) => {
       eventCallbacks.delete(conversationId);
     },
+    pauseEventStream: () => {},
     interruptGeneration: async () => {},
+    steerConversation: async () => {},
 
     // User / server identity — serve demo stubs.
     getUserInfo: async () => DEMO_USER_INFO,
     getServerInfo: async () => ({ version: 'demo' }),
+    getServerDirectory: async () => null,
     getServerHealth: async (): Promise<ServerHealth> => ({
       session_count: 0,
       generating_count: 0,
@@ -353,6 +363,14 @@ export function createDemoApiClient(baseUrl: string = DEMO_BASE_URL): IApiClient
       nextCursor: undefined,
     }),
     getExternalSessions: async () => [],
+    getSessionCatalog: async () => ({
+      sessions: [],
+      total: 0,
+      offset: 0,
+      limit: 50,
+      facets: { workspace: {}, agent: {}, harness: {}, kind: {} },
+      providers: [],
+    }),
     getSkills: async (): Promise<SkillListResponse> => ({ skills: [] }),
     getSessions: async () => [],
 
@@ -405,6 +423,7 @@ export function createDemoApiClient(baseUrl: string = DEMO_BASE_URL): IApiClient
         logfile: forkId,
         branches: { main: clone(forkLog) },
         workspace: source.workspace,
+        agent: source.agent ?? DEMO_AGENT,
       };
       localConversations.set(forkId, forked);
       saveDemoSessionStorage(localConversations);
@@ -415,6 +434,7 @@ export function createDemoApiClient(baseUrl: string = DEMO_BASE_URL): IApiClient
     // Config — return a minimal demo config.
     getChatConfig: async () => DEMO_CHAT_CONFIG,
     updateChatConfig: async () => {},
+    setApprovalPolicy: async () => {},
 
     // Conversation creation — store in-memory so the UI can navigate to them.
     createConversation: async (logfile, messages) => {
@@ -426,6 +446,7 @@ export function createDemoApiClient(baseUrl: string = DEMO_BASE_URL): IApiClient
         logfile,
         branches: { main: clone(messages) },
         workspace: '/demo',
+        agent: DEMO_AGENT,
       };
       if (!existing) {
         localConversations.set(logfile, conv);
@@ -450,6 +471,7 @@ export function createDemoApiClient(baseUrl: string = DEMO_BASE_URL): IApiClient
         logfile,
         branches: { main: [message] },
         workspace: '/demo',
+        agent: DEMO_AGENT,
       };
       localConversations.set(logfile, conv);
       saveDemoSessionStorage(localConversations);
@@ -475,7 +497,13 @@ export function createDemoApiClient(baseUrl: string = DEMO_BASE_URL): IApiClient
     // Chat replay paths — enough for the core static demo flow.
     sendMessage: async (logfile, message) => {
       appendLocalMessage(logfile, message);
+      return undefined;
     },
+    // No remote log: sendMessage already appends locally, so retry order is
+    // already the demo history.
+    reconcileLateUploadOrder: async () => {},
+    // The demo stream never drops, so there is nothing to recover.
+    resyncLogAfterReconnect: async () => {},
     editMessage: async () => notImpl('editMessage'),
     deleteMessage: async () => notImpl('deleteMessage'),
     rerunTools: async () => notImpl('rerunTools'),
@@ -505,16 +533,31 @@ export function createDemoApiClient(baseUrl: string = DEMO_BASE_URL): IApiClient
       pendingInitialSteps.delete(logfile);
       savePendingInitialSteps(pendingInitialSteps);
     },
-    confirmTool: async () => {},
+    confirmTool: async () => ({
+      alreadyHandled: false,
+      continuationStarted: true,
+      pendingTools: [],
+    }),
+    respondToElicitation: async () => {},
     deleteConversation: async () => {},
     patchConversationMetadata: async () => {},
     getConversationMetadata: async () => ({ starred: false }),
     createAgent: async () => notImpl('createAgent'),
     deleteSession: async () => {},
+    // Demo mode has no server-side voice.
+    getVoiceStatus: async () => ({
+      available: false,
+      reason: 'voice is not available in demo mode',
+      providers: [],
+      default_provider: null,
+    }),
+    createVoiceSession: async () => notImpl('createVoiceSession'),
+    voiceWebSocketUrl: () => notImpl('voiceWebSocketUrl'),
     getExternalSession: async () => notImpl('getExternalSession'),
     steerExternalSession: async () => notImpl('steerExternalSession'),
     // Demo conversations are created synchronously in-memory, so there is never
     // a background server creation in flight.
+    retryConversationCreation: () => false,
     waitForConversationCreation: async () => {},
   };
 

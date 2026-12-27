@@ -8,6 +8,7 @@
 import { createApiClient, type IApiClient } from '@/utils/api';
 import { createDemoApiClient } from '@/utils/demoApiClient';
 import { isDemoMode } from '@/utils/connectionConfig';
+import type { ServerConfig } from '@/types/servers';
 import { serverRegistry$ } from './servers';
 
 const clientPool = new Map<string, IApiClient>();
@@ -29,6 +30,35 @@ function getDemoClient(): IApiClient {
  * Clients are cached and invalidated when baseUrl or auth changes.
  * In demo mode (`?demo=1`) every server resolves to the offline demo client.
  */
+export function getClientForServerConfig(
+  serverId: string,
+  config: Pick<ServerConfig, 'baseUrl' | 'authToken' | 'useAuthToken' | 'sseToken'>
+): IApiClient {
+  if (_isDemoMode) {
+    return getDemoClient();
+  }
+
+  const authHeader = config.useAuthToken && config.authToken ? `Bearer ${config.authToken}` : null;
+  const existing = clientPool.get(serverId);
+  if (
+    existing &&
+    existing.baseUrl === config.baseUrl &&
+    existing.authHeader === authHeader &&
+    (existing.sseToken ?? null) === (config.sseToken ?? null)
+  ) {
+    return existing;
+  }
+
+  // A config change (baseUrl or auth header) replaces the client. Release the
+  // one being replaced so its DOM listeners, reconnect timers and SSE streams
+  // don't outlive it — the auth header changes on every hourly token refresh.
+  existing?.dispose();
+
+  const client = createApiClient(config.baseUrl, authHeader, config.sseToken ?? null);
+  clientPool.set(serverId, client);
+  return client;
+}
+
 export function getClientForServer(serverId: string): IApiClient | null {
   if (_isDemoMode) {
     return getDemoClient();
@@ -38,16 +68,7 @@ export function getClientForServer(serverId: string): IApiClient | null {
   const server = registry.servers.find((s) => s.id === serverId);
   if (!server) return null;
 
-  const authHeader = server.useAuthToken && server.authToken ? `Bearer ${server.authToken}` : null;
-
-  const existing = clientPool.get(serverId);
-  if (existing && existing.baseUrl === server.baseUrl && existing.authHeader === authHeader) {
-    return existing;
-  }
-
-  const client = createApiClient(server.baseUrl, authHeader);
-  clientPool.set(serverId, client);
-  return client;
+  return getClientForServerConfig(serverId, server);
 }
 
 /** Get the client for the primary (active) server. */
@@ -73,8 +94,9 @@ export function getPrimaryClient(): IApiClient {
 export function cleanupDisconnectedClients(): void {
   const registry = serverRegistry$.get();
   const connectedIds = new Set(registry.connectedServerIds);
-  for (const [id] of clientPool) {
+  for (const [id, client] of clientPool) {
     if (!connectedIds.has(id)) {
+      client.dispose();
       clientPool.delete(id);
     }
   }

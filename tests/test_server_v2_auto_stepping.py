@@ -12,6 +12,7 @@ from gptme.tools import ToolUse
 logger = logging.getLogger(__name__)
 
 
+@pytest.mark.slow
 @pytest.mark.timeout(30)
 def test_auto_stepping(
     init_,
@@ -137,6 +138,82 @@ def test_auto_stepping(
         assert messages[8]["role"] == "assistant"
 
 
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (
+            "Error code: 402 - Your free daily allowance is used up. "
+            "It resets at midnight UTC.",
+            402,
+        ),
+        ("Error code: 429 - Rate limit exceeded", 429),
+        ("HTTP 402: Payment Required", 402),
+        # Our own provider key is bad: a server fault, not the caller's.
+        ("Error code: 401 - invalid_api_key", 500),
+        ("Error code: 400 - prompt is too long", 500),
+        ("provider quota exceeded", 500),
+        ("", 500),
+        (None, 500),
+    ],
+)
+def test_early_error_status_keeps_caller_actionable_provider_status(error, status):
+    pytest.importorskip("flask")
+    from gptme.server.session_step import _early_error_status
+
+    assert _early_error_status(error) == status
+
+
+def test_step_openapi_documents_the_caller_actionable_statuses():
+    """The step route can return 402/429, so the spec clients read must list them."""
+    flask = pytest.importorskip("flask")
+    from gptme.server.api_v2_sessions import sessions_api
+    from gptme.server.openapi_docs import generate_openapi_spec
+    from gptme.server.session_step import _CALLER_ACTIONABLE_STATUSES
+
+    app = flask.Flask(__name__)
+    app.register_blueprint(sessions_api)
+    with app.app_context():
+        spec = generate_openapi_spec()
+    responses = spec["paths"]["/api/v2/conversations/{conversation_id}/step"]["post"][
+        "responses"
+    ]
+    assert {str(status) for status in _CALLER_ACTIONABLE_STATUSES} <= set(responses)
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(30)
+def test_step_returns_402_when_provider_refuses_for_credits(
+    setup_conversation, event_listener, wait_for_event, auth_headers
+):
+    """A quota refusal must not read as a server fault (500) on the step call."""
+    port, conversation_id, session_id = setup_conversation
+
+    requests.post(
+        f"http://localhost:{port}/api/v2/conversations/{conversation_id}",
+        json={"role": "user", "content": "Say hello"},
+        headers=auth_headers,
+    )
+
+    message = "Error code: 402 - Your free daily allowance is used up."
+    with unittest.mock.patch(
+        "gptme.server.session_step._stream",
+        side_effect=RuntimeError(message),
+    ):
+        response = requests.post(
+            f"http://localhost:{port}/api/v2/conversations/{conversation_id}/step",
+            json={"session_id": session_id, "model": "openai/mock-model"},
+            headers=auth_headers,
+        )
+        assert wait_for_event(event_listener, "error")
+
+    assert response.status_code == 402
+    body = response.json()
+    assert body["status"] == "error"
+    assert "free daily allowance" in body["error"]
+    assert body["session_id"] == session_id
+
+
+@pytest.mark.slow
 @pytest.mark.timeout(30)
 def test_generation_error_persists_system_message(
     setup_conversation, event_listener, wait_for_event, auth_headers
@@ -184,6 +261,49 @@ def test_generation_error_persists_system_message(
     assert messages[-1]["content"] == "Error: provider quota exceeded"
 
 
+@pytest.mark.slow
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("empty_reply", ["", "\n "])
+def test_empty_stream_is_not_persisted_as_assistant_turn(
+    setup_conversation,
+    event_listener,
+    wait_for_event,
+    auth_headers,
+    mock_generation,
+    empty_reply,
+):
+    """A provider stream that ends with no usable output takes the error path
+    instead of persisting an empty assistant turn."""
+    port, conversation_id, session_id = setup_conversation
+
+    requests.post(
+        f"http://localhost:{port}/api/v2/conversations/{conversation_id}",
+        json={"role": "user", "content": "Say hello"},
+        headers=auth_headers,
+    )
+
+    with unittest.mock.patch(
+        "gptme.server.session_step._stream", mock_generation([empty_reply])
+    ):
+        # Not asserting the HTTP status: whitespace output streams progress
+        # before the error, so the early-error poll may already have said OK.
+        requests.post(
+            f"http://localhost:{port}/api/v2/conversations/{conversation_id}/step",
+            json={"session_id": session_id, "model": "openai/mock-model"},
+            headers=auth_headers,
+        )
+        assert wait_for_event(event_listener, "error")
+
+    resp = requests.get(
+        f"http://localhost:{port}/api/v2/conversations/{conversation_id}",
+        headers=auth_headers,
+    )
+    messages = resp.json()["log"]
+    assert not any(m["role"] == "assistant" for m in messages)
+    assert messages[-1]["role"] == "system"
+    assert "ended without any output" in messages[-1]["content"]
+
+
 @pytest.mark.timeout(30)
 def test_generation_complete_keeps_assistant_payload_after_turn_post_hook(
     setup_conversation,
@@ -208,10 +328,10 @@ def test_generation_complete_keeps_assistant_payload_after_turn_post_hook(
 
     original_hook = session_step.trigger_hook
 
-    def hook(hook_type, **kwargs):
+    def hook(hook_type, *args, **kwargs):
         if hook_type == HookType.TURN_POST:
             return [Message("system", "final hook record", quiet=True)]
-        return original_hook(hook_type, **kwargs)
+        return original_hook(hook_type, *args, **kwargs)
 
     with (
         unittest.mock.patch(
@@ -237,6 +357,73 @@ def test_generation_complete_keeps_assistant_payload_after_turn_post_hook(
     assert generation_complete["message"]["content"] == assistant_reply
 
 
+@pytest.mark.slow
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("has_output", [False, True])
+def test_step_ignores_turn_post_output_after_replacement(
+    setup_conversation,
+    event_listener,
+    mock_generation,
+    wait_for_event,
+    auth_headers,
+    has_output,
+):
+    """A step replaced during a slow TURN_POST hook publishes nothing more."""
+    from gptme.hooks import HookType
+    from gptme.message import Message
+    from gptme.server import session_step
+    from gptme.server.session_models import SessionManager
+
+    port, conversation_id, session_id = setup_conversation
+
+    requests.post(
+        f"http://localhost:{port}/api/v2/conversations/{conversation_id}",
+        json={"role": "user", "content": "Say hello"},
+        headers=auth_headers,
+    )
+
+    session = SessionManager.get_session(session_id)
+    assert session is not None
+    original_hook = session_step.trigger_hook
+
+    def hook(hook_type, *args, **kwargs):
+        if hook_type != HookType.TURN_POST:
+            return original_hook(hook_type, *args, **kwargs)
+        # An interrupt plus a new /step takes over while the hook runs
+        with session.step_lock:
+            session.step_seq += 1
+            session.generating = True
+        return [Message("system", "stale hook record")] if has_output else []
+
+    with (
+        unittest.mock.patch(
+            "gptme.server.session_step._stream", mock_generation(["assistant reply"])
+        ),
+        unittest.mock.patch.object(session_step, "trigger_hook", side_effect=hook),
+    ):
+        requests.post(
+            f"http://localhost:{port}/api/v2/conversations/{conversation_id}/step",
+            json={"session_id": session_id, "model": "openai/mock-model"},
+            headers=auth_headers,
+        )
+
+        assert wait_for_event(event_listener, "generation_started")
+        assert not wait_for_event(event_listener, "generation_complete", timeout=2)
+
+    assert not any(
+        event["type"] in {"generation_complete", "step_complete"}
+        for event in session.events
+    )
+    # The replacement still owns the reservation
+    assert session.generating
+    messages = requests.get(
+        f"http://localhost:{port}/api/v2/conversations/{conversation_id}",
+        headers=auth_headers,
+    ).json()["log"]
+    assert messages[-1]["content"] == "assistant reply"
+
+
+@pytest.mark.slow
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("failure_point", ["append", "sync", "hook-sync"])
 def test_append_write_failure_blocks_generation_complete_and_persists_error(
@@ -285,10 +472,10 @@ def test_append_write_failure_blocks_generation_complete_and_persists_error(
 
     original_hook = session_step.trigger_hook
 
-    def hook(hook_type, **kwargs):
+    def hook(hook_type, *args, **kwargs):
         if failure_point == "hook-sync" and hook_type == HookType.TURN_POST:
             return [Message("system", "final hook record", quiet=True)]
-        return original_hook(hook_type, **kwargs)
+        return original_hook(hook_type, *args, **kwargs)
 
     with (
         unittest.mock.patch(
@@ -335,6 +522,7 @@ def test_append_write_failure_blocks_generation_complete_and_persists_error(
     assert data["session"]["last_error"] == "disk write failed"
 
 
+@pytest.mark.slow
 @pytest.mark.timeout(60)
 @pytest.mark.no_retry
 def test_multi_tool_per_message(
@@ -438,9 +626,9 @@ def test_multi_tool_per_message(
     assert os.path.exists(ts_file_b), f"Second tool output {ts_file_b} missing"
 
     # Verify serial execution: file B timestamp >= file A
-    with open(ts_file_a) as f:
+    with open(ts_file_a, encoding="utf-8") as f:
         ts_a = int(f.read().strip())
-    with open(ts_file_b) as f:
+    with open(ts_file_b, encoding="utf-8") as f:
         ts_b = int(f.read().strip())
     assert ts_b >= ts_a, f"Tools ran out of order: ts_a={ts_a}, ts_b={ts_b}"
 

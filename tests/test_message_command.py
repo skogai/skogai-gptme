@@ -40,20 +40,22 @@ def test_is_message_command_integration(monkeypatch):
     monkeypatch.delenv("GPTME_DISABLE_PATH_INCLUDE", raising=False)
 
     # Create a temp file to test with
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        encoding="utf-8", mode="w", suffix=".py", delete=False
+    ) as f:
         f.write("print('Hello, World!')\n")
         temp_file = Path(f.name)
 
     try:
         # Test that /shell command doesn't trigger file reading
-        msg = Message("user", f"/shell {temp_file.name}")
+        msg = Message("user", f"/shell @{temp_file}")
         result = include_paths(msg)
         # The message should be unchanged (not expanded with file contents)
         assert result.content == msg.content
         assert "Hello, World!" not in result.content
 
-        # Test that a file path without /command does trigger file reading
-        msg = Message("user", str(temp_file))
+        # An explicit attachment without /command triggers file reading.
+        msg = Message("user", f"@{temp_file}")
         result = include_paths(msg)
         # The message should be expanded with file contents
         assert "Hello, World!" in result.content

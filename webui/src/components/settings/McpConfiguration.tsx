@@ -15,14 +15,24 @@ import { useState } from 'react';
 import { type UseFieldArrayReturn, type UseFormReturn } from 'react-hook-form';
 import type { FormSchema } from '@/schemas/conversationSettings';
 import { defaultMcpServer } from '@/schemas/conversationSettings';
+import type { InheritedMcpConfig } from '@/types/api';
 
 interface McpConfigurationProps {
   form: UseFormReturn<FormSchema>;
   serverFields: UseFieldArrayReturn<FormSchema, 'mcp.servers'>;
   isSubmitting: boolean;
+  argsFormat?: 'comma' | 'json';
+  /** Set when the conversation follows the user/project MCP config. */
+  inherited?: InheritedMcpConfig;
 }
 
-export const McpConfiguration = ({ form, serverFields, isSubmitting }: McpConfigurationProps) => {
+export const McpConfiguration = ({
+  form,
+  serverFields,
+  isSubmitting,
+  argsFormat = 'comma',
+  inherited,
+}: McpConfigurationProps) => {
   const [mcpOpen, setMcpOpen] = useState(false);
   const [newServerEnvInputs, setNewServerEnvInputs] = useState<
     Record<number, { key: string; value: string }>
@@ -80,6 +90,25 @@ export const McpConfiguration = ({ form, serverFields, isSubmitting }: McpConfig
   return (
     <div className="space-y-6">
       <h3 className="text-lg font-medium">MCP Configuration</h3>
+
+      {inherited && (
+        <div className="space-y-2 rounded-lg border p-3 text-sm" data-testid="inherited-mcp">
+          <p className="text-muted-foreground">
+            Following the global and project MCP settings. Changing a setting here overrides them
+            for this conversation.
+          </p>
+          {inherited.servers.length > 0 && (
+            <ul className="list-inside list-disc" aria-label="Inherited MCP servers">
+              {inherited.servers.map((server) => (
+                <li key={server.name}>
+                  {server.name}
+                  {!server.enabled && ' (disabled)'}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       <FormField
         control={form.control}
@@ -154,9 +183,14 @@ export const McpConfiguration = ({ form, serverFields, isSubmitting }: McpConfig
                           <Input
                             placeholder="e.g., my_api_server"
                             {...field}
-                            disabled={isSubmitting}
+                            disabled={isSubmitting || serverField.rename_locked}
                           />
                         </FormControl>
+                        {serverField.rename_locked && (
+                          <FormDescription>
+                            Rename servers with hidden secrets using Config files.
+                          </FormDescription>
+                        )}
                         <FormMessage />
                       </FormItem>
                     )}
@@ -200,10 +234,18 @@ export const McpConfiguration = ({ form, serverFields, isSubmitting }: McpConfig
                     name={`mcp.servers.${serverIndex}.args`}
                     render={({ field }) => (
                       <FormItem>
-                        <FormLabel>Arguments (comma-separated)</FormLabel>
+                        <FormLabel>
+                          {argsFormat === 'json'
+                            ? 'Arguments (JSON array)'
+                            : 'Arguments (comma-separated)'}
+                        </FormLabel>
                         <FormControl>
                           <Input
-                            placeholder="e.g., -m, my_module, --port, 8000"
+                            placeholder={
+                              argsFormat === 'json'
+                                ? '["-m", "my_module", "--port", "8000"]'
+                                : 'e.g., -m, my_module, --port, 8000'
+                            }
                             {...field}
                             disabled={isSubmitting}
                           />

@@ -19,17 +19,19 @@ Playwright backend:
 
    .. code-block:: bash
 
-       pipx install 'gptme[browser]'
-       # We need to use the same version of Playwright as the one installed by gptme
-       # when downloading the browser binaries. gptme will attempt this automatically
-       PW_VERSION=$(pipx runpip gptme show playwright | grep Version | cut -d' ' -f2)
-       pipx run playwright==$PW_VERSION install chromium-headless-shell
+       pipx install --force "gptme[browser]"
+       # or
+       uv tool install "gptme[browser]"
+
+   Then download the browser (about 110 MB). It has to match the Playwright version in
+   gptme's own environment: ``gptme-doctor`` prints the command, and so does gptme when
+   it first needs the browser.
 
  - To use Firefox instead of Chromium (useful for pages that block headless Chromium):
 
    .. code-block:: bash
 
-       pipx run playwright==$PW_VERSION install firefox
+       # the command from gptme-doctor, with firefox instead of chromium-headless-shell
        export GPTME_BROWSER_ENGINE=firefox
 
  - To use a custom browser executable (e.g. a fingerprint-patched Firefox build
@@ -94,17 +96,17 @@ import importlib.metadata
 import importlib.util
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import replace
-from functools import lru_cache
+from functools import lru_cache, wraps
 from io import BytesIO
 from pathlib import Path
-from typing import Literal
-from urllib.parse import urlparse
-
-import requests
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+from urllib.parse import urljoin, urlparse
 
 from ..util.context import md_codeblock
 from ..util.gh import (
@@ -113,11 +115,73 @@ from ..util.gh import (
     parse_github_url,
     transform_github_url,
 )
+from ..util.install import get_extras_install_command
+from ..util.terminal import strip_terminal_controls
+from ..util.workspace import current_workspace
 from ._url_safety import _validate_url_scheme
-from .base import ToolFunction, ToolSpec, ToolUse
+from .base import (
+    ToolFunction,
+    ToolSpec,
+    ToolUse,
+)
+
+if TYPE_CHECKING:
+    import requests
+else:
+
+    class _LazyRequests:
+        """Keep requests off tool discovery while preserving the patchable attribute."""
+
+        def __getattr__(self, name: str) -> Any:
+            import requests as _requests
+
+            return getattr(_requests, name)
+
+    requests = _LazyRequests()
+
+_MAX_REDIRECT_HOPS = 10
+
+
+def _request_allowlisted(method: str, url: str, timeout: int) -> "requests.Response":
+    """Issue an HTTP request following redirects manually, so every hop is
+    allowlist-checked *before* the request is made.
+
+    With ``allow_redirects=True`` requests fetches the redirected host before
+    any check can run -- the network request to the disallowed host already
+    happened even though the response is later discarded. Following each hop
+    explicitly (and validating the target URL first) closes that gap.
+
+    A per-call ``Session`` preserves cookies across hops: a PDF endpoint may
+    set a cookie on the redirect response that the destination requires, and
+    per-hop standalone requests would drop it.
+    """
+    method = method.upper()
+    session = requests.Session()
+    try:
+        response: requests.Response = session.request(
+            method, url, timeout=timeout, allow_redirects=False
+        )
+        for hop in range(_MAX_REDIRECT_HOPS + 1):
+            if response.status_code not in (301, 302, 303, 307, 308) or not (
+                response.headers.get("Location") or ""
+            ):
+                return response
+            if hop == _MAX_REDIRECT_HOPS:
+                break
+            # Location may be relative; resolve against the current URL.
+            next_url = urljoin(response.url, response.headers["Location"])
+            _validate_url_scheme(next_url)
+            response = session.request(
+                method, next_url, timeout=timeout, allow_redirects=False
+            )
+        raise RuntimeError(f"Too many redirects fetching {url}")
+    finally:
+        session.close()
+
 
 # Availability check only — pypdf itself is imported lazily in _read_pdf_url,
-# so PDF support doesn't add ~250ms to every startup.
+# so PDF support doesn't add ~80ms to every startup (measured: `import pypdf`
+# costs ~84ms per `python -X importtime`).
 has_pypdf = importlib.util.find_spec("pypdf") is not None
 
 
@@ -181,7 +245,7 @@ def _get_pdf_to_image_hints() -> str:
         "**No PDF-to-image tools detected.** Install one of:\n"
         "- `pdftoppm` (recommended): `sudo apt install poppler-utils` or `brew install poppler`\n"
         "- `convert` (ImageMagick): `sudo apt install imagemagick` or `brew install imagemagick`\n"
-        "- `vips`: `sudo apt install libvips-tools` or `brew install vips`\n\n"
+        "- `vips`: https://www.libvips.org/install.html (Debian/Ubuntu: `libvips-tools`, macOS: `brew install vips`)\n\n"
         "After installing, use `pdf_to_images()` to convert, then vision to analyze."
     )
 
@@ -197,8 +261,9 @@ def pdf_to_images(
     Auto-detects and uses the first available tool: pdftoppm, ImageMagick convert, or vips.
 
     Args:
-        url_or_path: URL or local path to PDF file
-        output_dir: Directory to save images (default: creates temp directory)
+        url_or_path: URL or local path to PDF file (relative to the session workspace)
+        output_dir: Directory to save images, relative to the session workspace
+                    (default: creates temp directory)
         pages: Optional tuple of (first_page, last_page) to convert (1-indexed).
                If None, converts all pages.
         dpi: Resolution for output images (default: 150)
@@ -218,12 +283,14 @@ def pdf_to_images(
     import atexit
     import tempfile
 
+    workspace = current_workspace()
+
     # Determine output directory
     if output_dir is None:
         output_dir = Path(tempfile.mkdtemp(prefix="pdf_images_"))
         atexit.register(shutil.rmtree, str(output_dir), True)
     else:
-        output_dir = Path(output_dir)
+        output_dir = workspace / Path(output_dir).expanduser()
         output_dir.mkdir(parents=True, exist_ok=True)
 
     # Download PDF if URL. Case-insensitive http(s) only; local paths stay
@@ -231,7 +298,9 @@ def pdf_to_images(
     if _pdf_source_is_remote(url_or_path):
         logger.info(f"Downloading PDF from: {url_or_path}")
         try:
-            response = requests.get(url_or_path, timeout=60)
+            # Manual redirect following: every hop is allowlist-checked
+            # before the request is made.
+            response = _request_allowlisted("GET", url_or_path, timeout=60)
             response.raise_for_status()
         except requests.ConnectionError as e:
             raise RuntimeError(f"Failed to connect to PDF URL: {url_or_path}") from e
@@ -244,7 +313,7 @@ def pdf_to_images(
         pdf_path = output_dir / "input.pdf"
         pdf_path.write_bytes(response.content)
     else:
-        pdf_path = Path(url_or_path)
+        pdf_path = workspace / Path(url_or_path).expanduser()
         if not pdf_path.exists():
             raise FileNotFoundError(f"PDF file not found: {pdf_path}")
 
@@ -252,17 +321,24 @@ def pdf_to_images(
 
     # Try tools in order of preference
     if _has_pdftoppm():
-        return _convert_with_pdftoppm(pdf_path, output_prefix, pages, dpi)
-    if _has_imagemagick():
-        return _convert_with_imagemagick(pdf_path, output_prefix, pages, dpi)
-    if _has_vips():
+        converter = _convert_with_pdftoppm
+    elif _has_imagemagick():
+        converter = _convert_with_imagemagick
+    elif _has_vips():
         return _convert_with_vips(pdf_path, output_prefix, pages, dpi)
-    raise RuntimeError(
-        "No PDF-to-image tools available. Install one of:\n"
-        "- pdftoppm: sudo apt install poppler-utils (or brew install poppler)\n"
-        "- convert: sudo apt install imagemagick (or brew install imagemagick)\n"
-        "- vips: sudo apt install libvips-tools (or brew install vips)"
-    )
+    else:
+        raise RuntimeError(
+            "No PDF-to-image tools available. Install one of:\n"
+            "- pdftoppm: sudo apt install poppler-utils (or brew install poppler)\n"
+            "- convert: sudo apt install imagemagick (or brew install imagemagick)\n"
+            "- vips: https://www.libvips.org/install.html (Debian/Ubuntu: libvips-tools, macOS: brew install vips)"
+        )
+
+    # Isolate the CLI glob from files left by earlier runs. Staging under
+    # output_dir keeps the final replacements on the same filesystem.
+    with tempfile.TemporaryDirectory(prefix=".pdf-pages-", dir=output_dir) as staging:
+        images = converter(pdf_path, Path(staging) / output_prefix.name, pages, dpi)
+        return [image.replace(output_dir / image.name) for image in images]
 
 
 def _convert_with_pdftoppm(
@@ -316,8 +392,15 @@ def _convert_with_imagemagick(
             f"ImageMagick failed (exit code {e.returncode}): {e.stderr or 'no output'}"
         ) from None
 
-    # ImageMagick creates files like: page-0.png, page-1.png, etc.
-    return sorted(output_prefix.parent.glob(f"{output_prefix.name}-*.png"))
+    # ImageMagick creates unpadded names (page-0.png ... page-10.png), so sort
+    # by the page number: a lexical sort puts page-10 before page-2 (#6159).
+    def _page_number(path: Path) -> int:
+        suffix = path.stem.rsplit("-", 1)[-1]
+        return int(suffix) if suffix.isdigit() else -1
+
+    return sorted(
+        output_prefix.parent.glob(f"{output_prefix.name}-*.png"), key=_page_number
+    )
 
 
 def _convert_with_vips(
@@ -365,30 +448,67 @@ except (ImportError, AttributeError):
     has_perplexity = False
     search_perplexity = None
 
+
+def _lazy_playwright(name: str) -> Callable[..., Any]:
+    """Return a stub that imports the playwright backend on first call.
+
+    Importing ``_browser_playwright`` pulls in ``playwright.sync_api`` (~75 ms).
+    Every chat loads this tool module, even when the browser is never used, so
+    defer that import until a browser function actually runs. Availability is
+    already decided by ``find_spec`` above, without importing playwright.
+    """
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        from . import _browser_playwright
+
+        return getattr(_browser_playwright, name)(*args, **kwargs)
+
+    call.__name__ = call.__qualname__ = name
+    return call
+
+
 # noreorder
-if browser == "playwright":
-    from ._browser_playwright import aria_snapshot as aria_snapshot_pw  # fmt: skip
-    from ._browser_playwright import click_element as click_element_pw  # fmt: skip
-    from ._browser_playwright import close_page as close_page_pw  # fmt: skip
-    from ._browser_playwright import fill_element as fill_element_pw  # fmt: skip
-    from ._browser_playwright import get_current_url as get_current_url_pw  # fmt: skip
-    from ._browser_playwright import hover_element as hover_element_pw  # fmt: skip
-    from ._browser_playwright import open_page as open_page_pw  # fmt: skip
-    from ._browser_playwright import press_key as press_key_pw  # fmt: skip
-    from ._browser_playwright import read_logs as read_logs_playwright  # fmt: skip
-    from ._browser_playwright import read_page_text as read_page_text_pw  # fmt: skip
-    from ._browser_playwright import read_url as read_url_playwright  # fmt: skip
-    from ._browser_playwright import (
-        save_browser_state as save_browser_state_pw,  # fmt: skip
-    )
-    from ._browser_playwright import screenshot_url as screenshot_url_pw  # fmt: skip
-    from ._browser_playwright import scroll_page as scroll_page_pw  # fmt: skip
-    from ._browser_playwright import search_duckduckgo, search_google  # fmt: skip
-    from ._browser_playwright import select_option as select_option_pw  # fmt: skip
-    from ._browser_playwright import snapshot_page as snapshot_page_pw  # fmt: skip
-    from ._browser_playwright import (
-        wait_for_element as wait_for_element_pw,  # fmt: skip
-    )
+if TYPE_CHECKING:
+    from ._browser_playwright import aria_snapshot as aria_snapshot_pw
+    from ._browser_playwright import click_element as click_element_pw
+    from ._browser_playwright import close_page as close_page_pw
+    from ._browser_playwright import fill_element as fill_element_pw
+    from ._browser_playwright import get_current_url as get_current_url_pw
+    from ._browser_playwright import hover_element as hover_element_pw
+    from ._browser_playwright import open_page as open_page_pw
+    from ._browser_playwright import press_key as press_key_pw
+    from ._browser_playwright import read_logs as read_logs_playwright
+    from ._browser_playwright import read_page_text as read_page_text_pw
+    from ._browser_playwright import read_url as read_url_playwright
+    from ._browser_playwright import save_browser_state as save_browser_state_pw
+    from ._browser_playwright import screenshot_url as screenshot_url_pw
+    from ._browser_playwright import scroll_page as scroll_page_pw
+    from ._browser_playwright import search_duckduckgo, search_google
+    from ._browser_playwright import select_option as select_option_pw
+    from ._browser_playwright import snapshot_page as snapshot_page_pw
+    from ._browser_playwright import wait_for_element as wait_for_element_pw
+
+# noreorder
+if browser == "playwright" and not TYPE_CHECKING:
+    aria_snapshot_pw = _lazy_playwright("aria_snapshot")
+    click_element_pw = _lazy_playwright("click_element")
+    close_page_pw = _lazy_playwright("close_page")
+    fill_element_pw = _lazy_playwright("fill_element")
+    get_current_url_pw = _lazy_playwright("get_current_url")
+    hover_element_pw = _lazy_playwright("hover_element")
+    open_page_pw = _lazy_playwright("open_page")
+    press_key_pw = _lazy_playwright("press_key")
+    read_logs_playwright = _lazy_playwright("read_logs")
+    read_page_text_pw = _lazy_playwright("read_page_text")
+    read_url_playwright = _lazy_playwright("read_url")
+    save_browser_state_pw = _lazy_playwright("save_browser_state")
+    screenshot_url_pw = _lazy_playwright("screenshot_url")
+    scroll_page_pw = _lazy_playwright("scroll_page")
+    search_duckduckgo = _lazy_playwright("search_duckduckgo")
+    search_google = _lazy_playwright("search_google")
+    select_option_pw = _lazy_playwright("select_option")
+    snapshot_page_pw = _lazy_playwright("snapshot_page")
+    wait_for_element_pw = _lazy_playwright("wait_for_element")
 elif browser == "lynx":
     from ._browser_lynx import read_url as read_url_lynx  # fmt: skip
     from ._browser_lynx import search as search_lynx  # fmt: skip
@@ -397,6 +517,88 @@ logger = logging.getLogger(__name__)
 
 # Always include all engine types in the type definition
 EngineType = Literal["google", "duckduckgo", "perplexity"]
+
+# A page, PDF extract, or ARIA tree can be megabytes of already-materialized
+# text. Python-call and direct-call paths only cap at 10 MiB; native
+# ``from_function`` conversion has no cap at all. Bound the model-facing
+# result the same way MCP does, and spill the full text when a conversation
+# directory is active. Screenshots and PDF-to-image paths stay files.
+BROWSER_MAX_OUTPUT_CHARS_ENV = "GPTME_BROWSER_MAX_OUTPUT_CHARS"
+_DEFAULT_BROWSER_MAX_OUTPUT_CHARS = 100_000  # about 25k tokens
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _browser_max_output_chars() -> int:
+    raw = os.environ.get(BROWSER_MAX_OUTPUT_CHARS_ENV)
+    if raw is None:
+        return _DEFAULT_BROWSER_MAX_OUTPUT_CHARS
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        logger.warning(
+            "Ignoring invalid %s=%r (expected a positive integer)",
+            BROWSER_MAX_OUTPUT_CHARS_ENV,
+            raw,
+        )
+        return _DEFAULT_BROWSER_MAX_OUTPUT_CHARS
+    return value
+
+
+def _bound_browser_result(result: str, command_info: str) -> str:
+    """Keep the head and tail of an oversized browser result.
+
+    The full text is saved under the conversation's ``tool-outputs/`` when a
+    conversation directory is active, and the omission marker names the file.
+
+    ``limit`` counts retained source characters, not total length: the marker
+    (and saved path) are appended on top so recovery stays possible at any limit.
+    """
+    limit = _browser_max_output_chars()
+    if len(result) <= limit:
+        return result
+
+    saved_path = None
+    try:
+        from ..logmanager import LogManager
+        from ..util.output_storage import save_large_output
+
+        manager = LogManager.get_current_log()
+        if manager and manager.logdir:
+            _, saved_path = save_large_output(
+                content=result,
+                logdir=manager.logdir,
+                output_type="browser",
+                command_info=command_info,
+            )
+    except Exception as e:  # saving is best-effort; the bound must still apply
+        logger.warning("Could not save full browser output: %s", e)
+
+    head = limit // 2
+    tail = limit - head
+    marker = f"[... {len(result) - limit} characters omitted"
+    marker += f", full output saved to {saved_path}" if saved_path else ""
+    marker += "]"
+    return f"{result[:head]}\n{marker}\n{result[-tail:]}"
+
+
+def _bound_str_return(fn: _F) -> _F:
+    """Clean and bound string returns so every call path agrees.
+
+    Applies to Python, direct and native calls alike. Results carry remote page
+    content, so terminal control sequences are removed first.
+    """
+
+    @wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        result = fn(*args, **kwargs)
+        if isinstance(result, str):
+            return _bound_browser_result(strip_terminal_controls(result), fn.__name__)
+        return result
+
+    return cast(_F, wrapper)
+
 
 SEARCH_ENGINE_ERROR_PREFIX = "Error:"
 
@@ -666,7 +868,9 @@ def _is_pdf_url(url: str) -> bool:
 
     # Check Content-Type header
     try:
-        response = requests.head(url, allow_redirects=True, timeout=10)
+        # Manual redirect following: every hop is allowlist-checked
+        # before the request is made.
+        response = _request_allowlisted("HEAD", url, timeout=10)
         content_type = response.headers.get("Content-Type", "").lower()
         return "application/pdf" in content_type
     except requests.RequestException:
@@ -689,7 +893,10 @@ def _read_pdf_url(url: str, max_pages: int | None = None) -> str:
     _validate_url_scheme(url)
 
     if not has_pypdf:
-        return "Error: PDF support requires pypdf. Install with: pip install pypdf"
+        return (
+            "Error: PDF support requires pypdf. Install with: "
+            + get_extras_install_command("docs")
+        )
 
     import pypdf
 
@@ -700,7 +907,9 @@ def _read_pdf_url(url: str, max_pages: int | None = None) -> str:
     try:
         # Download PDF content
         logger.info(f"Downloading PDF from: {url}")
-        response = requests.get(url, timeout=30)
+        # Manual redirect following: every hop is allowlist-checked
+        # before the request is made.
+        response = _request_allowlisted("GET", url, timeout=30)
         response.raise_for_status()
 
         # Read PDF
@@ -1005,6 +1214,10 @@ def open_page(url: str) -> str:
     Use this instead of read_url() when you need to interact with the page
     (click buttons, fill forms, scroll). The page stays open for subsequent
     click_element(), fill_element(), and scroll_page() calls.
+
+    Subsequent calls navigate the current interactive session, so cookies and
+    localStorage from login survive. ``close_page()`` and
+    ``load_browser_state()`` start a fresh context.
 
     The output includes a metadata header with the page title and current URL.
     """
@@ -1328,6 +1541,29 @@ def get_current_url() -> str:
     raise ValueError("Interactive browsing not supported with lynx backend")
 
 
+# Apply the bound to public string-returning functions so Python-call,
+# direct-call, and native ``from_function`` conversion all spill the same way.
+# Path-returning helpers (screenshots, PDF-to-image) are left unchanged.
+read_url = _bound_str_return(read_url)
+search = _bound_str_return(search)
+snapshot_url = _bound_str_return(snapshot_url)
+read_logs = _bound_str_return(read_logs)
+open_page = _bound_str_return(open_page)
+close_page = _bound_str_return(close_page)
+save_browser_state = _bound_str_return(save_browser_state)
+load_browser_state = _bound_str_return(load_browser_state)
+read_page_text = _bound_str_return(read_page_text)
+click_element = _bound_str_return(click_element)
+fill_element = _bound_str_return(fill_element)
+scroll_page = _bound_str_return(scroll_page)
+press_key = _bound_str_return(press_key)
+select_option = _bound_str_return(select_option)
+wait_for_element = _bound_str_return(wait_for_element)
+hover_element = _bound_str_return(hover_element)
+snapshot_page = _bound_str_return(snapshot_page)
+get_current_url = _bound_str_return(get_current_url)
+
+
 tool = ToolSpec(
     name="browser",
     desc="Browse, interact with, search, or screenshot the web",
@@ -1377,6 +1613,10 @@ services with APIs, prefer shell or Python over scraping.""",
         ]
     ],
     available=has_browser_tool,
+    available_hint=(
+        "install the browser extra: pipx install --force 'gptme[browser]' "
+        "or uv tool install 'gptme[browser]'"
+    ),
     init=init,
     hints=frozenset({"web", "destructive"}),
 )

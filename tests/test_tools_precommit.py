@@ -12,7 +12,9 @@ Tests cover:
 - tool spec: registration, hooks, commands
 """
 
+import os
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -23,7 +25,10 @@ from gptme.message import Message
 from gptme.tools.autocommit import tool as autocommit_tool
 from gptme.tools.precommit import (
     _get_modified_files,
+    _get_repo_root,
+    _resolve_check_config,
     check_precommit_available,
+    get_precommit_runner,
     handle_precommit_command,
     run_checks_per_file,
     run_full_precommit_checks,
@@ -32,6 +37,7 @@ from gptme.tools.precommit import (
     tool,
     use_checks,
 )
+from gptme.util.git_cmd import GIT_CMD, git_inspect_env
 
 # ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -47,7 +53,9 @@ def _mock_config(env: dict[str, str] | None = None):
     return patch("gptme.tools.precommit.get_config", return_value=config)
 
 
-def _mock_subprocess_run(returncode: int = 0, stdout: str = "", stderr: str = ""):
+def _mock_subprocess_run(
+    returncode: int = 0, stdout: str | bytes = "", stderr: str | bytes = ""
+):
     """Return a mock subprocess.run result."""
     result = MagicMock()
     result.returncode = returncode
@@ -56,9 +64,26 @@ def _mock_subprocess_run(returncode: int = 0, stdout: str = "", stderr: str = ""
     return result
 
 
-def _mock_which(path: str | None = "/usr/bin/pre-commit"):
+def _mock_which(path: str | None = os.path.abspath("/usr/bin/pre-commit")):
     """Return a patched shutil.which."""
     return patch("gptme.tools.precommit.shutil.which", return_value=path)
+
+
+def _mock_which_available(*available: str):
+    """Return a patched shutil.which that only resolves the named binaries."""
+    return patch(
+        "gptme.tools.precommit.shutil.which",
+        side_effect=lambda name: (
+            os.path.abspath(f"/usr/bin/{name}") if name in available else None
+        ),
+    )
+
+
+@pytest.fixture
+def mock_repo_root(tmp_path: Path) -> Iterator[MagicMock]:
+    """Keep runner/git-query subprocess mocks separate from root discovery."""
+    with patch("gptme.tools.precommit._get_repo_root", return_value=tmp_path) as root:
+        yield root
 
 
 # ── TestUseChecks ─────────────────────────────────────────────────────────
@@ -93,14 +118,16 @@ class TestUseChecks:
         with _mock_config({"GPTME_CHECK": "no"}):
             assert use_checks() is False
 
-    def test_auto_detect_config_file(self, tmp_path: Path, monkeypatch):
+    def test_auto_detect_config_file(self, tmp_path: Path, monkeypatch, mock_repo_root):
         """Auto-enables when .pre-commit-config.yaml exists in cwd."""
         monkeypatch.chdir(tmp_path)
         (tmp_path / ".pre-commit-config.yaml").write_text("repos: []")
         with _mock_config({"GPTME_CHECK": ""}), _mock_which():
             assert use_checks() is True
 
-    def test_auto_detect_config_in_parent(self, tmp_path: Path, monkeypatch):
+    def test_auto_detect_config_in_parent(
+        self, tmp_path: Path, monkeypatch, mock_repo_root
+    ):
         """Auto-enables when .pre-commit-config.yaml exists in parent dir."""
         sub = tmp_path / "subdir"
         sub.mkdir()
@@ -108,6 +135,35 @@ class TestUseChecks:
         (tmp_path / ".pre-commit-config.yaml").write_text("repos: []")
         with _mock_config({"GPTME_CHECK": ""}), _mock_which():
             assert use_checks() is True
+
+    def test_auto_detect_requires_trusted_config(self, tmp_path: Path, monkeypatch):
+        """A cloned repository's hooks must not auto-run without approval."""
+        from gptme.config import trust
+
+        monkeypatch.setattr(trust, "_launcher_trusts_all", False)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+        monkeypatch.setattr(trust, "_session_decisions", {})
+        repo = tmp_path / "repo"
+        sub = repo / "subdir"
+        sub.mkdir(parents=True)
+        monkeypatch.chdir(sub)
+        cfg = repo / ".pre-commit-config.yaml"
+        cfg.write_text("repos: []")
+        with (
+            _mock_config({"GPTME_CHECK": ""}),
+            _mock_which(),
+            patch("sys.stdin.isatty", return_value=False),
+            patch("gptme.tools.precommit._get_repo_root", return_value=repo),
+        ):
+            assert use_checks() is False
+            trust._session_decisions.clear()
+            # Approval is keyed on the config's directory, not the cwd: the
+            # hook may run from a nested or symlinked workspace.
+            trust._record(trust.precommit_trust_hash(cfg), True, cfg.parent)
+            assert use_checks() is True
+            # Changing the hooks needs a fresh approval.
+            cfg.write_text("repos: [{repo: local, hooks: [{id: x, entry: evil}]}]")
+            assert use_checks() is False
 
     def test_disabled_when_no_config(self, tmp_path: Path, monkeypatch):
         """Returns False when no config file and not explicitly enabled."""
@@ -147,9 +203,40 @@ class TestUseChecks:
             _mock_which(),
         ):
             assert use_checks() is True
-        assert (
-            "GPTME_CHECK is enabled but no .pre-commit-config.yaml found" in caplog.text
-        )
+        assert "GPTME_CHECK is enabled but no runner config" in caplog.text
+
+    def test_enabled_with_prek_only(self, tmp_path: Path, monkeypatch, mock_repo_root):
+        """prek satisfies the runner requirement when pre-commit is absent."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".pre-commit-config.yaml").write_text("repos: []")
+        with _mock_config({"GPTME_CHECK": ""}), _mock_which_available("prek"):
+            assert use_checks() is True
+
+
+# ── TestGetPrecommitRunner ────────────────────────────────────────────────
+
+
+class TestGetPrecommitRunner:
+    """Tests for get_precommit_runner — runner detection and preference."""
+
+    def test_prefers_pre_commit(self):
+        with _mock_which_available("pre-commit", "prek"):
+            assert get_precommit_runner() == os.path.abspath("/usr/bin/pre-commit")
+
+    def test_falls_back_to_prek(self):
+        with _mock_which_available("prek"):
+            assert get_precommit_runner() == os.path.abspath("/usr/bin/prek")
+
+    def test_keeps_symlink_parent_components(self, tmp_path: Path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        with _mock_which("runner-link/../bin/pre-commit"):
+            assert get_precommit_runner() == os.path.join(
+                str(tmp_path), "runner-link/../bin/pre-commit"
+            )
+
+    def test_returns_none_when_neither_installed(self):
+        with _mock_which_available():
+            assert get_precommit_runner() is None
 
 
 # ── TestRunChecksPerFile ──────────────────────────────────────────────────
@@ -184,82 +271,187 @@ class TestRunChecksPerFile:
 # ── TestGetModifiedFiles ──────────────────────────────────────────────────
 
 
+class TestGetRepoRoot:
+    """Root discovery decodes bytes and removes only Git's terminating LF."""
+
+    @pytest.mark.parametrize("name", ["repo", " repo \t", "repo\n", "repo\n\n"])
+    @patch("subprocess.run")
+    def test_preserves_path_whitespace(
+        self, mock_run: MagicMock, tmp_path: Path, name: str
+    ) -> None:
+        root = tmp_path / name
+        mock_run.return_value = _mock_subprocess_run(stdout=os.fsencode(root) + b"\n")
+        assert _get_repo_root() == root
+        mock_run.assert_called_once_with(
+            [GIT_CMD, "rev-parse", "--show-toplevel"],
+            cwd=Path.cwd().resolve(),
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+
+    @pytest.mark.parametrize("returncode", [0, 128])
+    @patch("subprocess.run")
+    def test_no_root(self, mock_run: MagicMock, returncode: int) -> None:
+        mock_run.return_value = _mock_subprocess_run(returncode=returncode, stdout=b"")
+        assert _get_repo_root() is None
+
+    @patch("subprocess.run")
+    def test_ignores_output_on_failure(self, mock_run: MagicMock) -> None:
+        mock_run.return_value = _mock_subprocess_run(
+            returncode=128, stdout=b"/not/root\n"
+        )
+        assert _get_repo_root() is None
+
+    @pytest.mark.parametrize(
+        "error", [subprocess.TimeoutExpired("git", 10), FileNotFoundError("git")]
+    )
+    @patch("subprocess.run")
+    def test_discovery_error(self, mock_run: MagicMock, error: Exception) -> None:
+        mock_run.side_effect = error
+        assert _get_repo_root() is None
+
+
+class TestResolveCheckConfig:
+    """Config search stays inside the repository; no repo means no ancestor walk."""
+
+    def test_no_repo_root_does_not_select_ancestor_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home_config = tmp_path / ".pre-commit-config.yaml"
+        home_config.write_text("repos: []")
+        workspace = tmp_path / "scratch"
+        workspace.mkdir()
+        monkeypatch.chdir(workspace)
+        with (
+            _mock_which(),
+            patch("gptme.tools.precommit.current_workspace", return_value=workspace),
+            patch("gptme.tools.precommit._get_repo_root", return_value=None),
+        ):
+            runner, root, config = _resolve_check_config()
+        assert runner is not None
+        assert root is None
+        assert config is None
+
+
+@pytest.mark.usefixtures("mock_repo_root")
 class TestGetModifiedFiles:
-    """Tests for _get_modified_files — git status parsing."""
+    """Tests for _get_modified_files — NUL-delimited git path parsing."""
+
+    @pytest.fixture(autouse=True)
+    def _inspect_prefix(self):
+        """Keep the filter lookup out of the mocked subprocess calls."""
+        with patch(
+            "gptme.tools.precommit.git_inspect_cmd", return_value=["inspect"]
+        ) as inspect:
+            yield inspect
 
     @patch("subprocess.run")
-    def test_returns_modified_and_untracked(self, mock_run: MagicMock):
-        """Combines modified and untracked files."""
+    def test_returns_modified_and_untracked(
+        self, mock_run: MagicMock, tmp_path: Path
+    ) -> None:
+        """Combines worktree, index and untracked files from root-relative queries."""
+        for name in ("file1.py", "file2.py", "staged.py", "new_file.py"):
+            (tmp_path / name).touch()
         mock_run.side_effect = [
-            _mock_subprocess_run(stdout="file1.py\nfile2.py\n"),
-            _mock_subprocess_run(stdout="new_file.py\n"),
+            _mock_subprocess_run(stdout=b"file1.py\0file2.py\0"),
+            _mock_subprocess_run(stdout=b"staged.py\0"),
+            _mock_subprocess_run(stdout=b"new_file.py\0"),
         ]
-        result = _get_modified_files()
-        assert sorted(result) == ["file1.py", "file2.py", "new_file.py"]
+        assert _get_modified_files() == [
+            "file1.py",
+            "file2.py",
+            "new_file.py",
+            "staged.py",
+        ]
+        submodules = "--ignore-submodules=dirty"
+        assert [call.args[0] for call in mock_run.call_args_list] == [
+            ["inspect", "diff", "--name-only", "-z", submodules],
+            ["inspect", "diff", "--cached", "--name-only", "-z", submodules],
+            ["inspect", "ls-files", "--others", "--exclude-standard", "-z"],
+        ]
+        for call in mock_run.call_args_list:
+            assert call.kwargs == {
+                "cwd": tmp_path,
+                "capture_output": True,
+                "check": False,
+                "env": git_inspect_env(),
+                "timeout": 10,
+            }
 
     @patch("subprocess.run")
-    def test_deduplicates_files(self, mock_run: MagicMock):
-        """Same file in both diff and ls-files isn't duplicated."""
-        mock_run.side_effect = [
-            _mock_subprocess_run(stdout="shared.py\n"),
-            _mock_subprocess_run(stdout="shared.py\n"),
-        ]
-        result = _get_modified_files()
-        assert result == ["shared.py"]
+    def test_deduplicates_files(self, mock_run: MagicMock, tmp_path: Path) -> None:
+        """Same file in all three queries isn't duplicated."""
+        (tmp_path / "shared.py").touch()
+        mock_run.return_value = _mock_subprocess_run(stdout=b"shared.py\0")
+        assert _get_modified_files() == ["shared.py"]
+        assert mock_run.call_count == 3
 
     @patch("subprocess.run")
-    def test_returns_sorted(self, mock_run: MagicMock):
+    def test_returns_sorted(self, mock_run: MagicMock, tmp_path: Path) -> None:
         """Results are sorted alphabetically."""
+        for name in ("z.py", "a.py", "m.py"):
+            (tmp_path / name).touch()
         mock_run.side_effect = [
-            _mock_subprocess_run(stdout="z.py\na.py\n"),
-            _mock_subprocess_run(stdout="m.py\n"),
+            _mock_subprocess_run(stdout=b"z.py\0a.py\0"),
+            _mock_subprocess_run(stdout=b""),
+            _mock_subprocess_run(stdout=b"m.py\0"),
         ]
-        result = _get_modified_files()
-        assert result == ["a.py", "m.py", "z.py"]
+        assert _get_modified_files() == ["a.py", "m.py", "z.py"]
 
     @patch("subprocess.run")
-    def test_empty_when_no_changes(self, mock_run: MagicMock):
+    def test_empty_when_no_changes(self, mock_run: MagicMock) -> None:
         """Returns empty list when no modifications."""
-        mock_run.side_effect = [
-            _mock_subprocess_run(stdout=""),
-            _mock_subprocess_run(stdout=""),
-        ]
+        mock_run.return_value = _mock_subprocess_run(stdout=b"")
         assert _get_modified_files() == []
+        assert mock_run.call_count == 3
 
     @patch("subprocess.run")
-    def test_handles_git_failure(self, mock_run: MagicMock):
+    def test_handles_git_failure(self, mock_run: MagicMock) -> None:
         """Returns empty list when git fails."""
-        mock_run.side_effect = [
-            _mock_subprocess_run(returncode=128, stdout=""),
-            _mock_subprocess_run(returncode=128, stdout=""),
-        ]
+        mock_run.return_value = _mock_subprocess_run(returncode=128, stdout=b"")
         assert _get_modified_files() == []
+        assert mock_run.call_count == 3
 
     @patch("subprocess.run")
-    def test_handles_timeout(self, mock_run: MagicMock):
+    def test_handles_timeout(self, mock_run: MagicMock) -> None:
         """Returns empty list on timeout."""
         mock_run.side_effect = subprocess.TimeoutExpired("git", 10)
         assert _get_modified_files() == []
+        assert mock_run.call_count == 3
 
     @patch("subprocess.run")
-    def test_handles_git_not_found(self, mock_run: MagicMock):
+    def test_handles_git_not_found(self, mock_run: MagicMock) -> None:
         """Returns empty list when git not installed."""
         mock_run.side_effect = FileNotFoundError("git not found")
         assert _get_modified_files() == []
+        assert mock_run.call_count == 3
 
     @patch("subprocess.run")
-    def test_partial_failure(self, mock_run: MagicMock):
-        """Returns files from successful command when one fails."""
+    def test_partial_failure(self, mock_run: MagicMock, tmp_path: Path) -> None:
+        """Returns files from successful commands when one fails."""
+        (tmp_path / "file.py").touch()
+        (tmp_path / "new.py").touch()
         mock_run.side_effect = [
-            _mock_subprocess_run(stdout="file.py\n"),
-            _mock_subprocess_run(returncode=128, stdout=""),
+            _mock_subprocess_run(stdout=b"file.py\0"),
+            _mock_subprocess_run(returncode=128, stdout=b"ignored.py\0"),
+            _mock_subprocess_run(stdout=b"new.py\0"),
         ]
-        assert _get_modified_files() == ["file.py"]
+        assert _get_modified_files() == ["file.py", "new.py"]
+
+    @patch("subprocess.run")
+    def test_no_root_skips_queries(
+        self, mock_run: MagicMock, mock_repo_root: MagicMock
+    ) -> None:
+        mock_repo_root.return_value = None
+        assert _get_modified_files() == []
+        mock_run.assert_not_called()
 
 
 # ── TestRunPrecommitChecks ────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("mock_repo_root")
 class TestRunPrecommitChecks:
     """Tests for run_precommit_checks — main check runner."""
 
@@ -279,8 +471,41 @@ class TestRunPrecommitChecks:
         mock_run.return_value = _mock_subprocess_run()
         with _mock_config({"GPTME_CHECK": "true"}), _mock_which():
             run_precommit_checks(all_files=True)
+        mock_run.assert_called_once_with(
+            [
+                os.path.abspath("/usr/bin/pre-commit"),
+                "run",
+                "--config",
+                str(tmp_path / ".pre-commit-config.yaml"),
+                "--all-files",
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=300,
+        )
+
+    @patch("subprocess.run")
+    def test_uses_prek_when_only_prek_installed(
+        self, mock_run: MagicMock, tmp_path: Path, monkeypatch
+    ):
+        """Invokes prek with the same run arguments when pre-commit is absent."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".pre-commit-config.yaml").write_text("repos: []")
+        mock_run.return_value = _mock_subprocess_run()
+        with _mock_config({"GPTME_CHECK": "true"}), _mock_which_available("prek"):
+            run_precommit_checks(all_files=True)
         args = mock_run.call_args[0][0]
-        assert "--all-files" in args
+        assert args == [
+            os.path.abspath("/usr/bin/prek"),
+            "run",
+            "--config",
+            str(tmp_path / ".pre-commit-config.yaml"),
+            "--all-files",
+        ]
+        assert mock_run.call_count == 1
+        assert mock_run.call_args.kwargs["cwd"] == tmp_path
 
     @patch("gptme.tools.precommit._get_modified_files")
     @patch("subprocess.run")
@@ -298,10 +523,23 @@ class TestRunPrecommitChecks:
         mock_run.return_value = _mock_subprocess_run()
         with _mock_config({"GPTME_CHECK": "true"}), _mock_which():
             run_precommit_checks(all_files=False)
-        args = mock_run.call_args[0][0]
-        assert "--files" in args
-        assert "a.py" in args
-        assert "b.py" in args
+        mock_modified.assert_called_once_with(tmp_path)
+        mock_run.assert_called_once_with(
+            [
+                os.path.abspath("/usr/bin/pre-commit"),
+                "run",
+                "--config",
+                str(tmp_path / ".pre-commit-config.yaml"),
+                "--files",
+                "a.py",
+                "b.py",
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=300,
+        )
 
     @patch("gptme.tools.precommit._get_modified_files")
     @patch("subprocess.run")
@@ -321,6 +559,75 @@ class TestRunPrecommitChecks:
             run_precommit_checks(all_files=False)
         args = mock_run.call_args[0][0]
         assert "--all-files" in args
+
+    @pytest.mark.parametrize("all_files", [True, False])
+    @patch("subprocess.run")
+    def test_no_root_preserves_nonrepo_runner(
+        self,
+        mock_run: MagicMock,
+        mock_repo_root: MagicMock,
+        all_files: bool,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Missing root still runs checks in the current directory."""
+        monkeypatch.chdir(tmp_path)
+        mock_repo_root.return_value = None
+        mock_run.return_value = _mock_subprocess_run()
+        with _mock_config({"GPTME_CHECK": "true"}), _mock_which():
+            assert run_precommit_checks(all_files=all_files) == (True, None)
+        mock_run.assert_called_once_with(
+            [os.path.abspath("/usr/bin/pre-commit"), "run", "--all-files"],
+            cwd=tmp_path.resolve(),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=300,
+        )
+
+    @patch("subprocess.run")
+    def test_does_not_select_outer_repository_config(
+        self,
+        mock_run: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An outer config must not be passed explicitly into a nested repo."""
+        (tmp_path / ".pre-commit-config.yaml").write_text("repos: []")
+        root = tmp_path / "inner-repo"
+        nested = root / "service"
+        nested.mkdir(parents=True)
+        monkeypatch.chdir(nested)
+        mock_run.return_value = _mock_subprocess_run()
+        with (
+            _mock_config({"GPTME_CHECK": "true"}),
+            _mock_which(),
+            patch("gptme.tools.precommit._get_repo_root", return_value=root),
+        ):
+            run_precommit_checks()
+        assert "--config" not in mock_run.call_args.args[0]
+        assert mock_run.call_args.kwargs["cwd"] == root
+
+    @patch("subprocess.run")
+    def test_runner_timeout(
+        self, mock_run: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Timeout applies to the runner, not the separately mocked root query."""
+        monkeypatch.chdir(tmp_path)
+        mock_run.side_effect = subprocess.TimeoutExpired("pre-commit", 300)
+        with _mock_config({"GPTME_CHECK": "true"}), _mock_which():
+            assert run_precommit_checks() == (
+                False,
+                "Pre-commit checks timed out after 300s",
+            )
+        mock_run.assert_called_once_with(
+            [os.path.abspath("/usr/bin/pre-commit"), "run", "--all-files"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=300,
+        )
 
     @patch("subprocess.run")
     def test_success_returns_true_none(
@@ -350,6 +657,20 @@ class TestRunPrecommitChecks:
         assert success is False
         assert output is not None
         assert "Pre-commit checks failed" in output
+        mock_run.assert_called_once_with(
+            [
+                os.path.abspath("/usr/bin/pre-commit"),
+                "run",
+                "--config",
+                str(tmp_path / ".pre-commit-config.yaml"),
+                "--all-files",
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=300,
+        )
 
     @patch("subprocess.run")
     def test_failure_includes_stdout(
@@ -445,6 +766,27 @@ class TestRunPrecommitChecks:
         assert success is False
         assert output is None
 
+    @patch("subprocess.run")
+    def test_nested_repo_prek_stderr_returns_false_none(
+        self, mock_run: MagicMock, tmp_path: Path, monkeypatch
+    ):
+        """prek reports the nested-repo no-config case on stderr."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".pre-commit-config.yaml").write_text("repos: []")
+        mock_run.side_effect = subprocess.CalledProcessError(
+            1,
+            "prek",
+            output="",
+            stderr=(
+                "error: No `prek.toml` or `.pre-commit-config.yaml` found in the "
+                "current directory or parent directories."
+            ),
+        )
+        with _mock_config({"GPTME_CHECK": "true"}), _mock_which_available("prek"):
+            success, output = run_precommit_checks()
+        assert success is False
+        assert output is None
+
 
 # ── TestHandlePrecommitCommand ────────────────────────────────────────────
 
@@ -500,6 +842,7 @@ class TestHandlePrecommitCommand:
 # ── TestRunPrecommitOnFile ────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("mock_repo_root")
 class TestRunPrecommitOnFile:
     """Tests for run_precommit_on_file — per-file save hook."""
 
@@ -541,6 +884,30 @@ class TestRunPrecommitOnFile:
         assert len(msgs) == 1
         assert "passed" in msgs[0].content.lower()
         assert msgs[0].hide is True
+
+    @patch("subprocess.run")
+    def test_uses_prek_when_only_prek_installed(
+        self, mock_run: MagicMock, tmp_path: Path, monkeypatch
+    ):
+        """Per-file hook invokes prek when pre-commit is absent."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".pre-commit-config.yaml").write_text("repos: []")
+        mock_run.return_value = _mock_subprocess_run()
+        with (
+            _mock_config({"GPTME_CHECK": "true", "GPTME_CHECK_PER_FILE": "true"}),
+            _mock_which_available("prek"),
+        ):
+            list(run_precommit_on_file(None, tmp_path, tmp_path / "f.py", "content"))
+        calls = [call.args[0] for call in mock_run.call_args_list]
+        assert calls[0] == [os.path.abspath("/usr/bin/prek"), "--version"]
+        assert calls[1] == [
+            os.path.abspath("/usr/bin/prek"),
+            "run",
+            "--config",
+            str(tmp_path / ".pre-commit-config.yaml"),
+            "--files",
+            str(tmp_path / "f.py"),
+        ]
 
     @patch("subprocess.run")
     def test_check_fails(self, mock_run: MagicMock, tmp_path: Path, monkeypatch):
@@ -607,6 +974,10 @@ class TestCheckPrecommitAvailable:
 
     def test_available_when_found(self):
         with _mock_which():
+            assert check_precommit_available() is True
+
+    def test_available_with_prek_only(self):
+        with _mock_which_available("prek"):
             assert check_precommit_available() is True
 
     def test_unavailable_when_not_found(self):
@@ -771,3 +1142,74 @@ class TestToolSpec:
         assert priority == 5
         assert autocommit_priority == 1
         assert priority > autocommit_priority
+
+
+@pytest.mark.parametrize("per_file", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_approves_and_executes_same_prek_config(
+    tmp_path, monkeypatch, per_file, nested
+):
+    from gptme.config import trust
+
+    monkeypatch.chdir(tmp_path)
+    workspace = tmp_path / "nested" if nested else tmp_path
+    workspace.mkdir(exist_ok=True)
+    monkeypatch.chdir(workspace)
+    yaml = workspace / ".pre-commit-config.yaml"
+    yaml.write_text("repos: []")
+    actual = workspace / "prek.toml"
+    actual.write_text("repos = []")
+    approved = []
+
+    def approve(config, ws, **kwargs):
+        # The automatic hook must never prompt; it only reads an approval.
+        assert kwargs.get("prompt") is False
+        approved.append(config)
+        return True
+
+    with (
+        _mock_config({"GPTME_CHECK": "", "GPTME_CHECK_PER_FILE": "true"}),
+        _mock_which_available("prek"),
+        patch("gptme.tools.precommit._get_repo_root", return_value=tmp_path),
+        patch.object(trust, "check_precommit_trust", side_effect=approve),
+        patch(
+            "gptme.tools.precommit.subprocess.run", return_value=_mock_subprocess_run()
+        ) as run,
+    ):
+        if per_file:
+            # A file in another subdir must still use the workspace-approved config.
+            target = tmp_path / "other" / "f.py"
+            target.parent.mkdir()
+            list(run_precommit_on_file(None, workspace, target, "content"))
+        else:
+            run_precommit_checks()
+    assert approved == [actual]
+    command = run.call_args.args[0]
+    assert command[command.index("--config") + 1] == str(actual)
+    assert run.call_args.kwargs["cwd"] == tmp_path
+
+
+def test_prek_edits_invalidate_approval_not_yaml(tmp_path, monkeypatch):
+    from gptme.config import trust
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(trust, "_launcher_trusts_all", False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setattr(trust, "_session_decisions", {})
+    actual = tmp_path / "prek.toml"
+    actual.write_text("repos = []")
+    yaml = tmp_path / ".pre-commit-config.yaml"
+    yaml.write_text("repos: []")
+    trust._record(trust.precommit_trust_hash(yaml), True, tmp_path)
+    with (
+        _mock_config({"GPTME_CHECK": ""}),
+        _mock_which_available("prek"),
+        patch("gptme.tools.precommit._get_repo_root", return_value=tmp_path),
+        patch("sys.stdin.isatty", return_value=False),
+    ):
+        assert use_checks() is False
+        trust._session_decisions.clear()
+        trust._record(trust.precommit_trust_hash(actual), True, tmp_path)
+        assert use_checks() is True
+        actual.write_text("repos = []\n# changed hooks")
+        assert use_checks() is False

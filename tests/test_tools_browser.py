@@ -13,8 +13,11 @@ Tests cover:
 
 import base64
 import json
+import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+from unittest.mock import call as mock_call
 
 import pytest
 
@@ -37,6 +40,284 @@ from gptme.tools.browser import (
     tool,
 )
 
+
+def test_search_falls_back_when_perplexity_raises(monkeypatch):
+    """A Perplexity client exception is an engine failure, so search() falls back."""
+    import sys
+    import types
+
+    from gptme.tools._browser_perplexity import search_perplexity
+
+    class _RaisingOpenAI:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("rate limited")
+
+    monkeypatch.setitem(
+        sys.modules, "openai", types.SimpleNamespace(OpenAI=_RaisingOpenAI)
+    )
+    monkeypatch.setenv("PERPLEXITY_API_KEY", "test-key")
+    result = search_perplexity("x")
+    assert result.startswith("Error:"), result
+    assert "rate limited" in result
+
+    monkeypatch.setattr("gptme.tools.browser.has_perplexity", True)
+    monkeypatch.setattr("gptme.tools.browser.browser", "lynx")
+    monkeypatch.setattr("gptme.tools.browser.search_perplexity", search_perplexity)
+    lynx_search = MagicMock(return_value="google ok")
+    monkeypatch.setattr("gptme.tools.browser.search_lynx", lynx_search, raising=False)
+
+    assert search("x") == "google ok"
+
+
+def _perplexity_answer(monkeypatch, content, *, annotations=None, **top_level):
+    """Run search_perplexity against a canned response parsed by the real SDK."""
+    from unittest.mock import patch
+
+    from openai.resources.chat.completions import Completions
+    from openai.types.chat import ChatCompletion
+
+    from gptme.tools._browser_perplexity import search_perplexity
+
+    message = {"role": "assistant", "content": content}
+    if annotations is not None:
+        message["annotations"] = annotations
+    response = ChatCompletion.construct(
+        id="x",
+        object="chat.completion",
+        created=0,
+        model="sonar-pro",
+        choices=[{"index": 0, "finish_reason": "stop", "message": message}],
+        **top_level,
+    )
+    monkeypatch.setenv("PERPLEXITY_API_KEY", "test-key")
+    with patch.object(Completions, "create", return_value=response):
+        return search_perplexity("x")
+
+
+def _url_citation(title, url):
+    return {
+        "type": "url_citation",
+        "url_citation": {"title": title, "url": url, "start_index": 0, "end_index": 0},
+    }
+
+
+def test_perplexity_links_cited_openrouter_annotations(monkeypatch):
+    """[n] is a 1-based index into the annotations; uncited pages are left out."""
+    result = _perplexity_answer(
+        monkeypatch,
+        "Alpha.[1] Gamma.[3]",
+        annotations=[
+            _url_citation("A\n page", "https://a.example"),
+            _url_citation("B", "https://b.example"),
+            _url_citation("C", "https://c.example"),
+        ],
+    )
+    assert result == (
+        "Alpha.[1] Gamma.[3]\n\nSources:\n"
+        "[1] A page - https://a.example\n"
+        "[3] C - https://c.example"
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "line"),
+    [
+        (
+            {
+                "search_results": [{"title": "A", "url": "https://a.example"}],
+                "citations": ["https://a.example"],
+            },
+            "[1] A - https://a.example",
+        ),
+        ({"citations": ["https://a.example"]}, "[1] https://a.example"),
+    ],
+)
+def test_perplexity_links_native_api_sources(monkeypatch, fields, line):
+    result = _perplexity_answer(monkeypatch, "Alpha.[1]", **fields)
+    assert result == f"Alpha.[1]\n\nSources:\n{line}"
+
+
+def test_perplexity_ignores_indexing_inside_code(monkeypatch):
+    """``xs[3]`` in code is not a citation; ``France[1][2]`` outside code is."""
+    content = "Paris is in France[1][2]. Use `xs[3]`:\n\n```python\nm[4] = xs[3]\n```"
+    result = _perplexity_answer(
+        monkeypatch,
+        content,
+        citations=[f"https://{c}.example" for c in "abcd"],
+    )
+    assert result == (
+        f"{content}\n\nSources:\n[1] https://a.example\n[2] https://b.example"
+    )
+
+
+def test_perplexity_prose_mention_of_a_fence_hides_no_citation(monkeypatch):
+    """A mid-sentence triple backtick opens no code block."""
+    content = "Open a block with ``` and a language.[1] Then render it.[2]"
+    result = _perplexity_answer(
+        monkeypatch,
+        content,
+        citations=[f"https://{c}.example" for c in "abc"],
+    )
+    assert result == (
+        f"{content}\n\nSources:\n[1] https://a.example\n[2] https://b.example"
+    )
+
+
+def test_perplexity_inline_span_cannot_start_inside_a_longer_backtick_run(
+    monkeypatch,
+):
+    """A mid-sentence triple backtick plus a later lone backtick is no span."""
+    content = "Open a block with ``` and a language.[1] Use `x`."
+    result = _perplexity_answer(
+        monkeypatch,
+        content,
+        citations=["https://a.example", "https://b.example"],
+    )
+    assert result == f"{content}\n\nSources:\n[1] https://a.example"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "> ~~~python\n> arr[1]\n> ~~~",
+        "- Example:\n  ```python\n  arr[1]\n  ```",
+        "1. ```py\n   arr[1]\n   ```",
+    ],
+)
+def test_perplexity_ignores_indexing_in_fences_inside_quotes_and_lists(
+    monkeypatch, content
+):
+    """Fences behind a blockquote marker or list bullet are still code."""
+    result = _perplexity_answer(
+        monkeypatch,
+        content,
+        citations=["https://a.example", "https://b.example"],
+    )
+    assert result.endswith("[1] https://a.example\n[2] https://b.example")
+
+
+def test_perplexity_unclosed_fence_in_a_quote_ends_with_the_quote(monkeypatch):
+    """The quote ends before ``Second``, so ``[2]`` there is still a citation."""
+    content = "First.[1]\n\n> ~~~python\n> arr[1]\n\nSecond.[2]"
+    result = _perplexity_answer(
+        monkeypatch,
+        content,
+        citations=["https://a.example", "https://b.example"],
+    )
+    assert result == (
+        f"{content}\n\nSources:\n[1] https://a.example\n[2] https://b.example"
+    )
+
+
+def test_perplexity_fence_text_after_backticks_is_not_a_close(monkeypatch):
+    """``` followed by text inside a block is code, not its closing fence."""
+    content = "```\ncode\n``` not a close\nAfter[1]\n```\nEnd.[2]"
+    result = _perplexity_answer(
+        monkeypatch,
+        content,
+        citations=["https://a.example", "https://b.example"],
+    )
+    assert result == f"{content}\n\nSources:\n[2] https://b.example"
+
+
+def test_perplexity_quoted_fence_line_does_not_close_a_plain_fence(monkeypatch):
+    """A ``> ```` line inside a plain fenced block is code content."""
+    content = "```python\n> ```\narr[1]\n```\ntext.[2]"
+    result = _perplexity_answer(
+        monkeypatch,
+        content,
+        citations=["https://a.example", "https://b.example"],
+    )
+    assert result == f"{content}\n\nSources:\n[2] https://b.example"
+
+
+def test_perplexity_crlf_fence_close_keeps_later_citations(monkeypatch):
+    """A CRLF answer's closing fence line ends in ``\\r`` and still closes."""
+    content = "First.[1]\r\n\r\n~~~python\r\nx = 1\r\n~~~\r\nSecond.[2]"
+    result = _perplexity_answer(
+        monkeypatch,
+        content,
+        citations=["https://a.example", "https://b.example"],
+    )
+    assert result == (
+        f"{content}\n\nSources:\n[1] https://a.example\n[2] https://b.example"
+    )
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "````\nx\n````\nParis.[2]",
+        "````md\n```py\nx[1]\n```\n````\nParis.[2]",
+        "~~~~\nx[1]\n~~~~~\nParis.[2]",
+        "```\nx\n```~\ny[1]\n```\nParis.[2]",
+        "> ```\n> x\n> ```~\n> y[1]\n> ```\nParis.[2]",
+    ],
+)
+def test_perplexity_longer_fence_closes_on_a_run_at_least_as_long(monkeypatch, content):
+    """Only a run of the opener's character, at least as long, closes a block."""
+    result = _perplexity_answer(
+        monkeypatch,
+        content,
+        citations=["https://a.example", "https://b.example"],
+    )
+    assert result == f"{content}\n\nSources:\n[2] https://b.example"
+
+
+def test_perplexity_triple_backtick_span_at_line_start_is_not_a_fence(monkeypatch):
+    """```` ```x``` ```` on one line is inline code, so later markers still count."""
+    content = "```x[1]``` is inline.\nParis.[2]"
+    result = _perplexity_answer(
+        monkeypatch,
+        content,
+        citations=["https://a.example", "https://b.example"],
+    )
+    assert result == f"{content}\n\nSources:\n[2] https://b.example"
+
+
+def test_perplexity_deleting_code_does_not_join_a_marker(monkeypatch):
+    """``[`x`2]`` is not the citation ``[2]`` once the span is removed."""
+    result = _perplexity_answer(
+        monkeypatch,
+        "See [`x`2] for details.[1]",
+        citations=["https://a.example", "https://b.example"],
+    )
+    assert result.endswith("\n\nSources:\n[1] https://a.example")
+
+
+def test_perplexity_code_index_alone_falls_back_to_all_sources(monkeypatch):
+    result = _perplexity_answer(
+        monkeypatch,
+        "Write `arr[1]` for the second item.",
+        citations=["https://a.example", "https://b.example"],
+    )
+    assert result.endswith("[1] https://a.example\n[2] https://b.example")
+
+
+def test_perplexity_lists_all_sources_without_usable_markers(monkeypatch):
+    result = _perplexity_answer(
+        monkeypatch,
+        "Alpha.[*] Beta.[9]",
+        citations=["https://a.example", "https://b.example"],
+    )
+    assert result.endswith("[1] https://a.example\n[2] https://b.example")
+
+
+def test_perplexity_answer_without_sources_is_unchanged(monkeypatch):
+    assert _perplexity_answer(monkeypatch, "Alpha.[1]") == "Alpha.[1]"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"search_results": ["https://a.example"]},
+        {"search_results": [{"title": 123, "url": "https://a.example"}]},
+    ],
+)
+def test_perplexity_odd_source_shape_keeps_the_answer(monkeypatch, fields):
+    assert _perplexity_answer(monkeypatch, "Alpha.[1]", **fields) == "Alpha.[1]"
+
+
 # ── URL type detection ────────────────────────────────────────────────
 
 
@@ -55,28 +336,39 @@ class TestIsPdfUrl:
     def test_html_extension(self):
         with patch("gptme.tools.browser.requests") as mock_req:
             mock_resp = MagicMock()
+            mock_resp.url = "https://example.com/page.html"
             mock_resp.headers = {"Content-Type": "text/html"}
-            mock_req.head.return_value = mock_resp
+            mock_resp.url = "https://example.com/page.html"
+            mock_req.Session.return_value.request.return_value = mock_resp
+            mock_req.RequestException = Exception
             assert _is_pdf_url("https://example.com/page.html") is False
 
     def test_no_extension_pdf_content_type(self):
         with patch("gptme.tools.browser.requests") as mock_req:
             mock_resp = MagicMock()
+            mock_resp.url = "https://example.com/document"
             mock_resp.headers = {"Content-Type": "application/pdf"}
-            mock_req.head.return_value = mock_resp
+            mock_resp.url = "https://example.com/document"
+            mock_req.Session.return_value.request.return_value = mock_resp
+            mock_req.RequestException = Exception
             assert _is_pdf_url("https://example.com/document") is True
 
     def test_no_extension_html_content_type(self):
         with patch("gptme.tools.browser.requests") as mock_req:
             mock_resp = MagicMock()
+            mock_resp.url = "https://example.com/page"
             mock_resp.headers = {"Content-Type": "text/html; charset=utf-8"}
-            mock_req.head.return_value = mock_resp
+            mock_resp.url = "https://example.com/page"
+            mock_req.Session.return_value.request.return_value = mock_resp
+            mock_req.RequestException = Exception
             assert _is_pdf_url("https://example.com/page") is False
 
     def test_request_failure_non_pdf(self):
         """When HEAD request fails and URL doesn't end in .pdf, returns False."""
         with patch("gptme.tools.browser.requests") as mock_req:
-            mock_req.head.side_effect = Exception("connection failed")
+            mock_req.Session.return_value.request.side_effect = Exception(
+                "connection failed"
+            )
             mock_req.RequestException = Exception
             assert _is_pdf_url("https://example.com/page") is False
 
@@ -84,14 +376,18 @@ class TestIsPdfUrl:
         # .pdf?v=2 doesn't end with .pdf, so it falls through to HEAD check — mock it
         with patch("gptme.tools.browser.requests") as mock_req:
             mock_resp = MagicMock()
+            mock_resp.url = "https://example.com/doc.pdf?v=2"
             mock_resp.headers = {"Content-Type": "application/pdf"}
-            mock_req.head.return_value = mock_resp
+            mock_resp.url = "https://example.com/doc.pdf?v=2"
+            mock_req.Session.return_value.request.return_value = mock_resp
             mock_req.RequestException = Exception
             assert _is_pdf_url("https://example.com/doc.pdf?v=2") is True
         with patch("gptme.tools.browser.requests") as mock_req:
             mock_resp = MagicMock()
+            mock_resp.url = "https://example.com/doc.pdf?v=2"
             mock_resp.headers = {"Content-Type": "text/html"}
-            mock_req.head.return_value = mock_resp
+            mock_resp.url = "https://example.com/doc.pdf?v=2"
+            mock_req.Session.return_value.request.return_value = mock_resp
             mock_req.RequestException = Exception
             assert _is_pdf_url("https://example.com/doc.pdf?v=2") is False
 
@@ -99,14 +395,13 @@ class TestIsPdfUrl:
         with patch("gptme.tools.browser.requests") as mock_req:
             with pytest.raises(ValueError, match="not allowed"):
                 _is_pdf_url("file:///etc/passwd")
-            mock_req.head.assert_not_called()
-            mock_req.get.assert_not_called()
+            mock_req.Session.return_value.request.assert_not_called()
 
     def test_rejects_gopher_scheme_before_head(self):
         with patch("gptme.tools.browser.requests") as mock_req:
             with pytest.raises(ValueError, match="not allowed"):
                 _is_pdf_url("gopher://example.com/x.pdf")
-            mock_req.head.assert_not_called()
+            mock_req.Session.return_value.request.assert_not_called()
 
     def test_accepts_uppercase_http_scheme(self):
         assert _is_pdf_url("HTTP://example.com/x.pdf") is True
@@ -407,7 +702,7 @@ class TestReadPdfUrl:
 
         with pytest.raises(ValueError, match="not allowed"):
             _read_pdf_url("file:///tmp/x.pdf")
-        mock_requests.get.assert_not_called()
+        mock_requests.Session.return_value.request.assert_not_called()
 
     @patch("gptme.tools.browser.has_pypdf", True)
     @patch("gptme.tools.browser.requests")
@@ -416,15 +711,21 @@ class TestReadPdfUrl:
 
         with pytest.raises(ValueError, match="not allowed"):
             _read_pdf_url("gopher://example.com/x.pdf")
-        mock_requests.get.assert_not_called()
+        mock_requests.Session.return_value.request.assert_not_called()
 
     @patch("gptme.tools.browser.has_pypdf", True)
     @patch("gptme.tools.browser.requests")
     def test_download_failure(self, mock_requests):
         from gptme.tools.browser import _read_pdf_url
 
-        mock_requests.get.side_effect = Exception("connection error")
-        result = _read_pdf_url("https://example.com/doc.pdf")
+        mock_requests.Session.return_value.request.side_effect = Exception(
+            "connection error"
+        )
+        # pypdf may be absent in the test env; patch it so the (failing) fetch
+        # is what produces the error, not the import.
+        mock_pypdf = MagicMock()
+        with patch.dict(sys.modules, {"pypdf": mock_pypdf}):
+            result = _read_pdf_url("https://example.com/doc.pdf")
         assert "Error" in result
 
     @patch("gptme.tools.browser.has_pypdf", True)
@@ -435,8 +736,11 @@ class TestReadPdfUrl:
 
         # Create a minimal mock for pypdf
         mock_response = MagicMock()
+        mock_response.url = "https://example.com/doc.pdf"
         mock_response.content = b"fake pdf content"
-        mock_requests.get.return_value = mock_response
+        mock_response.url = "https://example.com/doc.pdf"
+        mock_requests.Session.return_value.request.return_value = mock_response
+        mock_requests.RequestException = Exception
 
         mock_pypdf = MagicMock()
         with patch.dict(sys.modules, {"pypdf": mock_pypdf}):
@@ -457,8 +761,11 @@ class TestReadPdfUrl:
         from gptme.tools.browser import _read_pdf_url
 
         mock_response = MagicMock()
+        mock_response.url = "https://example.com/doc.pdf"
         mock_response.content = b"fake"
-        mock_requests.get.return_value = mock_response
+        mock_response.url = "https://example.com/doc.pdf"
+        mock_requests.Session.return_value.request.return_value = mock_response
+        mock_requests.RequestException = Exception
 
         mock_pypdf = MagicMock()
         with patch.dict(sys.modules, {"pypdf": mock_pypdf}):
@@ -484,8 +791,11 @@ class TestReadPdfUrl:
         from gptme.tools.browser import _read_pdf_url
 
         mock_response = MagicMock()
+        mock_response.url = "https://example.com/doc.pdf"
         mock_response.content = b"fake"
-        mock_requests.get.return_value = mock_response
+        mock_response.url = "https://example.com/doc.pdf"
+        mock_requests.Session.return_value.request.return_value = mock_response
+        mock_requests.RequestException = Exception
 
         mock_pypdf = MagicMock()
         with patch.dict(sys.modules, {"pypdf": mock_pypdf}):
@@ -510,8 +820,11 @@ class TestReadPdfUrl:
         from gptme.tools.browser import _read_pdf_url
 
         mock_response = MagicMock()
+        mock_response.url = "https://example.com/doc.pdf"
         mock_response.content = b"fake"
-        mock_requests.get.return_value = mock_response
+        mock_response.url = "https://example.com/doc.pdf"
+        mock_requests.Session.return_value.request.return_value = mock_response
+        mock_requests.RequestException = Exception
 
         mock_pypdf = MagicMock()
         with patch.dict(sys.modules, {"pypdf": mock_pypdf}):
@@ -531,8 +844,11 @@ class TestReadPdfUrl:
         from gptme.tools.browser import _read_pdf_url
 
         mock_response = MagicMock()
+        mock_response.url = "https://example.com/doc.pdf"
         mock_response.content = b"fake"
-        mock_requests.get.return_value = mock_response
+        mock_response.url = "https://example.com/doc.pdf"
+        mock_requests.Session.return_value.request.return_value = mock_response
+        mock_requests.RequestException = Exception
 
         mock_pypdf = MagicMock()
         with patch.dict(sys.modules, {"pypdf": mock_pypdf}):
@@ -626,6 +942,14 @@ class TestPdfSourceIsRemote:
 class TestPdfToImages:
     """Tests for pdf_to_images — PDF conversion to image files."""
 
+    @staticmethod
+    def _write_mock_pdf_page(
+        _pdf_path: Path, output_prefix: Path, _pages: tuple[int, int] | None, _dpi: int
+    ) -> list[Path]:
+        image = output_prefix.with_name(f"{output_prefix.name}-1.png")
+        image.write_bytes(b"png")
+        return [image]
+
     def test_no_tools_raises(self, tmp_path):
         from gptme.tools.browser import pdf_to_images
 
@@ -654,7 +978,7 @@ class TestPdfToImages:
 
         pdf_file = tmp_path / "test.pdf"
         pdf_file.write_bytes(b"%PDF-fake")
-        mock_convert.return_value = [tmp_path / "page-1.png"]
+        mock_convert.side_effect = self._write_mock_pdf_page
 
         result = pdf_to_images(str(pdf_file), output_dir=tmp_path)
 
@@ -669,7 +993,7 @@ class TestPdfToImages:
 
         pdf_file = tmp_path / "test.pdf"
         pdf_file.write_bytes(b"%PDF-fake")
-        mock_convert.return_value = [tmp_path / "page-1.png"]
+        mock_convert.side_effect = self._write_mock_pdf_page
 
         pdf_to_images(str(pdf_file), output_dir=tmp_path)
 
@@ -697,13 +1021,16 @@ class TestPdfToImages:
         from gptme.tools.browser import pdf_to_images
 
         mock_response = MagicMock()
+        mock_response.url = "https://example.com/doc.pdf"
         mock_response.content = b"%PDF-fake"
-        mock_requests.get.return_value = mock_response
+        mock_response.url = "https://example.com/doc.pdf"
+        mock_requests.Session.return_value.request.return_value = mock_response
+        mock_requests.ConnectionError = Exception
         mock_convert.return_value = []
 
         pdf_to_images("https://example.com/doc.pdf", output_dir=tmp_path)
 
-        mock_requests.get.assert_called_once()
+        mock_requests.Session.return_value.request.assert_called_once()
 
     @patch("gptme.tools.browser.requests")
     @patch("gptme.tools.browser._convert_with_pdftoppm")
@@ -714,14 +1041,20 @@ class TestPdfToImages:
         from gptme.tools.browser import pdf_to_images
 
         mock_response = MagicMock()
+        mock_response.url = "https://example.com/doc.pdf"
         mock_response.content = b"%PDF-fake"
-        mock_requests.get.return_value = mock_response
+        mock_response.url = "HTTP://example.com/x.pdf"
+        mock_requests.Session.return_value.request.return_value = mock_response
+        mock_requests.ConnectionError = Exception
         mock_convert.return_value = []
 
         pdf_to_images("HTTP://example.com/x.pdf", output_dir=tmp_path)
 
-        mock_requests.get.assert_called_once_with(
-            "HTTP://example.com/x.pdf", timeout=60
+        mock_requests.Session.return_value.request.assert_called_once_with(
+            "GET",
+            "HTTP://example.com/x.pdf",
+            timeout=60,
+            allow_redirects=False,
         )
 
     @patch("gptme.tools.browser.requests")
@@ -737,14 +1070,20 @@ class TestPdfToImages:
         dest.mkdir(parents=True)
         (dest / "doc.pdf").write_bytes(b"%PDF-fake")
         mock_response = MagicMock()
+        mock_response.url = "HTTP://example.com/doc.pdf"
         mock_response.content = b"%PDF-remote"
-        mock_requests.get.return_value = mock_response
+        mock_response.url = "HTTP://example.com/doc.pdf"
+        mock_requests.Session.return_value.request.return_value = mock_response
+        mock_requests.ConnectionError = Exception
         mock_convert.return_value = []
 
         pdf_to_images("HTTP://example.com/doc.pdf", output_dir=tmp_path)
 
-        mock_requests.get.assert_called_once_with(
-            "HTTP://example.com/doc.pdf", timeout=60
+        mock_requests.Session.return_value.request.assert_called_once_with(
+            "GET",
+            "HTTP://example.com/doc.pdf",
+            timeout=60,
+            allow_redirects=False,
         )
 
     @patch("gptme.tools.browser.requests")
@@ -766,7 +1105,7 @@ class TestPdfToImages:
         weird = f"{tmp_path}/https://example.com/doc.pdf"
         pdf_to_images(weird, output_dir=tmp_path)
 
-        mock_requests.get.assert_not_called()
+        mock_requests.Session.return_value.request.assert_not_called()
         mock_convert.assert_called_once()
 
     @patch("gptme.tools.browser.requests")
@@ -784,7 +1123,7 @@ class TestPdfToImages:
 
         pdf_to_images("https:report.pdf", output_dir=tmp_path)
 
-        mock_requests.get.assert_not_called()
+        mock_requests.Session.return_value.request.assert_not_called()
         mock_convert.assert_called_once()
 
     @patch("gptme.tools.browser.requests")
@@ -794,7 +1133,7 @@ class TestPdfToImages:
 
         with pytest.raises(ValueError, match="not allowed"):
             pdf_to_images("file:///tmp/x.pdf", output_dir=tmp_path)
-        mock_requests.get.assert_not_called()
+        mock_requests.Session.return_value.request.assert_not_called()
 
     @patch("gptme.tools.browser.requests")
     @patch("gptme.tools.browser._has_pdftoppm", return_value=True)
@@ -803,7 +1142,7 @@ class TestPdfToImages:
 
         with pytest.raises(ValueError, match="not allowed"):
             pdf_to_images("gopher://example.com/x.pdf", output_dir=tmp_path)
-        mock_requests.get.assert_not_called()
+        mock_requests.Session.return_value.request.assert_not_called()
 
     @patch("gptme.tools.browser._convert_with_pdftoppm")
     @patch("gptme.tools.browser._has_pdftoppm", return_value=True)
@@ -818,6 +1157,151 @@ class TestPdfToImages:
         pdf_to_images(str(pdf_file), output_dir=out_dir)
 
         assert out_dir.exists()
+
+    @patch("gptme.tools.browser._has_pdftoppm", return_value=True)
+    @patch("gptme.tools.browser.subprocess.run")
+    def test_pdftoppm_reused_output_dir_excludes_stale_pages(
+        self, mock_run, _, tmp_path
+    ):
+        from gptme.tools.browser import pdf_to_images
+
+        pages_for = {"a.pdf": 12, "b.pdf": 3}
+        for name in pages_for:
+            (tmp_path / name).write_bytes(b"%PDF-fake")
+
+        def fake_pdftoppm(cmd, **kwargs):
+            pdf, prefix = Path(cmd[-2]), cmd[-1]
+            n = pages_for[pdf.name]
+            width = len(str(n))
+            for i in range(1, n + 1):
+                Path(f"{prefix}-{i:0{width}d}.png").write_bytes(b"")
+            return MagicMock(returncode=0)
+
+        mock_run.side_effect = fake_pdftoppm
+
+        first = pdf_to_images(str(tmp_path / "a.pdf"), output_dir=tmp_path)
+        assert len(first) == 12
+
+        second = pdf_to_images(str(tmp_path / "b.pdf"), output_dir=tmp_path)
+
+        assert [p.name for p in second] == [
+            "page-1.png",
+            "page-2.png",
+            "page-3.png",
+        ]
+
+    @patch("gptme.tools.browser._has_pdftoppm", return_value=True)
+    @patch("gptme.tools.browser.subprocess.run")
+    def test_pdftoppm_reused_output_dir_pages_range_excludes_stale_pages(
+        self, mock_run, _, tmp_path
+    ):
+        from gptme.tools.browser import pdf_to_images
+
+        pdf_file = tmp_path / "doc.pdf"
+        pdf_file.write_bytes(b"%PDF-fake")
+
+        def fake_pdftoppm(cmd, **kwargs):
+            prefix = cmd[-1]
+            first = 1
+            last = 12
+            if "-f" in cmd:
+                first = int(cmd[cmd.index("-f") + 1])
+                last = int(cmd[cmd.index("-l") + 1])
+            width = len("12")
+            for i in range(first, last + 1):
+                Path(f"{prefix}-{i:0{width}d}.png").write_bytes(b"")
+            return MagicMock(returncode=0)
+
+        mock_run.side_effect = fake_pdftoppm
+
+        assert len(pdf_to_images(str(pdf_file), output_dir=tmp_path)) == 12
+
+        subset = pdf_to_images(str(pdf_file), pages=(5, 6), output_dir=tmp_path)
+
+        assert [p.name for p in subset] == ["page-05.png", "page-06.png"]
+
+    @patch("gptme.tools.browser._has_pdftoppm", return_value=True)
+    @patch("gptme.tools.browser.subprocess.run")
+    def test_pdftoppm_rerun_same_pdf_returns_overwritten_pages(
+        self, mock_run, _, tmp_path
+    ):
+        from gptme.tools.browser import pdf_to_images
+
+        pdf_file = tmp_path / "doc.pdf"
+        pdf_file.write_bytes(b"%PDF-fake")
+        staging_dirs: list[Path] = []
+
+        def fake_pdftoppm(cmd, **kwargs):
+            prefix = Path(cmd[-1])
+            staging_dirs.append(prefix.parent)
+            for i in range(1, 4):
+                prefix.with_name(f"{prefix.name}-{i}.png").write_bytes(b"same bytes")
+            return MagicMock(returncode=0)
+
+        mock_run.side_effect = fake_pdftoppm
+
+        expected = [tmp_path / f"page-{i}.png" for i in range(1, 4)]
+        assert pdf_to_images(str(pdf_file), output_dir=tmp_path) == expected
+        assert pdf_to_images(str(pdf_file), output_dir=tmp_path) == expected
+        assert [image.read_bytes() for image in expected] == [b"same bytes"] * 3
+        assert len(set(staging_dirs)) == 2
+        assert all(directory.parent == tmp_path for directory in staging_dirs)
+        assert all(not directory.exists() for directory in staging_dirs)
+
+    @patch("gptme.tools.browser._has_pdftoppm", return_value=True)
+    @patch("gptme.tools.browser.subprocess.run")
+    def test_pdftoppm_failure_leaves_existing_images_unchanged(
+        self, mock_run, _, tmp_path
+    ):
+        from gptme.tools.browser import pdf_to_images
+
+        pdf_file = tmp_path / "doc.pdf"
+        pdf_file.write_bytes(b"%PDF-fake")
+        existing_page = tmp_path / "page-1.png"
+        existing_page.write_bytes(b"existing page")
+
+        def fake_pdftoppm(cmd, **kwargs):
+            prefix = Path(cmd[-1])
+            prefix.with_name(f"{prefix.name}-1.png").write_bytes(b"partial result")
+            raise subprocess.CalledProcessError(1, cmd, stderr="conversion failed")
+
+        mock_run.side_effect = fake_pdftoppm
+
+        with pytest.raises(RuntimeError, match="conversion failed"):
+            pdf_to_images(str(pdf_file), output_dir=tmp_path)
+
+        assert existing_page.read_bytes() == b"existing page"
+        assert set(tmp_path.iterdir()) == {pdf_file, existing_page}
+
+    @patch("gptme.tools.browser._has_imagemagick", return_value=True)
+    @patch("gptme.tools.browser._has_pdftoppm", return_value=False)
+    @patch("gptme.tools.browser.subprocess.run")
+    def test_imagemagick_reused_output_dir_excludes_stale_pages(
+        self, mock_run, _, __, tmp_path
+    ):
+        from gptme.tools.browser import pdf_to_images
+
+        pages_for = {"a.pdf": 12, "b.pdf": 3}
+        for name in pages_for:
+            (tmp_path / name).write_bytes(b"%PDF-fake")
+
+        def fake_convert(cmd, **kwargs):
+            pdf, pattern = Path(cmd[-2]), cmd[-1]
+            for i in range(pages_for[pdf.name]):
+                Path(pattern % i).write_bytes(b"")
+            return MagicMock(returncode=0)
+
+        mock_run.side_effect = fake_convert
+
+        assert len(pdf_to_images(str(tmp_path / "a.pdf"), output_dir=tmp_path)) == 12
+
+        second = pdf_to_images(str(tmp_path / "b.pdf"), output_dir=tmp_path)
+
+        assert [p.name for p in second] == [
+            "page-0.png",
+            "page-1.png",
+            "page-2.png",
+        ]
 
 
 # ── GitHub reading ────────────────────────────────────────────────────
@@ -1216,6 +1700,7 @@ class TestPlaywrightMarkdownResponse:
 
         markdown = "    indented code\n\n| a  | b |\n| -- | - |"
         page = MagicMock()
+        page.url = "https://example.com"
         page.goto.return_value.headers = {"content-type": content_type}
         page.text_content.return_value = markdown
         managed = MagicMock(page=page)
@@ -1256,6 +1741,51 @@ class TestPlaywrightMarkdownResponse:
             return_value=(markdown, True),
         ):
             assert bp.read_url("https://example.com") == "before  after"
+
+
+# ── _load_page network-idle wait (gptme/gptme#5126) ───────────────────
+
+
+@pytest.mark.skipif(not has_playwright(), reason="playwright not installed")
+class TestLoadPageNetworkIdle:
+    """The network-idle wait after goto() is best effort: a timeout is
+    ignored, other failures are logged, and the page is read either way."""
+
+    def _load(self, wait_error: Exception):
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.url = "https://example.com"
+        page.goto.return_value.headers = {"content-type": "text/markdown"}
+        page.text_content.return_value = "# loaded"
+        page.wait_for_load_state.side_effect = wait_error
+        managed = MagicMock(page=page)
+
+        with (
+            patch.object(bp, "_create_page", return_value=managed),
+            patch.object(bp, "get_context_options", return_value={}),
+        ):
+            result = bp._load_page(MagicMock(), "https://example.com")
+
+        page.wait_for_load_state.assert_called_once_with(
+            "networkidle", timeout=bp.NETWORK_IDLE_TIMEOUT_MS
+        )
+        managed.close.assert_called_once_with()
+        return result, bp._last_logs[bp._conversation_key()]["errors"]
+
+    def test_network_idle_timeout_is_ignored(self):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        result, errors = self._load(PlaywrightTimeoutError("never idle"))
+
+        assert result == ("# loaded", True)
+        assert errors == []
+
+    def test_other_network_idle_failure_is_logged(self):
+        result, errors = self._load(RuntimeError("target closed"))
+
+        assert result == ("# loaded", True)
+        assert errors == ["Navigation error: target closed"]
 
 
 # ── _create_page (CDP tab reuse vs launched contexts) ─────────────────
@@ -1320,6 +1850,682 @@ class TestCreatePage:
         assert managed._owned_context is context
 
 
+# ── open_page session reuse (issue #4720) ─────────────────────────────
+
+
+@pytest.mark.skipif(not has_playwright(), reason="playwright not installed")
+class TestOpenPageSessionReuse:
+    """Ordinary open_page() navigation must keep the live interactive context.
+
+    Explicit close_page() / load_browser_state() still reset it. See gptme#4720.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _reset_interactive_session(self):
+        from gptme.tools import _browser_playwright as bp
+
+        bp._current_page = None
+        bp._current_context = None
+        bp._session_owner = None
+        yield
+        bp._current_page = None
+        bp._current_context = None
+        bp._session_owner = None
+
+    def test_second_open_navigates_existing_page_without_closing_context(self):
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://example.com/account"
+        ctx = MagicMock()
+        bp._current_page = page
+        bp._current_context = ctx
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_create_page") as create_page,
+            patch.object(bp, "_page_snapshot", return_value="snapshot"),
+            patch.object(bp, "_close_current_page") as close,
+        ):
+            result = bp._open_page(MagicMock(), "https://example.com/account")
+
+        assert result == "snapshot"
+        page.goto.assert_called_once_with(
+            "https://example.com/account",
+            wait_until="commit",
+            timeout=bp.INTERACTIVE_NAVIGATION_TIMEOUT_MS,
+        )
+        create_page.assert_not_called()
+        ctx.close.assert_not_called()
+        ctx.new_page.assert_not_called()
+        close.assert_not_called()
+        assert bp._current_page is page
+        assert bp._current_context is ctx
+
+    def test_first_open_creates_owned_context(self):
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://example.com"
+        ctx = MagicMock()
+        managed = MagicMock(page=page, _owned_context=ctx)
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_create_page", return_value=managed) as create_page,
+            patch.object(bp, "get_context_options", return_value={"locale": "en-US"}),
+            patch.object(bp, "_page_snapshot", return_value="snapshot"),
+        ):
+            result = bp._open_page(MagicMock(), "https://example.com")
+
+        assert result == "snapshot"
+        create_page.assert_called_once()
+        page.goto.assert_called_once_with(
+            "https://example.com",
+            wait_until="commit",
+            timeout=bp.INTERACTIVE_NAVIGATION_TIMEOUT_MS,
+        )
+        assert bp._current_page is page
+        assert bp._current_context is ctx
+
+    def test_dead_page_opens_new_tab_in_existing_context(self):
+        from gptme.tools import _browser_playwright as bp
+
+        dead_page = MagicMock()
+        dead_page.is_closed.return_value = True
+        ctx = MagicMock()
+        new_page = MagicMock()
+        new_page.is_closed.return_value = False
+        new_page.url = "https://example.com/account"
+        ctx.new_page.return_value = new_page
+        bp._current_page = dead_page
+        bp._current_context = ctx
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_create_page") as create_page,
+            patch.object(bp, "_page_snapshot", return_value="snapshot"),
+            patch.object(bp, "_close_current_page") as close,
+        ):
+            result = bp._open_page(MagicMock(), "https://example.com/account")
+
+        assert result == "snapshot"
+        create_page.assert_not_called()
+        close.assert_not_called()
+        ctx.close.assert_not_called()
+        ctx.new_page.assert_called_once_with()
+        new_page.set_extra_http_headers.assert_not_called()
+        new_page.goto.assert_called_once_with(
+            "https://example.com/account",
+            wait_until="commit",
+            timeout=bp.INTERACTIVE_NAVIGATION_TIMEOUT_MS,
+        )
+        dead_page.close.assert_called()
+        assert bp._current_page is new_page
+        assert bp._current_context is ctx
+
+    def test_cdp_second_open_navigates_tab_without_owning_context(self):
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://example.com/account"
+        thread = MagicMock()
+        thread.cdp_url = "http://127.0.0.1:9222"
+        session_ctx = MagicMock()
+        thread._session_context = session_ctx
+        bp._current_page = page
+        bp._current_context = None
+
+        with (
+            patch.object(bp, "_browser", thread),
+            patch.object(bp, "_create_page") as create_page,
+            patch.object(bp, "_page_snapshot", return_value="snapshot"),
+            patch.object(bp, "_close_current_page") as close,
+        ):
+            result = bp._open_page(MagicMock(), "https://example.com/account")
+
+        assert result == "snapshot"
+        page.goto.assert_called_once_with(
+            "https://example.com/account",
+            wait_until="commit",
+            timeout=bp.INTERACTIVE_NAVIGATION_TIMEOUT_MS,
+        )
+        create_page.assert_not_called()
+        close.assert_not_called()
+        session_ctx.close.assert_not_called()
+        session_ctx.new_page.assert_not_called()
+        assert bp._current_context is None
+
+    def test_allowlist_failure_still_closes_owned_context(self):
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://evil.example"
+        ctx = MagicMock()
+        bp._current_page = page
+        bp._current_context = ctx
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_create_page") as create_page,
+            patch.object(
+                bp, "_validate_page_url", side_effect=ValueError("blocked host")
+            ),
+            patch.object(bp, "_close_current_page") as close,
+            pytest.raises(ValueError, match="blocked host"),
+        ):
+            bp._open_page(MagicMock(), "https://evil.example")
+
+        create_page.assert_not_called()
+        close.assert_called_once_with()
+
+    def test_load_timeout_after_commit_keeps_session_and_reads_page(self):
+        """A load event held past the budget must not log the user out."""
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://example.com/account"
+        ctx = MagicMock()
+        bp._current_page = page
+        bp._current_context = ctx
+
+        # goto's commit wait succeeds even for a reload of the same URL;
+        # only the subsequent load wait times out.
+        page.wait_for_load_state.side_effect = bp.PlaywrightTimeoutError(
+            "Timeout waiting for load"
+        )
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_page_snapshot", return_value="snapshot") as snapshot,
+            patch.object(bp, "_close_current_page") as close,
+        ):
+            result = bp._open_page(MagicMock(), "https://example.com/account")
+
+        assert result == "snapshot"
+        snapshot.assert_called_once_with(timeout_ms=bp.TIMED_OUT_SNAPSHOT_TIMEOUT_MS)
+        page.goto.assert_called_once_with(
+            "https://example.com/account",
+            wait_until="commit",
+            timeout=bp.INTERACTIVE_NAVIGATION_TIMEOUT_MS,
+        )
+        page.wait_for_load_state.assert_called_once()
+        assert page.wait_for_load_state.call_args.args == ("load",)
+        assert 0 < page.wait_for_load_state.call_args.kwargs["timeout"] <= 16_000
+        close.assert_not_called()
+        ctx.close.assert_not_called()
+        assert bp._current_page is page
+        assert bp._current_context is ctx
+
+    @pytest.mark.parametrize(
+        ("commit_finished", "load_finished", "remaining_ms", "idle_ms"),
+        [
+            (110.0, 111.0, 6000.0, 3000),
+            (110.0, 115.0, 6000.0, 1000.0),
+            (116.5, 116.5, 1.0, None),
+        ],
+    )
+    def test_navigation_waits_share_one_budget(
+        self, commit_finished, load_finished, remaining_ms, idle_ms
+    ):
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.url = "https://example.com/account"
+        bp._current_page = page
+        with (
+            # Patch the module's local alias, not the stdlib module: replacing
+            # time.monotonic globally would affect every thread in the process.
+            patch.object(
+                bp, "_monotonic", side_effect=[100.0, commit_finished, load_finished]
+            ),
+            patch.object(bp, "_page_snapshot", return_value="snapshot"),
+        ):
+            assert bp._goto_and_snapshot(page.url) == "snapshot"
+
+        page.goto.assert_called_once_with(
+            page.url, wait_until="commit", timeout=bp.INTERACTIVE_NAVIGATION_TIMEOUT_MS
+        )
+        waits = [mock_call("load", timeout=remaining_ms)]
+        if idle_ms is not None:
+            waits.append(mock_call("networkidle", timeout=idle_ms))
+        assert page.wait_for_load_state.call_args_list == waits
+
+    def test_blocked_redirect_is_rejected_before_the_network_idle_wait(self):
+        """A landing page outside the allowlist must not get seconds of extra scripts."""
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "http://internal.example/admin"
+        bp._current_page = page
+
+        def validate(url: str) -> None:
+            if "internal" in url:
+                raise ValueError("blocked host")
+
+        with (
+            patch.object(bp, "_validate_page_url", side_effect=validate),
+            pytest.raises(ValueError, match="blocked host"),
+        ):
+            bp._goto_and_snapshot("https://allowed.example/")
+
+        assert page.wait_for_load_state.call_args_list == [
+            mock_call("load", timeout=pytest.approx(16_000, rel=0.5))
+        ]
+
+    def test_aria_snapshot_rejects_a_blocked_redirect_before_the_network_idle_wait(
+        self,
+    ):
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.url = "http://internal.example/admin"
+        managed = MagicMock(page=page)
+
+        def validate(url: str) -> None:
+            if "internal" in url:
+                raise ValueError("blocked host")
+
+        with (
+            patch.object(bp, "_create_page", return_value=managed),
+            patch.object(bp, "_validate_page_url", side_effect=validate),
+            pytest.raises(ValueError, match="blocked host"),
+        ):
+            bp._get_aria_snapshot(MagicMock(), "https://allowed.example/")
+
+        page.wait_for_load_state.assert_not_called()
+        managed.close.assert_called_once_with()
+
+    def test_read_url_rejects_a_blocked_redirect_before_the_network_idle_wait(self):
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.url = "http://internal.example/admin"
+        managed = MagicMock(page=page)
+
+        def validate(url: str) -> None:
+            if "internal" in url:
+                raise ValueError("blocked host")
+
+        with (
+            patch.object(bp, "_create_page", return_value=managed),
+            patch.object(bp, "get_context_options", return_value={}),
+            patch.object(bp, "_validate_page_url", side_effect=validate),
+            pytest.raises(ValueError, match="blocked host"),
+        ):
+            bp._load_page(MagicMock(), "https://allowed.example/")
+
+        page.wait_for_load_state.assert_not_called()
+        managed.close.assert_called_once_with()
+
+    def test_load_timeout_before_commit_drops_tab_and_keeps_session(self):
+        """A stalled commit must not leave an ambiguous tab live for later actions.
+
+        Playwright stops waiting, but the browser may still commit the
+        navigation later. The tab is closed so a following click/fill cannot hit
+        a half-navigated page, while the context (and its login) survives.
+        """
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://example.com/account"
+
+        def stalled_commit(*args, **kwargs):
+            # A same-document URL update in the old page must not count either.
+            page.url = "https://example.com/account#updated"
+            # Playwright emits framenavigated even for replaceState/hash changes.
+            # Deliver it if the implementation ever listens for that event, so a
+            # regression that treats it as a commit fails this test.
+            for call in page.on.call_args_list:
+                if call.args[0] == "framenavigated":
+                    call.args[1](page.main_frame)
+            raise bp.PlaywrightTimeoutError("Timeout 16000ms exceeded")
+
+        page.goto.side_effect = stalled_commit
+        ctx = MagicMock()
+        bp._current_page = page
+        bp._current_context = ctx
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_page_snapshot") as snapshot,
+            patch.object(bp, "_close_current_page") as close,
+            pytest.raises(RuntimeError, match="Timed out navigating"),
+        ):
+            bp._open_page(MagicMock(), "https://example.com/unreachable")
+
+        snapshot.assert_not_called()
+        page.wait_for_load_state.assert_not_called()
+        page.close.assert_called_once_with()
+        assert bp._current_page is None
+        # The session context is kept, so the login survives.
+        close.assert_not_called()
+        assert bp._current_context is ctx
+        ctx.close.assert_not_called()
+
+    def test_open_page_after_pre_commit_timeout_reuses_session_context(self):
+        """The dropped tab's context is reused, so cookies/localStorage survive."""
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://example.com/account"
+        page.goto.side_effect = bp.PlaywrightTimeoutError("Timeout 16000ms exceeded")
+        ctx = MagicMock()
+        new_page = MagicMock()
+        new_page.is_closed.return_value = False
+        new_page.url = "https://example.com/login"
+        ctx.new_page.return_value = new_page
+        bp._current_page = page
+        bp._current_context = ctx
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_page_snapshot", return_value="snapshot"),
+            patch.object(bp, "_close_current_page") as close,
+            pytest.raises(RuntimeError, match="Timed out navigating"),
+        ):
+            bp._open_page(MagicMock(), "https://example.com/unreachable")
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_page_snapshot", return_value="snapshot"),
+            patch.object(bp, "_close_current_page") as close,
+        ):
+            assert bp._open_page(MagicMock(), "https://example.com/login") == "snapshot"
+
+        ctx.new_page.assert_called_once_with()
+        new_page.goto.assert_called_once_with(
+            "https://example.com/login",
+            wait_until="commit",
+            timeout=bp.INTERACTIVE_NAVIGATION_TIMEOUT_MS,
+        )
+        close.assert_not_called()
+        ctx.close.assert_not_called()
+        assert bp._current_page is new_page
+        assert bp._current_context is ctx
+
+    def test_close_page_resets_owned_context_when_no_tab_remains(self):
+        """close_page() must still reset the session after a dropped tab."""
+        from gptme.tools import _browser_playwright as bp
+
+        ctx = MagicMock()
+        bp._current_page = None
+        bp._current_context = ctx
+        bp._session_owner = bp._conversation_key()
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(
+                bp,
+                "_execute_with_retry",
+                side_effect=lambda func, *args, **kwargs: func(
+                    MagicMock(), *args, **kwargs
+                ),
+            ),
+        ):
+            assert bp.close_page() == "Page closed."
+
+        ctx.close.assert_called_once_with()
+        assert bp._current_context is None
+
+    def test_close_page_keeps_friendly_message_for_another_owner(self):
+        """A dropped tab must not turn close_page() into an ownership error."""
+        from gptme.tools import _browser_playwright as bp
+
+        ctx = MagicMock()
+        bp._current_page = None
+        bp._current_context = ctx
+        bp._session_owner = "conv-a"
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_conversation_key", return_value="conv-b"),
+        ):
+            assert bp.close_page() == "No page is currently open."
+
+        ctx.close.assert_not_called()
+        assert bp._current_context is ctx
+
+    def test_snapshot_failure_after_commit_timeout_names_the_committed_url(self):
+        """A snapshot failure must not read like a failed navigation."""
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://example.com/account"
+        page.wait_for_load_state.side_effect = bp.PlaywrightTimeoutError(
+            "Timeout waiting for load"
+        )
+        ctx = MagicMock()
+        bp._current_page = page
+        bp._current_context = ctx
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(
+                bp,
+                "_page_snapshot",
+                side_effect=bp.PlaywrightTimeoutError("aria_snapshot timeout"),
+            ),
+            patch.object(bp, "_close_current_page") as close,
+            pytest.raises(RuntimeError, match="snapshot failed"),
+        ):
+            bp._open_page(MagicMock(), "https://example.com/account")
+
+        close.assert_not_called()
+        assert bp._current_context is ctx
+
+    def test_allowlist_failure_in_timeout_snapshot_still_propagates(self):
+        """Allowlist enforcement keeps raising ValueError through the fallback."""
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://example.com/account"
+        page.wait_for_load_state.side_effect = bp.PlaywrightTimeoutError(
+            "Timeout waiting for load"
+        )
+        bp._current_page = page
+        bp._current_context = MagicMock()
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_page_snapshot", side_effect=ValueError("blocked host")),
+            pytest.raises(ValueError, match="blocked host"),
+        ):
+            bp._open_page(MagicMock(), "https://example.com/account")
+
+    def test_load_timeout_on_blocked_host_closes_session_before_reading(self):
+        """The timeout fallback still enforces the allowlist on the live URL."""
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://example.com/account"
+        bp._current_page = page
+        bp._current_context = MagicMock()
+
+        def redirect(url, **kwargs):
+            page.url = "https://evil.example/landing"
+
+        page.goto.side_effect = redirect
+        page.wait_for_load_state.side_effect = bp.PlaywrightTimeoutError(
+            "Timeout waiting for load"
+        )
+
+        def block_evil(url):
+            if "evil.example" in url:
+                raise ValueError("blocked host")
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_validate_page_url", side_effect=block_evil),
+            patch.object(bp, "_close_current_page") as close,
+            pytest.raises(ValueError, match="blocked host"),
+        ):
+            bp._open_page(MagicMock(), "https://example.com/next")
+
+        close.assert_called_once_with()
+        page.locator.assert_not_called()
+
+    def test_non_timeout_navigation_error_still_closes_session(self):
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://example.com/account"
+        page.goto.side_effect = Exception("net::ERR_NAME_NOT_RESOLVED")
+        bp._current_page = page
+        bp._current_context = MagicMock()
+
+        with (
+            patch.object(bp, "_browser", None),
+            patch.object(bp, "_close_current_page") as close,
+            pytest.raises(RuntimeError, match="Failed to navigate"),
+        ):
+            bp._open_page(MagicMock(), "https://example.com/missing")
+
+        close.assert_called_once_with()
+
+    def test_close_current_page_closes_owned_context(self):
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        ctx = MagicMock()
+        bp._current_page = page
+        bp._current_context = ctx
+        bp._session_owner = "conv-a"
+
+        bp._close_current_page()
+
+        page.close.assert_called_once_with()
+        ctx.close.assert_called_once_with()
+        assert bp._current_page is None
+        assert bp._current_context is None
+        assert bp._session_owner is None
+
+    def test_same_conversation_reuses_owned_context(self):
+        from gptme.hooks import current_conversation_id
+        from gptme.tools import _browser_playwright as bp
+
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "https://example.com/account"
+        ctx = MagicMock()
+        bp._current_page = page
+        bp._current_context = ctx
+        bp._session_owner = "conv-a"
+        token = current_conversation_id.set("conv-a")
+        try:
+            with (
+                patch.object(bp, "_browser", None),
+                patch.object(bp, "_create_page") as create_page,
+                patch.object(bp, "_page_snapshot", return_value="snapshot"),
+                patch.object(bp, "_close_current_page") as close,
+            ):
+                result = bp._open_page(MagicMock(), "https://example.com/account")
+        finally:
+            current_conversation_id.reset(token)
+
+        assert result == "snapshot"
+        page.goto.assert_called_once_with(
+            "https://example.com/account",
+            wait_until="commit",
+            timeout=bp.INTERACTIVE_NAVIGATION_TIMEOUT_MS,
+        )
+        create_page.assert_not_called()
+        close.assert_not_called()
+        assert bp._session_owner == "conv-a"
+
+    @pytest.mark.parametrize("new_owner", ["conv-b", None])
+    def test_other_conversation_replaces_cdp_session_context(self, new_owner):
+        from gptme.hooks import current_conversation_id
+        from gptme.tools import _browser_playwright as bp
+
+        old_page = MagicMock()
+        old_ctx = MagicMock()
+        old_ctx.new_page.return_value.url = "https://example.com/account"
+        new_page = MagicMock()
+        new_page.url = "https://example.com/account"
+        new_ctx = MagicMock()
+        new_ctx.new_page.return_value = new_page
+        browser = MagicMock()
+        browser.new_context.return_value = new_ctx
+        thread = MagicMock()
+        thread.cdp_url = "http://127.0.0.1:9222"
+        thread._session_context = old_ctx
+        bp._current_page = old_page
+        bp._session_owner = "conv-a"
+        token = current_conversation_id.set(new_owner)
+        try:
+            with (
+                patch.object(bp, "_browser", thread),
+                patch.object(bp, "get_context_options", return_value={}),
+                patch.object(bp, "_page_snapshot", return_value="snapshot"),
+            ):
+                result = bp._open_page(browser, "https://example.com/account")
+        finally:
+            current_conversation_id.reset(token)
+
+        assert result == "snapshot"
+        old_page.close.assert_called_once_with()
+        old_ctx.close.assert_called_once_with()
+        old_ctx.new_page.assert_not_called()
+        browser.new_context.assert_called_once_with()
+        assert thread._session_context is new_ctx
+        assert bp._current_page is new_page
+        assert bp._current_context is None  # BrowserThread retains CDP ownership
+        assert bp._session_owner == new_owner
+
+    def test_other_conversation_gets_fresh_context(self):
+        from gptme.hooks import current_conversation_id
+        from gptme.tools import _browser_playwright as bp
+
+        old_page = MagicMock()
+        old_page.is_closed.return_value = False
+        old_ctx = MagicMock()
+        new_page = MagicMock()
+        new_page.is_closed.return_value = False
+        new_page.url = "https://example.com/account"
+        new_ctx = MagicMock()
+        managed = MagicMock(page=new_page, _owned_context=new_ctx)
+        bp._current_page = old_page
+        bp._current_context = old_ctx
+        bp._session_owner = "conv-a"
+        token = current_conversation_id.set("conv-b")
+        try:
+            with (
+                patch.object(bp, "_browser", None),
+                patch.object(bp, "_create_page", return_value=managed) as create_page,
+                patch.object(bp, "get_context_options", return_value={}),
+                patch.object(bp, "_page_snapshot", return_value="snapshot"),
+            ):
+                result = bp._open_page(MagicMock(), "https://example.com/account")
+        finally:
+            current_conversation_id.reset(token)
+
+        assert result == "snapshot"
+        create_page.assert_called_once()
+        old_page.close.assert_called()
+        old_ctx.close.assert_called()
+        new_page.goto.assert_called_once_with(
+            "https://example.com/account",
+            wait_until="commit",
+            timeout=bp.INTERACTIVE_NAVIGATION_TIMEOUT_MS,
+        )
+        assert bp._current_page is new_page
+        assert bp._current_context is new_ctx
+        assert bp._session_owner == "conv-b"
+
+
 # ── _select_option — no label= fallback (issue #3100) ────────────────
 
 
@@ -1368,3 +2574,191 @@ class TestSelectOption:
 
         # Old code would call twice (value= then label=); fix makes it call once.
         mock_locator.select_option.assert_called_once()
+
+
+@pytest.mark.skipif(not has_playwright(), reason="playwright not installed")
+@pytest.mark.parametrize(
+    ("operation", "args"),
+    [
+        ("_snapshot_current_page", ()),
+        ("_read_page_text", ()),
+        ("_click", ("button",)),
+        ("_fill", ("input", "value")),
+        ("_scroll", ("down", 100)),
+        ("_press_key", ("Enter",)),
+        ("_select_option", ("select", "value")),
+        ("_wait_for_element", ("button", 100)),
+        ("_hover", ("button",)),
+        ("_get_current_url", ()),
+        ("_do_save_browser_state", ("state.json",)),
+        ("_do_close_page", ()),
+    ],
+)
+def test_interactive_operations_reject_another_session(operation, args, tmp_path):
+    from gptme.hooks import current_conversation_id
+    from gptme.tools import _browser_playwright as bp
+
+    page = MagicMock()
+    context = MagicMock()
+    token = current_conversation_id.set("conv-b")
+    if operation == "_do_save_browser_state":
+        args = (str(tmp_path / "state.json"),)
+    try:
+        with (
+            patch.object(bp, "_current_page", page),
+            patch.object(bp, "_current_context", context),
+            patch.object(bp, "_session_owner", "conv-a"),
+            pytest.raises(RuntimeError, match="another conversation"),
+        ):
+            getattr(bp, operation)(MagicMock(), *args)
+    finally:
+        current_conversation_id.reset(token)
+    assert page.mock_calls == []
+    assert context.mock_calls == []
+    assert not (tmp_path / "state.json").exists()
+
+
+# ── read_logs isolation ───────────────────────────────────────────────
+
+
+@pytest.mark.skipif(not has_playwright(), reason="playwright not installed")
+class TestPlaywrightReadLogsIsolation:
+    """read_logs must not leak a blocked redirect's or another conversation's logs."""
+
+    @staticmethod
+    def _fake_browser(final_url: str, console_text: str) -> MagicMock:
+        page = MagicMock()
+        page.url = final_url
+        handlers: dict = {}
+        page.on.side_effect = lambda event, fn: handlers.__setitem__(event, fn)
+
+        def goto(url):
+            msg = MagicMock()
+            msg.type = "log"
+            msg.text = console_text
+            msg.location = None
+            handlers["console"](msg)
+            resp = MagicMock()
+            resp.headers = {"content-type": "text/html"}
+            return resp
+
+        page.goto.side_effect = goto
+        context = MagicMock()
+        context.new_page.return_value = page
+        browser = MagicMock()
+        browser.new_context.return_value = context
+        return browser
+
+    def test_blocked_redirect_logs_are_not_stored(self, monkeypatch):
+        import gptme.tools._browser_playwright as pw
+
+        monkeypatch.setattr(pw, "_last_logs", {})
+
+        def validate(url: str) -> None:
+            if "internal" in url:
+                raise ValueError("blocked host")
+
+        monkeypatch.setattr(pw, "_validate_page_url", validate)
+        browser = self._fake_browser("http://internal.example/admin", "SECRET-TOKEN")
+        with pytest.raises(ValueError, match="blocked host"):
+            pw._load_page(browser, "https://allowed.example/")
+        assert "SECRET-TOKEN" not in pw.read_logs()
+        # Nothing from the blocked page is stored at all, not even its URL.
+        assert pw._last_logs.get(pw._conversation_key()) is None
+
+    def test_blocked_redirect_drops_the_previous_pages_logs(self, monkeypatch):
+        import gptme.tools._browser_playwright as pw
+        from gptme.hooks import current_conversation_id
+
+        monkeypatch.setattr(pw, "_last_logs", {})
+
+        def validate(url: str) -> None:
+            if "internal" in url:
+                raise ValueError("blocked host")
+
+        monkeypatch.setattr(pw, "_validate_page_url", validate)
+        monkeypatch.setattr(pw, "_extract_main_content", lambda page: "")
+        token = current_conversation_id.set("conv-a")
+        try:
+            pw._load_page(
+                self._fake_browser("https://allowed.example/", "FIRST-PAGE-LOG"),
+                "https://allowed.example/",
+            )
+            assert "FIRST-PAGE-LOG" in pw.read_logs()
+
+            # The caller reads logs to debug a load that was blocked; it must
+            # not get the previous page's logs back.
+            with pytest.raises(ValueError, match="blocked host"):
+                pw._load_page(
+                    self._fake_browser("http://internal.example/admin", "BLOCKED"),
+                    "http://internal.example/admin",
+                )
+            assert "FIRST-PAGE-LOG" not in pw.read_logs()
+            assert "BLOCKED" not in pw.read_logs()
+            assert pw.read_logs() == "No URL has been read yet."
+        finally:
+            current_conversation_id.reset(token)
+
+    def test_logs_are_scoped_to_the_reading_conversation(self, monkeypatch):
+        import gptme.tools._browser_playwright as pw
+        from gptme.hooks import current_conversation_id
+
+        monkeypatch.setattr(pw, "_last_logs", {})
+        monkeypatch.setattr(pw, "_validate_page_url", lambda url: None)
+        monkeypatch.setattr(pw, "_extract_main_content", lambda page: "")
+        browser = self._fake_browser("https://allowed.example/", "PRIVATE-LOG")
+        token = current_conversation_id.set("conv-a")
+        try:
+            pw._load_page(browser, "https://allowed.example/")
+            assert "PRIVATE-LOG" in pw.read_logs()
+        finally:
+            current_conversation_id.reset(token)
+        token = current_conversation_id.set("conv-b")
+        try:
+            assert "PRIVATE-LOG" not in pw.read_logs()
+        finally:
+            current_conversation_id.reset(token)
+        # conv-b reading its own page must not evict conv-a's logs.
+        token = current_conversation_id.set("conv-b")
+        try:
+            pw._load_page(
+                self._fake_browser("https://allowed.example/b", "CONV-B-LOG"),
+                "https://allowed.example/b",
+            )
+            assert "CONV-B-LOG" in pw.read_logs()
+        finally:
+            current_conversation_id.reset(token)
+        token = current_conversation_id.set("conv-a")
+        try:
+            assert "PRIVATE-LOG" in pw.read_logs()
+        finally:
+            current_conversation_id.reset(token)
+
+
+@pytest.mark.skipif(not has_playwright(), reason="playwright not installed")
+def test_search_duckduckgo_url_encodes_query(monkeypatch):
+    from gptme.tools import _browser_playwright as bp
+
+    managed = MagicMock()
+    managed.page.url = (
+        "https://html.duckduckgo.com/html?q=c%2B%2B+%26+python+%231%3Fa%3Db"
+    )
+    monkeypatch.setattr(bp, "_validate_entry_url", lambda url: None)
+    monkeypatch.setattr(bp, "_validate_page_url", lambda url: None)
+    monkeypatch.setattr(bp, "_create_page", lambda browser, **kwargs: managed)
+    monkeypatch.setattr(bp, "_list_results_duckduckgo", lambda page: "results")
+
+    result = bp._search_duckduckgo(MagicMock(), "c++ & python #1?a=b")
+
+    assert result == "results"
+    managed.page.goto.assert_called_once_with(
+        "https://html.duckduckgo.com/html?q=c%2B%2B+%26+python+%231%3Fa%3Db"
+    )
+    managed.close.assert_called_once()
+
+
+def test_browser_tool_has_available_hint():
+    from gptme.tools.browser import tool
+
+    assert tool.available_hint
+    assert "gptme[browser]" in tool.available_hint

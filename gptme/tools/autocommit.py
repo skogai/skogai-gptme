@@ -25,7 +25,8 @@ from ..config import get_config
 from ..hooks import HookType, StopPropagation
 from ..logmanager import check_for_modifications
 from ..message import Message
-from ..util.git_cmd import GIT_CMD
+from ..util.git_cmd import git_inspect_cmd, git_inspect_env
+from ..util.workspace import current_workspace, get_workspace_cwd
 from .base import ToolSpec
 
 if TYPE_CHECKING:
@@ -40,15 +41,29 @@ def autocommit() -> Message:
 
     Returns a message asking the LLM to review changes and create a commit.
     """
+    # Inspect the session's repository, not the host process cwd's (server
+    # conversations); None keeps the CLI's process cwd.
+    cwd = get_workspace_cwd()
     try:
+        inspect = git_inspect_cmd(current_workspace())
         # See if there are any changes to commit by checking for
         # changes, excluding untracked files.
         status_result_porcelain = subprocess.run(
-            [GIT_CMD, "status", "--porcelain", "--untracked-files=no"],
+            [
+                *inspect,
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+                "--ignore-submodules=dirty",
+            ],
+            cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
+            env=git_inspect_env(),
         )
 
         if not status_result_porcelain.stdout.strip():
@@ -56,16 +71,35 @@ def autocommit() -> Message:
 
         # Get current git status
         status_result = subprocess.run(
-            [GIT_CMD, "status"], capture_output=True, text=True, check=True, timeout=30
+            [*inspect, "status", "--ignore-submodules=dirty"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=30,
+            env=git_inspect_env(),
         )
 
         # Get git diff to show what changed
         diff_result = subprocess.run(
-            [GIT_CMD, "diff", "HEAD"],
+            [
+                *inspect,
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=dirty",
+                "HEAD",
+            ],
+            cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
+            env=git_inspect_env(),
         )
 
         # Create a message for the LLM to handle the commit
@@ -141,17 +175,23 @@ def autocommit_on_message_complete(
 
     # Check if there are modifications
 
-    if not check_for_modifications(manager.log):
+    if not check_for_modifications(manager.log, ignore_precommit_success=True):
         logger.debug("No modifications detected, skipping autocommit")
         return
 
     try:
         # Get autocommit message (asks LLM to review and commit)
-        yield autocommit()
+        msg = autocommit()
+        yield msg.replace(metadata={**(msg.metadata or {}), "modification_check": True})
 
     except Exception as e:
         logger.exception(f"Error during autocommit: {e}")
-        yield Message("system", f"Autocommit failed: {e}", hide=True)
+        yield Message(
+            "system",
+            f"Autocommit failed: {e}",
+            hide=True,
+            metadata={"modification_check": True},
+        )
 
 
 # Tool specification

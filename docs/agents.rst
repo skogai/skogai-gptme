@@ -9,7 +9,7 @@ knows and has done. It runs on a schedule, picks up work, and leaves a trail you
 can read in the morning.
 
 `Bob <https://github.com/TimeToBuildBob>`__ is the reference agent and the proof
-that this works: he has been running autonomously since 2024 and helps develop
+that this works: he has been running autonomously since 2025 and helps develop
 gptme itself — opening PRs, reviewing code, fixing CI, and managing his own task
 queue.
 
@@ -51,10 +51,10 @@ An agent workspace needs ``git``, ``python3``, `pipx <https://pipx.pypa.io/>`_,
     pipx install gptme uv
 
     # Create a workspace from the agent template, customized for your agent
-    gptme-agent create ~/my-agent --name MyAgent
+    gptme-agent create ~/ada --name Ada
 
     # Bootstrap it: let the agent read its own identity files
-    cd ~/my-agent
+    cd ~/ada
     gptme 'explore the workspace, read my identity files, and tell me what I am'
 
 To let it run on a schedule through systemd or launchd:
@@ -112,6 +112,28 @@ Read more:
     and history live in files you own, and it reaches people through whichever
     :doc:`channels <channels>` you connect.
 
+Tasks and communication
+-----------------------
+
+A long-running agent needs a task queue it can pick work from and a way to
+answer messages exactly once. gptme's own agents use two packages from
+`gptme-contrib <https://github.com/gptme/gptme-contrib>`__ for this:
+
+- `gptodo <https://github.com/gptme/gptme-contrib/tree/master/packages/gptodo>`__
+  — a file-based task manager and work queue. Tasks are Markdown files with YAML
+  frontmatter in the agent's repository; ``gptodo ready`` and ``gptodo next``
+  return only unblocked work, and claims and locks keep concurrent sessions from
+  picking the same task. The agent template's ``tasks/`` directory follows its
+  conventions.
+- `gptmail <https://github.com/gptme/gptme-contrib/tree/master/packages/gptmail>`__
+  — email and SSH agent-to-agent messaging. Every message is a Markdown file in
+  the workspace, and replies are tracked so nothing is answered twice. See
+  :doc:`channels/email` and :doc:`channels/agent-messaging`.
+
+Both are optional. An agent can bring its own task and communication systems —
+GitHub Issues, Linear, a plain ``TODO.md``, chat — as long as its prompt and
+context tell it where to look.
+
 Why personify agents?
 ---------------------
 
@@ -129,7 +151,7 @@ Examples
 `Bob <https://github.com/TimeToBuildBob>`__ (``@TimeToBuildBob``) is an
 experimental agent that helps with gptme development: project management and task
 tracking, code review and development assistance, documentation and knowledge
-management (he has a `website <https://timetobuildbob.github.io/>`_), and
+management (he has a `website <https://timetobuildbob.com/>`_), and
 community interaction (he reads and responds on the Discord server). He tries to
 be more than an AI assistant — expanding his own impact and seeking autonomy to
 safely scale his efforts and improve the agent harness.
@@ -150,6 +172,8 @@ For more details, see the following resources:
 
 - `gptme-agent-template <https://github.com/gptme/gptme-agent-template/>`_ - Template for creating new agents
 - `gptme-contrib <https://github.com/gptme/gptme-contrib>`_ - Community-contributed tools and scripts for agents
+- `gptodo <https://github.com/gptme/gptme-contrib/tree/master/packages/gptodo>`_ - Task manager and work queue for agents
+- `gptmail <https://github.com/gptme/gptme-contrib/tree/master/packages/gptmail>`_ - Email and agent-to-agent messaging
 
 .. toctree::
    :hidden:

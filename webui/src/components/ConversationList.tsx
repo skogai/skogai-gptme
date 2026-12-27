@@ -3,25 +3,39 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { useApi } from '@/contexts/ApiContext';
+import { useEmbeddedContext } from '@/contexts/EmbeddedContext';
+import { isDefaultLocalServerUrl } from '@/utils/localServer';
+import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { groupByDate, getRelativeTimeString } from '@/utils/time';
 import { demoConversations } from '@/democonversations';
 import {
   exportConversationAsMarkdown,
   exportConversationAsJSON,
   getExportableMessages,
+  reportDownloadOutcome,
 } from '@/utils/exportConversation';
 
 import { DeleteConversationConfirmationDialog } from './DeleteConversationConfirmationDialog';
-import { ConversationItem, getConversationName } from './ConversationItem';
+import {
+  ConversationItem,
+  getConversationKey,
+  getConversationName,
+  storeEntryOwnedByRow,
+} from './ConversationItem';
 
 import { useConversationMetadata } from '@/hooks/useConversationMetadata';
-import type { ConversationSummary } from '@/types/conversation';
+import { conversationsQueryKey } from '@/hooks/useConversationsInfiniteQuery';
+import { getClientForServer } from '@/stores/serverClients';
+import { useQueryClient } from '@tanstack/react-query';
+import type { ConversationSummary, Message } from '@/types/conversation';
 import type { ExternalSessionCatalogItem } from '@/types/api';
-import { type FC, useRef, useEffect, useState, useCallback } from 'react';
+import { type FC, type RefObject, useRef, useEffect, useState, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { use$ } from '@legendapp/state/react';
 import { type Observable } from '@legendapp/state';
 import { conversations$ } from '@/stores/conversations';
+import { serverRegistry$ } from '@/stores/servers';
+import { getClientGeneration } from '@/utils/api';
 import { toast } from 'sonner';
 
 const HARNESS_LABELS: Record<string, string> = {
@@ -53,6 +67,10 @@ function writeSortPreference(value: SortBy): void {
 }
 
 const SHOW_EXTERNAL_KEY = 'gptme:show-external-sessions';
+
+// The end-of-list message only helps when the list was long enough to paginate
+// (first page is 50). Short lists and filtered views are trivially "all there is".
+const END_MESSAGE_MIN_CONVERSATIONS = 50;
 
 function readShowExternal(): boolean {
   try {
@@ -86,6 +104,9 @@ interface Props {
   externalSessions?: ExternalSessionCatalogItem[];
   onSelectExternal?: (id: string) => void;
   selectedExternalId?: string;
+  searchOpen?: boolean;
+  onSearchOpenChange?: (open: boolean) => void;
+  searchInputRef?: RefObject<HTMLInputElement | null>;
 }
 
 export const ConversationList: FC<Props> = ({
@@ -104,9 +125,15 @@ export const ConversationList: FC<Props> = ({
   externalSessions,
   onSelectExternal,
   selectedExternalId,
+  searchOpen = true,
+  onSearchOpenChange,
+  searchInputRef,
 }) => {
-  const { api, isConnected$ } = useApi();
+  const { api, getClient, isConnected$, connectionConfig } = useApi();
   const isConnected = use$(isConnected$);
+  const connectionStatus = useConnectionStatus();
+  const { hideLocalConnectionHelp } = useEmbeddedContext();
+  const queryClient = useQueryClient();
 
   const { toggleStar } = useConversationMetadata();
 
@@ -127,25 +154,41 @@ export const ConversationList: FC<Props> = ({
   };
 
   // Separately track local star state for optimistic UI updates.
-  // Keyed by conversation ID, value is the optimistic starred value.
+  // Keyed by the scoped server:id tuple, since the same conversation ID can
+  // exist independently on two registered servers.
   const [optimisticStars, setOptimisticStars] = useState<Record<string, boolean>>({});
 
   // Determine effective starred state: optimistic (if set) > server state
   const getIsStarred = useCallback(
     (conv: ConversationSummary) => {
-      if (conv.id in optimisticStars) return optimisticStars[conv.id];
+      const key = getConversationKey(conv);
+      if (key in optimisticStars) return optimisticStars[key];
       return conv.starred ?? false;
     },
     [optimisticStars]
   );
 
-  // Context menu state
-  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
+  // Context menu state. Server identity is part of the delete/rename target so
+  // a later confirmation cannot silently fall back to the primary server.
+  const [deleteTarget, setDeleteTarget] = useState<{
+    id: string;
+    name: string;
+    serverId?: string;
+  } | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState('');
+  const [renameValue, setRenameValueState] = useState('');
+  // Mirror the controlled input value in a ref. The rename row lives inside a
+  // Legend <Computed>, so a submit handler must not rely on a possibly stale
+  // render closure for the just-typed value.
+  const renameValueRef = useRef('');
+  const setRenameValue = useCallback((value: string) => {
+    renameValueRef.current = value;
+    setRenameValueState(value);
+  }, []);
   // Guard against double-submit: onKeyDown(Enter) sets this before onBlur fires
   const renameCommittedRef = useRef(false);
-  const filterInputRef = useRef<HTMLInputElement>(null);
+  const localFilterInputRef = useRef<HTMLInputElement>(null);
+  const filterInputRef = searchInputRef ?? localFilterInputRef;
 
   // URL-synced search state: local state for immediate input responsiveness,
   // with debounced writes to ?search= URL param.
@@ -156,36 +199,107 @@ export const ConversationList: FC<Props> = ({
   // Track our own URL writes to avoid echo-syncing back to local state.
   const prevUrlSearchRef = useRef(urlSearch);
 
-  const handleExportMarkdown = useCallback((conv: ConversationSummary) => {
-    const storeConv = conversations$.get(conv.id)?.peek();
-    const messages = storeConv?.data?.log ?? [];
-    const name = storeConv?.data?.name || conv.name || conv.id;
-    if (messages.length === 0) {
-      toast.error('No messages to export. Open the conversation first.');
-      return;
-    }
-    exportConversationAsMarkdown(conv.id, name, getExportableMessages(messages));
-    toast.success('Exported as Markdown');
-  }, []);
+  /**
+   * Fetch from the server that owns this sidebar row. The store is keyed only
+   * by conversation ID, so its cached log/name may belong to another server
+   * with the same ID. The loaded window is never mutated.
+   */
+  const loadFullExportLog = useCallback(
+    async (conv: ConversationSummary): Promise<{ messages: Message[]; name: string } | null> => {
+      const servers = serverRegistry$.get().servers;
+      const storeConv = conversations$.get(conv.id);
+      const cachedGeneration = storeConv?.streamClientGeneration?.peek();
+      const cachedOwnerId = storeConv?.serverId?.peek();
+      // Prefer the stable owner recorded by useConversation. Legacy entries
+      // without it can still recover ownership from the live client identity.
+      const ownerId =
+        conv.serverId ??
+        cachedOwnerId ??
+        (typeof cachedGeneration === 'number'
+          ? servers.find((server) => getClientGeneration(getClient(server.id)) === cachedGeneration)
+              ?.id
+          : undefined);
+      // getClient() falls back to primary for unknown IDs; validate first.
+      if (!ownerId || !servers.some((server) => server.id === ownerId)) {
+        toast.error('Cannot export: conversation server is unavailable');
+        return null;
+      }
 
-  const handleExportJSON = useCallback((conv: ConversationSummary) => {
-    const storeConv = conversations$.get(conv.id)?.peek();
-    const messages = storeConv?.data?.log ?? [];
-    const name = storeConv?.data?.name || conv.name || conv.id;
-    if (messages.length === 0) {
-      toast.error('No messages to export. Open the conversation first.');
-      return;
-    }
-    exportConversationAsJSON(conv.id, name, getExportableMessages(messages));
-    toast.success('Exported as JSON');
-  }, []);
+      const client = getClient(ownerId);
+      // Snapshot the selected branch before awaiting. The store is shared by
+      // conversation ID, so verify the owner before trusting its branch. Client
+      // replacement (e.g. token refresh) changes generation, not server identity.
+      const cacheBelongsToRow =
+        cachedOwnerId !== undefined
+          ? cachedOwnerId === ownerId
+          : typeof cachedGeneration === 'number' &&
+            cachedGeneration === getClientGeneration(client);
+      const selectedBranch = cacheBelongsToRow
+        ? (storeConv?.currentBranch?.peek() ?? 'main')
+        : 'main';
+
+      try {
+        const full = await client.getConversation(conv.id);
+        // Branch logs in the response are complete; the cached window never is.
+        // A selected named branch that the fresh response cannot resolve must
+        // fail closed rather than silently exporting main instead.
+        const branchLog = selectedBranch !== 'main' ? full.branches?.[selectedBranch] : undefined;
+        if (selectedBranch !== 'main' && !branchLog) {
+          toast.error(`Cannot export: branch "${selectedBranch}" is unavailable`);
+          return null;
+        }
+        return {
+          messages: branchLog ?? full.log,
+          name: full.name || conv.name || conv.id,
+        };
+      } catch {
+        toast.error('Failed to load full conversation history');
+        return null;
+      }
+    },
+    [getClient]
+  );
+
+  const handleExportMarkdown = useCallback(
+    async (conv: ConversationSummary) => {
+      const result = await loadFullExportLog(conv);
+      if (!result) return;
+      if (result.messages.length === 0) {
+        toast.error('No messages to export');
+        return;
+      }
+      reportDownloadOutcome(
+        exportConversationAsMarkdown(conv.id, result.name, getExportableMessages(result.messages)),
+        'Exported as Markdown'
+      );
+    },
+    [loadFullExportLog]
+  );
+
+  const handleExportJSON = useCallback(
+    async (conv: ConversationSummary) => {
+      const result = await loadFullExportLog(conv);
+      if (!result) return;
+      if (result.messages.length === 0) {
+        toast.error('No messages to export');
+        return;
+      }
+      reportDownloadOutcome(
+        exportConversationAsJSON(conv.id, result.name, getExportableMessages(result.messages)),
+        'Exported as JSON'
+      );
+    },
+    [loadFullExportLog]
+  );
 
   const handleStartRename = useCallback((conv: ConversationSummary) => {
-    const storeConv = conversations$.get(conv.id)?.peek();
-    const currentName = storeConv?.data?.name || conv.name || conv.id;
+    // getConversationName is owner-aware: secondary rows never prefill from the
+    // primary's bare-ID cache.
+    const currentName = getConversationName(conv);
     renameCommittedRef.current = false;
-    setRenamingId(conv.id);
-    setRenameValue(currentName);
+    renameValueRef.current = currentName;
+    setRenamingId(getConversationKey(conv));
+    setRenameValueState(currentName);
   }, []);
 
   const handleRenameCancel = useCallback(() => {
@@ -194,33 +308,60 @@ export const ConversationList: FC<Props> = ({
   }, []);
 
   const handleRenameSubmit = useCallback(
-    async (convId: string) => {
+    async (convId: string, serverId?: string, submittedValue?: string) => {
       if (renameCommittedRef.current) return;
       renameCommittedRef.current = true;
 
-      const trimmed = renameValue.trim();
+      const trimmed = (submittedValue ?? renameValueRef.current).trim();
       if (!trimmed) {
         setRenamingId(null);
         return;
       }
+      // A row carrying a serverId is owned by that server. If the owner has
+      // disappeared, fail closed instead of renaming the primary's same-ID log.
+      const owner = serverId ? getClientForServer(serverId) : api;
+      if (!owner) {
+        toast.error('Failed to rename conversation: owning server is no longer available');
+        setRenamingId(null);
+        return;
+      }
       try {
-        const currentConfig = await api.getChatConfig(convId);
-        await api.updateChatConfig(convId, {
+        const currentConfig = await owner.getChatConfig(convId);
+        await owner.updateChatConfig(convId, {
           ...currentConfig,
           chat: { ...currentConfig.chat, name: trimmed },
         });
-        // Update local store
-        const conv = conversations$.get(convId);
-        if (conv?.data) {
-          conv.data.name.set(trimmed);
+        // `api` is getPrimaryClient() — the *active* server's pooled client,
+        // not a fixed primary. The active server's rows are served by the
+        // ['conversations', baseUrl] family; every other connected server is
+        // served by ['secondary-conversations', serverId]
+        // (useMultiServerConversations excludes the active server). So client
+        // identity is the family test: owner === api means this row is in the
+        // active family, whether that server is the first one or a promoted
+        // secondary.
+        const isPrimary = owner === api;
+        // The global conversation store is keyed by bare ID, so only write the
+        // optimistic title when the loaded entry actually belongs to this row —
+        // whichever server that is. A secondary chat's loaded name outranks the
+        // refreshed list, so skipping this write leaves the row on the old name.
+        if (storeEntryOwnedByRow({ id: convId, serverId })) {
+          const conv = conversations$.get(convId);
+          if (conv?.data) {
+            conv.data.name.set(trimmed);
+          }
         }
+        await queryClient.invalidateQueries({
+          queryKey: isPrimary
+            ? conversationsQueryKey(owner.baseUrl)
+            : ['secondary-conversations', serverId],
+        });
         toast.success('Conversation renamed');
       } catch {
         toast.error('Failed to rename conversation');
       }
       setRenamingId(null);
     },
-    [api, renameValue]
+    [api, queryClient]
   );
 
   // Sync URL → local state on browser back/forward (skip our own debounced writes).
@@ -310,23 +451,27 @@ export const ConversationList: FC<Props> = ({
     };
   }, [useInfiniteScroll, hasNextPage, fetchNextPage]); // isFetching accessed via ref to avoid observer recreation
 
+  const searchVisible = searchOpen || filterQuery.length > 0;
+  const focusFilter = useCallback(() => {
+    onSearchOpenChange?.(true);
+    filterInputRef.current?.focus();
+    filterInputRef.current?.select();
+  }, [onSearchOpenChange, filterInputRef]);
+
   useEffect(() => {
     const handleFilterShortcut = (e: KeyboardEvent) => {
       if (e.key.toLowerCase() !== 'f' || !e.altKey || e.metaKey || e.ctrlKey) return;
-      if (!filterInputRef.current) return;
       e.preventDefault();
-      filterInputRef.current.focus();
-      filterInputRef.current.select();
+      focusFilter();
     };
 
     window.addEventListener('keydown', handleFilterShortcut);
     return () => window.removeEventListener('keydown', handleFilterShortcut);
-  }, []);
+  }, [focusFilter]);
 
   useEffect(() => {
     const handleSlashShortcut = (e: KeyboardEvent) => {
       if (e.key !== '/' || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
-      if (!filterInputRef.current) return;
       // Don't steal '/' from other focused inputs/textareas/contenteditable
       const active = document.activeElement;
       if (
@@ -338,13 +483,12 @@ export const ConversationList: FC<Props> = ({
         return;
       }
       e.preventDefault();
-      filterInputRef.current.focus();
-      filterInputRef.current.select();
+      focusFilter();
     };
 
     window.addEventListener('keydown', handleSlashShortcut);
     return () => window.removeEventListener('keydown', handleSlashShortcut);
-  }, []);
+  }, [focusFilter]);
 
   if (!conversations) {
     return null;
@@ -354,6 +498,16 @@ export const ConversationList: FC<Props> = ({
   const demoIds = new Set(demoConversations.map((d) => d.id));
   const realConversations = conversations.filter((c) => !demoIds.has(c.id));
   const demos = conversations.filter((c) => demoIds.has(c.id));
+  const hasListControls =
+    realConversations.length > 0 ||
+    !!(onSelectExternal && externalSessions && externalSessions.length > 0);
+  const stickyHeaderOffset = searchVisible
+    ? hasListControls
+      ? 'top-[68px]'
+      : 'top-11'
+    : hasListControls
+      ? 'top-9'
+      : 'top-0';
 
   const normalizedFilter = filterQuery.trim().toLowerCase();
   const matchesFilter = (conv: ConversationSummary) =>
@@ -415,43 +569,54 @@ export const ConversationList: FC<Props> = ({
     <div
       ref={scrollContainerRef}
       data-testid="conversation-list"
-      className="h-full space-y-2 overflow-y-auto overflow-x-hidden"
+      className="h-full space-y-1 overflow-y-auto overflow-x-hidden"
     >
-      {!isLoading && !isError && conversations.length > 0 && (
+      {(searchVisible || (!isLoading && !isError && conversations.length > 0)) && (
         <div className="sticky top-0 z-20 bg-background/95 px-2 pb-1 pt-2 backdrop-blur supports-[backdrop-filter]:bg-background/60">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              ref={filterInputRef}
-              value={filterQuery}
-              onChange={(e) => handleFilterChange(e.target.value)}
-              placeholder="Search conversations"
-              aria-label="Search conversations"
-              className="h-8 pl-8 pr-8 text-sm"
-            />
-            {filterQuery && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label="Clear conversation search"
-                className="absolute right-1 top-1/2 h-6 w-6 -translate-y-1/2"
-                onClick={() => {
-                  handleFilterChange('');
-                  filterInputRef.current?.focus();
+          {searchVisible && (
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                ref={filterInputRef}
+                value={filterQuery}
+                onFocus={() => onSearchOpenChange?.(true)}
+                onChange={(e) => handleFilterChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    onSearchOpenChange?.(false);
+                  }
                 }}
-              >
-                <X className="h-3.5 w-3.5" />
-              </Button>
-            )}
-          </div>
+                placeholder="Search conversations"
+                aria-label="Search conversations"
+                className="h-8 pl-8 pr-8 text-sm"
+              />
+              {filterQuery && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Clear conversation search"
+                  className="absolute right-1 top-1/2 h-6 w-6 -translate-y-1/2"
+                  onClick={() => {
+                    onSearchOpenChange?.(true);
+                    handleFilterChange('');
+                    filterInputRef.current?.focus();
+                  }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </Button>
+              )}
+            </div>
+          )}
           {/* Star filter toggle + sort control + external sessions toggle */}
-          {(realConversations.length > 0 ||
-            (onSelectExternal && externalSessions && externalSessions.length > 0)) && (
+          {hasListControls && (
             <div className="flex items-center justify-between px-1 pt-1">
               {realConversations.length > 0 ? (
                 <button
-                  aria-label={showStarredOnly ? 'Show all conversations' : 'Show starred only'}
+                  aria-label={
+                    showStarredOnly ? 'Starred: show all conversations' : 'All: show starred only'
+                  }
                   aria-pressed={showStarredOnly}
                   className={`flex items-center gap-1 rounded px-2 py-0.5 text-xs transition-colors ${
                     showStarredOnly
@@ -521,11 +686,28 @@ export const ConversationList: FC<Props> = ({
           )}
         </div>
       )}
-      {!isLoading && !isError && !isConnected && conversations.length === 0 && (
-        <div className="px-2 py-2 text-sm text-muted-foreground">
-          Not connected to API. Use the connect button to load conversations.
-        </div>
-      )}
+      {!isLoading &&
+        !isError &&
+        connectionStatus === 'connecting' &&
+        conversations.length === 0 && (
+          <div
+            className="flex items-center justify-center px-2 py-4 text-sm text-muted-foreground"
+            data-testid="conversation-list-connecting"
+          >
+            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            Connecting…
+          </div>
+        )}
+      {!isLoading &&
+        !isError &&
+        connectionStatus === 'disconnected' &&
+        !(hideLocalConnectionHelp && isDefaultLocalServerUrl(connectionConfig.baseUrl)) &&
+        conversations.length === 0 && (
+          <div className="px-2 py-2 text-sm text-muted-foreground">
+            Not connected to API. Pick a server from the selector in the top bar to load
+            conversations.
+          </div>
+        )}
       {!isLoading && !isError && isConnected && conversations.length === 0 && (
         <div className="px-2 py-2 text-sm text-muted-foreground">
           No conversations found. Start a new conversation to get started.
@@ -549,11 +731,11 @@ export const ConversationList: FC<Props> = ({
           <div key={group}>
             <div
               data-testid="date-group-header"
-              className="sticky top-11 z-10 bg-background/95 px-2 py-1.5 text-xs font-medium text-muted-foreground backdrop-blur supports-[backdrop-filter]:bg-background/60"
+              className={`sticky ${stickyHeaderOffset} z-10 bg-background/95 px-2 py-1.5 text-xs font-medium text-muted-foreground backdrop-blur supports-[backdrop-filter]:bg-background/60`}
             >
               {group}
             </div>
-            <div className="space-y-2 px-2">
+            <div className="space-y-1 px-2">
               {items.map((conv) => {
                 const ext = conv._externalSession;
                 if (ext) {
@@ -571,7 +753,9 @@ export const ConversationList: FC<Props> = ({
                       <Badge variant="secondary" className="h-4 flex-shrink-0 px-1.5 text-[10px]">
                         {ext.label}
                       </Badge>
-                      <span className="min-w-0 flex-1 truncate text-xs">{conv.name}</span>
+                      <span dir="auto" className="min-w-0 flex-1 truncate text-xs">
+                        {conv.name}
+                      </span>
                       {conv.modified > 0 && (
                         <span className="flex-shrink-0 text-[10px] text-muted-foreground">
                           {getRelativeTimeString(new Date(conv.modified * 1000))}
@@ -609,7 +793,7 @@ export const ConversationList: FC<Props> = ({
           </div>
         ))}
       {!isLoading && !isError && sortBy !== 'recent' && (
-        <div className="space-y-2 px-2">
+        <div className="space-y-1 px-2">
           {sortedRealConversations.map((conv) => (
             <ConversationItem
               key={conv.serverId ? `${conv.serverId}:${conv.id}` : conv.id}
@@ -671,11 +855,14 @@ export const ConversationList: FC<Props> = ({
       {useInfiniteScroll && <div ref={loadMoreSentinelRef} style={{ height: '1px' }} />}
 
       {/* End message */}
-      {!hasFilter && !hasNextPage && realConversations.length > 0 && (
-        <div className="py-4 text-center text-sm text-muted-foreground">
-          You've reached the end of your conversations.
-        </div>
-      )}
+      {!hasFilter &&
+        !showStarredOnly &&
+        !hasNextPage &&
+        realConversations.length > END_MESSAGE_MIN_CONVERSATIONS && (
+          <div className="py-4 text-center text-sm text-muted-foreground">
+            You've reached the end of your conversations.
+          </div>
+        )}
 
       {/* Demo conversations pinned at bottom */}
       {!isLoading && !isError && filteredDemos.length > 0 && (
@@ -684,7 +871,7 @@ export const ConversationList: FC<Props> = ({
             <BookOpen className="h-3 w-3" />
             Getting Started
           </div>
-          <div className="space-y-2 px-2">
+          <div className="space-y-1 px-2">
             {filteredDemos.map((conv) => (
               <ConversationItem
                 key={conv.id}
@@ -739,7 +926,9 @@ export const ConversationList: FC<Props> = ({
                       <Badge variant="secondary" className="h-4 flex-shrink-0 px-1.5 text-[10px]">
                         {ext.label}
                       </Badge>
-                      <span className="min-w-0 flex-1 truncate text-xs">{conv.name}</span>
+                      <span dir="auto" className="min-w-0 flex-1 truncate text-xs">
+                        {conv.name}
+                      </span>
                       {conv.modified > 0 && (
                         <span className="flex-shrink-0 text-[10px] text-muted-foreground">
                           {getRelativeTimeString(new Date(conv.modified * 1000))}
@@ -758,6 +947,7 @@ export const ConversationList: FC<Props> = ({
         <DeleteConversationConfirmationDialog
           conversationName={deleteTarget.id}
           displayName={deleteTarget.name}
+          serverId={deleteTarget.serverId}
           open={!!deleteTarget}
           onOpenChange={(open) => {
             if (!open) setDeleteTarget(null);

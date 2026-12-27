@@ -116,39 +116,61 @@ def _replay_tool(log, tool_name: str) -> None:
     print(f"Replaying all '{tool_name}' operations...")
     count = 0
 
-    for msg in log:
-        for tooluse in ToolUse.iter_from_content(msg.content):
-            if tooluse.tool == tool_name and tooluse.content:
-                count += 1
-                # Execute the tool operation
-                lines = [
-                    line.strip()
-                    for line in tooluse.content.strip().split("\n")
-                    if line.strip()
-                ]
+    helper_name = f"_{tool_name}"
+    # The tool's module may differ from its name (append lives in save.py,
+    # ipython in python.py), so ask the spec where it is defined.
+    module_name = f"gptme.tools.{tool_name}"
+    execute = getattr(tool, "execute", None)
+    if execute is not None and getattr(execute, "__module__", None):
+        module_name = execute.__module__
+    try:
+        tool_module = __import__(module_name, fromlist=[helper_name])
+    except ImportError as e:
+        logger.warning(f"Cannot import {module_name} for {tool_name} replay: {e}")
+        tool_module = None
 
-                for line in lines:
-                    # Use the tool's execute function directly
-                    # For tools like todo, this will update internal state
-                    try:
-                        parts = shlex.split(line)
-                        if parts:
-                            # Import the tool's helper function if it exists
-                            # For todo, this would be _todowrite
-                            helper_name = f"_{tool_name}"
-                            tool_module = __import__(
-                                f"gptme.tools.{tool_name}",
-                                fromlist=[helper_name],
-                            )
-                            if hasattr(tool_module, helper_name):
-                                helper_func = getattr(tool_module, helper_name)
-                                result = helper_func(*parts)
-                                if result:
-                                    print(f"  {result}")
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to replay {tool_name} operation '{line}': {e}"
-                        )
+    for msg in log:
+        # Only the conversation's own tool calls: the system prompt's tool
+        # examples (and user-pasted snippets) are not operations to restore,
+        # matching /replay last|all, which also replay assistant messages only.
+        if msg.role != "assistant":
+            continue
+        for tooluse in ToolUse.iter_from_content(msg.content):
+            if tooluse.tool != tool_name:
+                continue
+            # A tool can provide its own way to read the operations of a call
+            # (e.g. todo, whose native calls carry a single "command" string).
+            if tool_module is not None and hasattr(tool_module, "_replay_lines"):
+                lines = tool_module._replay_lines(tooluse)
+            else:
+                body = tooluse.content or ""
+                lines = [
+                    line.strip() for line in body.strip().split("\n") if line.strip()
+                ]
+            if not lines:
+                continue
+
+            count += 1
+            # Execute the tool operation
+            for line in lines:
+                # Use the tool's execute function directly
+                # For tools like todo, this will update internal state
+                try:
+                    parts = shlex.split(line)
+                    if parts:
+                        # Import the tool's helper function if it exists
+                        # For todo, this would be _todowrite
+                        if tool_module is not None and hasattr(
+                            tool_module, helper_name
+                        ):
+                            helper_func = getattr(tool_module, helper_name)
+                            result = helper_func(*parts)
+                            if result:
+                                print(f"  {result}")
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to replay {tool_name} operation '{line}': {e}"
+                    )
 
     if count == 0:
         print(
@@ -160,15 +182,21 @@ def _replay_tool(log, tool_name: str) -> None:
 
 @command("export")
 def cmd_export(ctx: CommandContext) -> None:
-    """Export conversation as HTML."""
+    """Export conversation text/display assets as offline HTML; attachments are omitted."""
     from ..util.export import export_chat_to_html  # fmt: skip
 
-    # Get output path from args or use default
-    output_path = (
-        Path(ctx.args[0])
-        if ctx.args
-        else Path(f"{ctx.manager.logfile.parent.name}.html")
-    )
-    # Export the chat
-    export_chat_to_html(ctx.manager.name, ctx.manager.log, output_path)
+    # The whole argument is the path, so that it may contain spaces
+    path_arg = ctx.full_args.strip()
+    # Export the chat. An unknown ~user, an unwritable path or an unreachable CDN
+    # must not end the session.
+    try:
+        output_path = (
+            Path(path_arg).expanduser()
+            if path_arg
+            else Path(f"{ctx.manager.logfile.parent.name}.html")
+        )
+        export_chat_to_html(ctx.manager.name, ctx.manager.log, output_path)
+    except (OSError, RuntimeError) as exc:
+        print(f"❌ Export failed: {exc}")
+        return
     print(f"Exported conversation to {output_path}")

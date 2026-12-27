@@ -5,15 +5,12 @@ from typing import cast
 
 from rich.prompt import Prompt
 
-from ..config import set_config_value
 from ..credentials import (
     STORED_CREDENTIALS_SOURCE,
     get_stored_api_key,
     mask_secret,
     set_stored_api_key,
 )
-from ..llm import PROVIDER_DEFAULT_MODELS, list_available_providers
-from ..llm.validate import validate_api_key
 from .base import CommandContext, command
 
 logger = logging.getLogger(__name__)
@@ -32,6 +29,8 @@ SETUP_PROVIDER_HELP = {
 
 def _get_available_providers() -> list[tuple[str, str]]:
     """List configured providers with their auth source."""
+    from ..llm import list_available_providers
+
     return sorted(
         (str(provider), source) for provider, source in list_available_providers()
     )
@@ -112,10 +111,13 @@ def _select_setup_provider() -> str:
 
 def _set_default_model(provider: str) -> None:
     """Switch the default model to the provider's recommended default."""
+    from ..config import save_default_model
+    from ..llm import PROVIDER_DEFAULT_MODELS
+
     model = PROVIDER_DEFAULT_MODELS.get(provider)
     if not model:
         return
-    set_config_value("env.MODEL", model)
+    save_default_model(model)
     print(f"Default model set to {model}.")
 
 
@@ -130,7 +132,11 @@ def _setup_openrouter() -> None:
         print(f"OpenRouter OAuth failed: {e}")
         return
 
-    path = set_stored_api_key("openrouter", api_key)
+    try:
+        path = set_stored_api_key("openrouter", api_key)
+    except ValueError as e:
+        print(f"Could not store the OpenRouter key: {e}")
+        return
     _refresh_runtime_provider("openrouter", api_key)
     _set_default_model("openrouter")
     print(f"Stored OpenRouter key in {path}.")
@@ -143,12 +149,18 @@ def _setup_manual_provider(provider: str) -> None:
         print("No API key provided.")
         return
 
+    from ..llm.validate import validate_api_key  # lazy: pulls in requests
+
     is_valid, message = validate_api_key(api_key, provider)
     if not is_valid:
         print(f"{provider} API key validation failed: {message}")
         return
 
-    path = set_stored_api_key(provider, api_key)
+    try:
+        path = set_stored_api_key(provider, api_key)
+    except ValueError as e:
+        print(f"Could not store the {provider} key: {e}")
+        return
     _refresh_runtime_provider(provider, api_key)
     _set_default_model(provider)
     print(f"Stored {provider} key in {path}.")

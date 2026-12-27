@@ -27,13 +27,17 @@ Typical usage
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import inspect
+import locale
 import logging
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
+
+from ..util.install import get_extras_install_command
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -50,7 +54,7 @@ def _check_acp() -> None:
     except ImportError as exc:
         raise RuntimeError(
             "The 'acp' package is required for ACP client support. "
-            "Install with: pip install 'gptme[acp]'"
+            "Install with: " + get_extras_install_command("acp")
         ) from exc
 
 
@@ -81,7 +85,7 @@ class _MinimalClient:
             is the raw ACP update object.
         auto_confirm:
             When ``True`` (default) all permission requests are auto-approved
-            with an "allow_once" response.  Set to ``False`` to raise instead.
+            with an "allow_once" response.  Set to ``False`` to decline.
         """
         self._on_update = on_update
         self._auto_confirm = auto_confirm
@@ -155,7 +159,7 @@ class _MinimalClient:
 
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
+        target.write_text(content, encoding="utf-8")
         return WriteTextFileResponse()
 
     async def read_text_file(
@@ -172,7 +176,12 @@ class _MinimalClient:
         target = Path(path)
         if not target.exists():
             return ReadTextFileResponse(content="")
-        text = target.read_text()
+        # UTF-8 first, whatever the machine locale; fall back to the locale
+        # for a workspace file that really is in that encoding (as #5679).
+        try:
+            text = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            text = target.read_text(encoding=locale.getpreferredencoding(False))
         if line is not None:
             lines = text.splitlines()
             start = line - 1
@@ -253,6 +262,10 @@ class GptmeAcpClient:
         self._client_factory = client_factory
 
         # Set by __aenter__
+        self.agent_name: str | None = None
+        self.can_load_session = False
+        self.stderr_tail = b""
+        self._stderr_task: asyncio.Task[None] | None = None
         self._conn: Any = None
         self._process: Any = None
         self._ctx: Any = None
@@ -260,6 +273,11 @@ class GptmeAcpClient:
         self.last_session_id: str | None = None
 
     # -- context manager ----------------------------------------------------
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        """Keep a bounded diagnostic tail without blocking a noisy agent."""
+        while chunk := await stream.read(4096):
+            self.stderr_tail = (self.stderr_tail + chunk)[-4096:]
 
     async def __aenter__(self) -> GptmeAcpClient:
         _check_acp()
@@ -269,7 +287,7 @@ class GptmeAcpClient:
         if not shutil.which(self.command):
             raise FileNotFoundError(
                 f"ACP agent command not found: {self.command!r}. "
-                "Install gptme with ACP support: pip install 'gptme[acp]'"
+                "Install gptme with ACP support: " + get_extras_install_command("acp")
             )
 
         client = (
@@ -283,16 +301,28 @@ class GptmeAcpClient:
         self._client_handler = client
 
         self._ctx = spawn_agent_process(
-            client,
+            cast(Any, client),
             self.command,
             *self.extra_args,
             cwd=self.workspace,
             env=self.env,
         )
         self._conn, self._process = await self._ctx.__aenter__()
+        self.stderr_tail = b""
+        if self._process.stderr is not None:
+            self._stderr_task = asyncio.create_task(
+                self._drain_stderr(self._process.stderr)
+            )
 
-        # Handshake
-        await self._conn.initialize(protocol_version=PROTOCOL_VERSION)
+        try:
+            init = await self._conn.initialize(protocol_version=PROTOCOL_VERSION)
+            self.agent_name = init.agent_info.name if init.agent_info else None
+            caps = init.agent_capabilities
+            self.can_load_session = bool(caps and caps.load_session)
+        except BaseException:
+            # Failed or interrupted handshake: async with won't call __aexit__.
+            await self.__aexit__(None, None, None)
+            raise
         logger.debug(
             "ACP client connected to %s (pid=%s, workspace=%s)",
             self.command,
@@ -302,12 +332,23 @@ class GptmeAcpClient:
         return self
 
     async def __aexit__(self, *exc_info: Any) -> None:
-        if self._ctx is not None:
-            await self._ctx.__aexit__(*exc_info)
-        self._conn = None
-        self._process = None
-        self._ctx = None
-        self._client_handler = None
+        try:
+            if self._ctx is not None:
+                await self._ctx.__aexit__(*exc_info)
+        finally:
+            if self._stderr_task is not None:
+                # Read through EOF for the last diagnostic. A descendant can
+                # inherit the pipe, so don't wait indefinitely for it to close.
+                if not self._stderr_task.done():
+                    await asyncio.wait({self._stderr_task}, timeout=1)
+                if not self._stderr_task.done():
+                    self._stderr_task.cancel()
+                await asyncio.gather(self._stderr_task, return_exceptions=True)
+                self._stderr_task = None
+            self._conn = None
+            self._process = None
+            self._ctx = None
+            self._client_handler = None
 
     def set_on_update(
         self,
@@ -353,8 +394,10 @@ class GptmeAcpClient:
         session_id: str,
         cwd: str | Path | None = None,
         mcp_servers: list[Any] | None = None,
+        *,
+        report_busy: bool = False,
     ) -> Any:
-        """Load a durable ACP session into this client process."""
+        """Load a session, optionally asking gptme to flag a temporary refusal."""
         if self._conn is None:
             raise RuntimeError(
                 "GptmeAcpClient is not connected; use as async context manager"
@@ -363,14 +406,22 @@ class GptmeAcpClient:
             cwd=str(cwd or self.workspace),
             session_id=session_id,
             mcp_servers=mcp_servers or [],
+            **({"gptme": {"report_busy": True}} if report_busy else {}),
         )
         logger.debug("ACP load_session → session_id=%s", session_id)
         return response
+
+    async def cancel(self, session_id: str) -> None:
+        """Interrupt the active turn. The pending prompt returns its stop reason."""
+        if self._conn is None:
+            raise RuntimeError("ACP client is not connected")
+        await self._conn.cancel(session_id=session_id)
 
     async def prompt(
         self,
         session_id: str,
         message: str,
+        max_tokens: int | None = None,
     ) -> Any:
         """Send a prompt to the agent and wait for the response.
 
@@ -380,6 +431,10 @@ class GptmeAcpClient:
             Session identifier returned by :meth:`new_session`.
         message:
             User message text to send.
+        max_tokens:
+            Optional request-scoped response limit. Passed as the ``gptme``
+            ACP extension so the agent receives ``kwargs["gptme"]`` after
+            ``_meta`` is unpacked, without a protocol change.
 
         Returns
         -------
@@ -392,9 +447,14 @@ class GptmeAcpClient:
         from acp.schema import TextContentBlock
 
         prompt_content = [TextContentBlock(type="text", text=message)]
+        prompt_kwargs: dict[str, Any] = {}
+        if max_tokens is not None:
+            # Extra kwargs become protocol _meta; passing _meta= nests it.
+            prompt_kwargs["gptme"] = {"max_tokens": max_tokens}
         resp = await self._conn.prompt(
             prompt=prompt_content,
             session_id=session_id,
+            **prompt_kwargs,
         )
         logger.debug("ACP prompt → stop_reason=%s", getattr(resp, "stop_reason", "?"))
         return resp

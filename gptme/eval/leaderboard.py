@@ -23,6 +23,11 @@ import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    BASIC_TESTS: frozenset[str]
+    PRACTICAL_TESTS: frozenset[str]
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +89,54 @@ def _derive_test_sets() -> tuple[frozenset[str], frozenset[str]]:
     return frozenset(basic), frozenset(practical)
 
 
-BASIC_TESTS, PRACTICAL_TESTS = _derive_test_sets()
+_TEST_SETS: tuple[frozenset[str], frozenset[str]] | None = None
+
+
+def _test_sets() -> tuple[frozenset[str], frozenset[str]]:
+    """BASIC_TESTS / PRACTICAL_TESTS, derived on first use.
+
+    Importing the suite registry loads every eval suite (and gptme.message /
+    gptme.tools), which `gptme-eval-trends --help` and
+    `parse_model_format` callers do not need.
+    """
+    global _TEST_SETS
+    if _TEST_SETS is None:
+        _TEST_SETS = _derive_test_sets()
+    # An explicit module-level assignment (e.g. monkeypatch) takes precedence.
+    return (
+        globals().get("BASIC_TESTS", _TEST_SETS[0]),
+        globals().get("PRACTICAL_TESTS", _TEST_SETS[1]),
+    )
+
+
+def __getattr__(name: str) -> frozenset[str]:
+    # Keep `from gptme.eval.leaderboard import BASIC_TESTS, PRACTICAL_TESTS` working.
+    if name == "BASIC_TESTS":
+        return _test_sets()[0]
+    if name == "PRACTICAL_TESTS":
+        return _test_sets()[1]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"BASIC_TESTS", "PRACTICAL_TESTS"})
+
+
+def _split_provider_pin(model: str) -> tuple[str, str]:
+    """Split a provider-pinned model name into ``(base, pin)``.
+
+    ``parse_model_format`` keeps a non-format ``@suffix`` in the name, because
+    an OpenRouter provider pin (``z-ai/glm-5@z-ai``) is part of the identity.
+    The replacements table below only knows the base name, so display resolves
+    the base and keeps the pin as a readable tag.
+    """
+    if "@" in model:
+        base, suffix = model.rsplit("@", 1)
+        if suffix in TOOL_FORMATS:
+            return base, ""
+        if suffix:
+            return base, suffix
+    return model, ""
 
 
 def normalize_model(model: str) -> str:
@@ -161,7 +213,14 @@ def normalize_model(model: str) -> str:
         # Model IDs without date suffix
         "anthropic/claude-sonnet-4-5": "Claude Sonnet 4.5",
     }
-    return replacements.get(model, model)
+    base, pin = _split_provider_pin(model)
+    name = replacements.get(base, base)
+    return f"{name} (@{pin})" if pin else name
+
+
+# Values of gptme.tools.base.ToolFormat. Kept literal so the leaderboard stays
+# importable without loading the tool registry; test_eval_leaderboard pins them.
+TOOL_FORMATS = ("markdown", "xml", "tool")
 
 
 def parse_model_format(model: str, fmt: str) -> tuple[str, str]:
@@ -172,7 +231,10 @@ def parse_model_format(model: str, fmt: str) -> tuple[str, str]:
     """
     if "@" in model:
         base, embedded_fmt = model.rsplit("@", 1)
-        return base, embedded_fmt
+        # Same rule as ModelConfig.from_spec: only a valid tool format is a
+        # separator; anything else (OpenRouter 'z-ai/glm-5@z-ai') is the name.
+        if embedded_fmt in TOOL_FORMATS:
+            return base, embedded_fmt
     return model, fmt
 
 
@@ -188,7 +250,7 @@ def load_results(results_dir: Path) -> list[dict]:
         if not csv_path.exists():
             continue
         try:
-            with open(csv_path) as f:
+            with open(csv_path, encoding="utf-8", errors="replace") as f:
                 reader = csv.DictReader(f)
                 for row in reader:
                     raw_model = row.get("Model", "").strip()
@@ -217,6 +279,7 @@ def aggregate_results(results: list[dict], min_tests: int = 4) -> list[dict]:
     For each model, picks the best tool format and computes pass rates
     on basic and practical test suites.
     """
+    BASIC_TESTS, PRACTICAL_TESTS = _test_sets()
     # Group by (model, format) -> test -> latest result
     model_fmt: dict[tuple[str, str], dict[str, list[dict]]] = defaultdict(
         lambda: defaultdict(list)
@@ -698,6 +761,7 @@ def aggregate_per_test(
         (model_names, test_names, matrix) where matrix[model][test] is
         True/False/None (not tested).
     """
+    BASIC_TESTS, PRACTICAL_TESTS = _test_sets()
     # Group by (model, format) -> test -> runs
     model_fmt: dict[tuple[str, str], dict[str, list[dict]]] = defaultdict(
         lambda: defaultdict(list)
@@ -793,6 +857,7 @@ def format_per_test_html(
     matrix: dict[str, dict[str, bool | None]],
 ) -> str:
     """Format per-test breakdown as a self-contained HTML page."""
+    BASIC_TESTS, PRACTICAL_TESTS = _test_sets()
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     display_names = [normalize_model(m) for m in model_names]
 
@@ -968,16 +1033,24 @@ def compute_rate_trends(
         key = (r["model"], r["format"])
         model_fmt_daily[key][r["_date"]][r["test"]] = r["passed"]
 
-    # Pick best format per model (same logic as aggregate_results)
+    # Pick the format whose series survives the daily minimum. Selecting by
+    # distinct test count (as the leaderboard does) lets a format with many
+    # sparse days win while every one of its days is then dropped by
+    # `min_tests`, hiding a model that has a qualifying complete run in another
+    # format (#5322). Rank by qualifying days first, then by distinct test
+    # count so the tie-break still prefers the richer format.
     best_fmt: dict[str, str] = {}
-    fmt_test_counts: dict[tuple[str, str], int] = {}
+    fmt_scores: dict[tuple[str, str], tuple[int, int]] = {}
     for (model, fmt), daily in model_fmt_daily.items():
         all_tests: set[str] = set()
+        qualifying_days = 0
         for tests in daily.values():
             all_tests.update(tests.keys())
-        fmt_test_counts[(model, fmt)] = len(all_tests)
+            if len(tests) >= min_tests:
+                qualifying_days += 1
+        fmt_scores[(model, fmt)] = (qualifying_days, len(all_tests))
         current = best_fmt.get(model)
-        if current is None or len(all_tests) > fmt_test_counts.get((model, current), 0):
+        if current is None or fmt_scores[(model, fmt)] > fmt_scores[(model, current)]:
             best_fmt[model] = fmt
 
     # Build daily rates for each model using best format
@@ -1445,6 +1518,13 @@ def main():
         print(output, end="")
     else:
         print(output)
+
+
+# Preserve the previous wildcard export surface, including the lazy constants.
+__all__ = [name for name in globals() if not name.startswith("_")] + [
+    "BASIC_TESTS",
+    "PRACTICAL_TESTS",
+]
 
 
 if __name__ == "__main__":

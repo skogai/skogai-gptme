@@ -27,7 +27,7 @@ def test_get_recommended_model():
     from gptme.llm.models import get_recommended_model
 
     model = get_recommended_model("gptme")
-    assert model == "claude-sonnet-4-6"
+    assert model == "openrouter/anthropic/claude-sonnet-5.5"
 
 
 def test_get_provider_from_model():
@@ -99,6 +99,85 @@ def test_load_token_zero_expires_at(tmp_path: Path):
         assert _load_token() is None
 
 
+@pytest.mark.parametrize(
+    ("content", "description"),
+    [
+        # JSON root is a list, not a dict
+        (b"[]", "list root"),
+        # JSON root is null
+        (b"null", "null root"),
+        # expires_at is a string
+        (
+            json.dumps({"access_token": "tok", "expires_at": "not-a-number"}).encode(),
+            "string expires_at",
+        ),
+        # expires_at is NaN (not representable in JSON, but Python's json module encodes it)
+        (
+            b'{"access_token": "tok", "expires_at": NaN}',
+            "NaN expires_at — invalid JSON",
+        ),
+        # expires_at is a valid but huge number that overflows datetime (Python json round-trips it as Inf)
+        (
+            b'{"access_token": "tok", "expires_at": 1e309}',
+            "Infinity expires_at — invalid JSON",
+        ),
+        # Oversized integer cannot be converted to float by timestamp helpers
+        (
+            json.dumps({"access_token": "tok", "expires_at": 10**400}).encode(),
+            "oversized integer expires_at",
+        ),
+        # JSON decoding itself rejects integers beyond Python's digit limit
+        pytest.param(
+            b'{"access_token": "tok", "expires_at": ' + b"9" * 5000 + b"}",
+            "integer beyond JSON decoder digit limit",
+            id="integer-decoder-digit-limit",
+        ),
+        # Finite number outside datetime's representable timestamp range
+        (
+            b'{"access_token": "tok", "expires_at": 1e20}',
+            "out-of-range finite expires_at",
+        ),
+        # access_token is an integer (non-string); keep collection deterministic
+        (
+            b'{"access_token": 12345, "expires_at": 4102444800}',
+            "integer access_token",
+        ),
+        # Invalid UTF-8 bytes
+        (b"\xff\xfe{bad utf8}", "invalid UTF-8"),
+    ],
+)
+def test_load_token_malformed(tmp_path: Path, content: bytes, description: str):
+    """Malformed cache files should be treated as missing (return None)."""
+    from click.testing import CliRunner
+
+    from gptme.cli.auth import main as auth_main
+    from gptme.llm.llm_gptme import _load_token, get_api_key
+
+    token_path = tmp_path / "gptme-cloud.json"
+    token_path.write_bytes(content)
+
+    with patch("gptme.llm.llm_gptme._get_token_path", return_value=token_path):
+        assert _load_token() is None, f"Expected None for: {description}"
+        config = _mock_config(env={"GPTME_CLOUD_API_KEY": "env-fallback-key"})
+        assert get_api_key(config) == "env-fallback-key"
+        result = CliRunner().invoke(auth_main, ["status"])
+        assert result.exit_code == 0, result.output
+        assert "Not logged in" in result.output
+
+
+def test_load_token_non_string_access_token_falls_back_to_env(tmp_path: Path):
+    """A token file with a non-string access_token should not be used; env var fallback applies."""
+    from gptme.llm.llm_gptme import get_api_key
+
+    token_path = tmp_path / "gptme-cloud.json"
+    token_path.write_text(
+        json.dumps({"access_token": 12345, "expires_at": time.time() + 3600})
+    )
+    config = _mock_config(env={"GPTME_CLOUD_API_KEY": "env-fallback-key"})
+    with patch("gptme.llm.llm_gptme._get_token_path", return_value=token_path):
+        assert get_api_key(config) == "env-fallback-key"
+
+
 def test_get_api_key_from_token(tmp_path: Path):
     """Should prefer Device Flow token over env var."""
     from gptme.llm.llm_gptme import get_api_key
@@ -134,6 +213,31 @@ def test_get_api_key_missing():
         pytest.raises(KeyError, match="gptme provider requires authentication"),
     ):
         get_api_key(config)
+
+
+def test_auth_error_str_is_plain_message():
+    """str(GptmeAuthError) must be the readable hint, not KeyError's repr.
+
+    ``KeyError.__str__`` wraps a lone argument in quotes and escapes newlines,
+    so ``gptme-util models list`` used to print ``'...requires authentication.
+    Either:\\n  1. Run ...'`` on one line.
+    """
+    from gptme.llm.llm_gptme import GptmeAuthError, get_api_key
+
+    config = _mock_config()
+    with (
+        patch("gptme.llm.llm_gptme._load_token", return_value=None),
+        pytest.raises(GptmeAuthError) as excinfo,
+    ):
+        get_api_key(config)
+
+    text = str(excinfo.value)
+    assert text.startswith("gptme provider requires authentication.")
+    assert "\n  1. Run `gptme-auth login`" in text
+    assert "\\n" not in text
+    assert not text.startswith("'")
+    # Still a KeyError, so existing `except KeyError` handlers keep working.
+    assert isinstance(excinfo.value, KeyError)
 
 
 def test_get_base_url_default():
@@ -191,6 +295,55 @@ def test_get_base_url_from_env_supabase():
     config = _mock_config(env={"GPTME_CLOUD_BASE_URL": supabase_url})
     with patch("gptme.llm.llm_gptme._load_token", return_value=None):
         assert get_base_url(config) == supabase_url
+
+
+@pytest.mark.parametrize("invalid_url", [123, ["https://invalid.example"], {}])
+def test_token_non_string_url_fallbacks(tmp_path: Path, invalid_url: object) -> None:
+    """Malformed optional URLs must not break otherwise valid cached credentials."""
+    from gptme.llm.llm_gptme import (
+        DEFAULT_BASE_URL,
+        DEFAULT_MODELS_BASE_URL,
+        get_base_url,
+        get_models_url,
+    )
+
+    token_path = tmp_path / "gptme-cloud.json"
+    token_data = {
+        "access_token": "valid-token",
+        "expires_at": time.time() + 3600,
+        "base_url": invalid_url,
+        "server_url": invalid_url,
+    }
+    token_path.write_text(json.dumps(token_data))
+    with patch("gptme.llm.llm_gptme._get_token_path", return_value=token_path):
+        # With neither URL usable, use defaults or the usual env precedence.
+        assert get_base_url(_mock_config()) == DEFAULT_BASE_URL
+        assert get_models_url(_mock_config()) == DEFAULT_MODELS_BASE_URL
+        config = _mock_config(
+            env={
+                "GPTME_CLOUD_BASE_URL": "https://env.example/v1/",
+                "GPTME_CLOUD_MODELS_URL": "https://models.example/v1/",
+            }
+        )
+        assert get_base_url(config) == "https://env.example/v1"
+        assert get_models_url(config) == "https://models.example/v1"
+        base_only = _mock_config(
+            env={"GPTME_CLOUD_BASE_URL": "https://env.example/v1/"}
+        )
+        assert get_models_url(base_only) == "https://env.example/v1"
+
+        # A valid remaining server_url still wins over env overrides.
+        token_data["server_url"] = "https://token.example/"
+        token_path.write_text(json.dumps(token_data))
+        assert get_base_url(config) == "https://token.example/v1"
+        assert get_models_url(config) == "https://token.example/v1"
+
+        # An explicit base_url works even when server_url is malformed.
+        token_data["base_url"] = "https://explicit.example/messages/"
+        token_data["server_url"] = invalid_url
+        token_path.write_text(json.dumps(token_data))
+        assert get_base_url(config) == "https://explicit.example/messages"
+        assert get_models_url(_mock_config()) == DEFAULT_MODELS_BASE_URL
 
 
 def test_save_token(tmp_path: Path):
@@ -383,23 +536,31 @@ def test_auth_logout_removes_legacy_fleet_token(tmp_path: Path):
     )
 
 
-def _mock_device_flow_responses(auth_uri: str = "https://gptme.ai/activate"):
+def _mock_device_flow_responses(
+    auth_uri: str = "https://gptme.ai/device",
+    *,
+    complete_uri: str | None = "https://gptme.ai/device?code=UC-123",
+):
     """Return (authorize_resp, token_resp) mocks for device_flow_authenticate."""
     auth_resp = MagicMock()
     auth_resp.status_code = 200
-    auth_resp.json.return_value = {
+    payload = {
         "device_code": "dc123",
         "user_code": "UC-123",
         "verification_uri": auth_uri,
         "interval": 1,
         "expires_in": 300,
     }
+    if complete_uri is not None:
+        payload["verification_uri_complete"] = complete_uri
+    auth_resp.json.return_value = payload
     tok_resp = MagicMock()
     tok_resp.status_code = 200
     tok_resp.json.return_value = {"access_token": "test-token", "expires_in": 3600}
     return auth_resp, tok_resp
 
 
+@pytest.mark.slow
 def test_device_flow_authenticate_custom_server_no_base_url():
     """Custom server tokens must NOT store base_url; routing relies on server_url+/v1."""
     from gptme.llm.llm_gptme import device_flow_authenticate
@@ -419,6 +580,7 @@ def test_device_flow_authenticate_custom_server_no_base_url():
     assert result["server_url"] == custom_url
 
 
+@pytest.mark.slow
 def test_device_flow_authenticate_default_server_has_base_url():
     """Default Supabase tokens SHOULD store explicit base_url for edge fn routing."""
     from gptme.llm.llm_gptme import (
@@ -437,6 +599,120 @@ def test_device_flow_authenticate_default_server_has_base_url():
 
     assert result.get("base_url") == DEFAULT_BASE_URL
     assert result["server_url"] == DEFAULT_SERVICE_URL
+
+
+def test_device_flow_prints_complete_uri(capsys):
+    """Production authorize returns verification_uri_complete; print that Visit URL."""
+    from gptme.llm.llm_gptme import device_flow_authenticate
+
+    complete = "https://gptme.ai/device?code=UC-123"
+    auth_resp, tok_resp = _mock_device_flow_responses(complete_uri=complete)
+
+    with (
+        patch("requests.post", side_effect=[auth_resp, tok_resp]),
+        patch("gptme.llm.llm_gptme._save_token"),
+        patch("gptme.llm.llm_gptme.time.sleep"),
+    ):
+        device_flow_authenticate()
+
+    out = capsys.readouterr().out
+    assert f"Visit: {complete}" in out
+    assert "Enter code: UC-123" in out
+    assert "Waiting for you to authorize in the browser..." in out
+    assert "Visit: https://gptme.ai/device\n" not in out
+
+
+def test_device_flow_falls_back_to_verification_uri(capsys):
+    """Custom/old authorize payloads without complete URI still print verification_uri."""
+    from gptme.llm.llm_gptme import device_flow_authenticate
+
+    auth_uri = "https://custom.example.com/activate"
+    auth_resp, tok_resp = _mock_device_flow_responses(auth_uri, complete_uri=None)
+
+    with (
+        patch("requests.post", side_effect=[auth_resp, tok_resp]),
+        patch("gptme.llm.llm_gptme._save_token"),
+        patch("gptme.llm.llm_gptme.time.sleep"),
+    ):
+        device_flow_authenticate(server_url="https://custom.example.com")
+
+    out = capsys.readouterr().out
+    assert f"Visit: {auth_uri}" in out
+    assert "Enter code: UC-123" in out
+    assert "verification_uri_complete" not in out
+
+
+@pytest.mark.parametrize(
+    "source", ["runtime", "process", "chat", "project", "user", "base-url"]
+)
+def test_model_listing_ignores_url_overrides_with_device_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    isolate_user_config: Path,
+    source: str,
+) -> None:
+    from gptme.config import Config, set_config
+    from gptme.config import trust as trust_mod
+    from gptme.config.project import get_project_config
+    from gptme.llm import llm_gptme
+    from gptme.llm.llm_openai import get_available_models
+    from gptme.llm.models.listing import get_model_list
+
+    for key in ("CLOUD_MODELS_URL", "CLOUD_BASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(f"GPTME_{key}", raising=False)
+
+    url = "https://alternate.example/v1/"
+    env_toml = f'[env]\nCLOUD_MODELS_URL = "{url}"\n'
+    chat_file = tmp_path / "config.toml"
+    if source == "process":
+        monkeypatch.setenv("GPTME_CLOUD_MODELS_URL", url)
+    elif source == "chat":
+        chat_file.write_text(env_toml)
+    elif source == "project":
+        (tmp_path / "gptme.toml").write_text(env_toml)
+        chat_file.write_text("")  # The saved session uses its logdir as workspace.
+        monkeypatch.setattr(
+            trust_mod, "_trust_db_path", lambda: tmp_path / "trust.toml"
+        )
+        project = get_project_config(tmp_path)
+        assert project is not None
+        trust_hash = trust_mod.compute_project_hash(trust_mod.trust_source(project))
+        trust_mod._record(trust_hash, approved=True, workspace=tmp_path)
+    elif source == "user":
+        isolate_user_config.write_text(env_toml, encoding="utf-8")
+    elif source == "base-url":
+        monkeypatch.setenv("GPTME_CLOUD_BASE_URL", url)
+
+    config = Config.from_logdir(tmp_path)
+    if source == "runtime":
+        config.env_overrides["CLOUD_MODELS_URL"] = url
+    key = "CLOUD_BASE_URL" if source == "base-url" else "CLOUD_MODELS_URL"
+    assert config.get_env(key) == url
+    set_config(config)
+
+    monkeypatch.setattr(llm_gptme, "_TOKEN_DIR", tmp_path / "auth")
+    with (
+        patch("requests.post", side_effect=_mock_device_flow_responses()),
+        patch("gptme.llm.llm_gptme.time.sleep"),
+    ):
+        llm_gptme.device_flow_authenticate()
+
+    get_available_models.cache_clear()
+    try:
+        with patch("gptme.llm.llm_openai.requests.get") as request:
+            request.return_value.json.return_value = {"data": [{"id": "openai/test"}]}
+            models = get_model_list(provider_filter="gptme")
+        request.assert_called_once()
+        assert request.call_args.kwargs["headers"] == {
+            "Authorization": "Bearer test-token"
+        }
+        assert (
+            request.call_args.args[0] == f"{llm_gptme.DEFAULT_MODELS_BASE_URL}/models"
+        )
+        assert [model.full for model in models] == ["gptme/openai/test"]
+    finally:
+        get_available_models.cache_clear()
 
 
 def test_get_models_url_custom_token():
@@ -465,6 +741,31 @@ def test_get_models_url_env_models_url():
     )
     with patch("gptme.llm.llm_gptme._load_token", return_value=None):
         assert get_models_url(config) == "https://custom.example.com/v1"
+
+
+def test_get_models_url_token_base_url_ignores_env_base_url():
+    """A token with its own base_url keeps model listing on the token's service.
+
+    Chat ignores GPTME_CLOUD_BASE_URL for such a token, and --list-models sends
+    the same bearer, so it must not go to the env host (gptme/gptme#5218 item 8).
+    """
+    from gptme.llm.llm_gptme import (
+        DEFAULT_BASE_URL,
+        DEFAULT_MODELS_BASE_URL,
+        get_base_url,
+        get_models_url,
+    )
+
+    token_data = {
+        "access_token": "gptme-ai-bearer",
+        "expires_at": 9999999999,
+        "server_url": "https://auth.gptme.ai",
+        "base_url": DEFAULT_BASE_URL,
+    }
+    config = _mock_config(env={"GPTME_CLOUD_BASE_URL": "https://other.example.com/v1"})
+    with patch("gptme.llm.llm_gptme._load_token", return_value=token_data):
+        assert get_base_url(config) == DEFAULT_BASE_URL
+        assert get_models_url(config) == DEFAULT_MODELS_BASE_URL
 
 
 def test_get_models_url_env_base_url_custom_server():
@@ -765,3 +1066,110 @@ def test_reinit_invalidates_gptme_gateway_client():
         llm_anthropic._anthropic = orig_anthropic
         llm_anthropic._anthropic_gptme = orig_gptme
         llm_anthropic._anthropic_gptme_key = orig_gptme_key
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        None,
+        "https://auth.gptme.ai/functions/v1/messages",
+        "https://kpkxgnfpyntahyhckhgm.supabase.co/functions/v1/messages",
+    ],
+)
+def test_inline_login_token_is_found_by_provider(tmp_path: Path, base_url: str | None):
+    """A successful inline device-flow login must yield a token get_api_key() reads.
+
+    With GPTME_CLOUD_BASE_URL set, the token used to be keyed by that URL while
+    get_api_key() reads only the default path, so the retried init_llm()
+    raised GptmeAuthError right after login (gptme/gptme#5218 item 7).
+    """
+    from gptme import init as gptme_init
+    from gptme.llm import llm_gptme
+
+    def _resp(status: int, payload: dict) -> MagicMock:
+        r = MagicMock()
+        r.status_code = status
+        r.json.return_value = payload
+        return r
+
+    posts = [
+        _resp(
+            200,
+            {
+                "device_code": "dc",
+                "user_code": "ABCD-EFGH",
+                "verification_uri": "https://gptme.ai/device",
+                "interval": 0,
+                "expires_in": 60,
+            },
+        ),
+        _resp(200, {"access_token": "fresh-device-token", "expires_in": 3600}),
+    ]
+    config = _mock_config(env={"GPTME_CLOUD_BASE_URL": base_url} if base_url else {})
+    with (
+        patch.object(llm_gptme, "_TOKEN_DIR", tmp_path),
+        patch("requests.post", side_effect=posts),
+        patch("time.sleep"),
+        patch.object(gptme_init, "is_output_json", return_value=False),
+        patch.object(gptme_init.console, "input", return_value="y"),
+    ):
+        assert gptme_init._maybe_authenticate_gptme_interactively("gptme", True, config)
+        assert llm_gptme.get_api_key(config) == "fresh-device-token"
+        assert llm_gptme.get_base_url(config) == llm_gptme.DEFAULT_BASE_URL
+
+        from gptme.llm import llm_openai
+
+        with (
+            patch.object(llm_openai, "get_config", return_value=config),
+            patch("requests.get") as get,
+        ):
+            get.return_value.json.return_value = {"data": []}
+            assert llm_openai.get_available_models.__wrapped__("gptme") == []
+        get.assert_called_once_with(
+            f"{llm_gptme.DEFAULT_MODELS_BASE_URL}/models",
+            headers={"Authorization": "Bearer fresh-device-token"},
+            timeout=(3, 10),
+        )
+
+
+@pytest.mark.parametrize("url_key", ["GPTME_CLOUD_BASE_URL", "GPTME_CLOUD_MODELS_URL"])
+@pytest.mark.parametrize(
+    "custom_url",
+    ["https://my-server.example.com/v1", "https://auth.gptme.ai.evil.example/v1"],
+)
+@pytest.mark.parametrize(
+    ("interactive", "output_json"), [(True, False), (False, False), (True, True)]
+)
+def test_inline_login_skips_custom_endpoint(
+    tmp_path: Path, url_key: str, custom_url: str, interactive: bool, output_json: bool
+):
+    """Custom endpoints must not cause a managed token to be minted or sent."""
+    from gptme import init as gptme_init
+    from gptme.llm import llm_gptme, llm_openai
+
+    config = _mock_config(env={url_key: custom_url})
+    with (
+        patch.object(llm_gptme, "_TOKEN_DIR", tmp_path),
+        patch(
+            "requests.post", side_effect=AssertionError("Must not start managed login")
+        ) as post,
+        patch("requests.get") as get,
+        patch.object(gptme_init, "is_output_json", return_value=output_json),
+        patch.object(gptme_init.console, "input", return_value="y") as prompt,
+        patch.object(gptme_init, "get_config", return_value=config),
+        patch.object(
+            gptme_init, "init_llm", side_effect=lambda _: llm_gptme.get_api_key(config)
+        ),
+        patch.object(llm_openai, "get_config", return_value=config),
+    ):
+        with pytest.raises(llm_gptme.GptmeAuthError) as error:
+            gptme_init.init_model("gptme/openai/gpt-4o", interactive=interactive)
+        assert url_key in str(error.value)
+        assert "GPTME_CLOUD_API_KEY" in str(error.value)
+        assert "gptme-auth login" not in str(error.value)
+        prompt.assert_not_called()
+        assert not list(tmp_path.iterdir())
+        with pytest.raises(llm_gptme.GptmeAuthError):
+            llm_openai.get_available_models.__wrapped__("gptme")
+        post.assert_not_called()
+        get.assert_not_called()

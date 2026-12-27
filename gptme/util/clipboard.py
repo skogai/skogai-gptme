@@ -32,10 +32,9 @@ def copy() -> bool:
             except subprocess.TimeoutExpired:
                 print("wl-copy timed out.")
                 return False
-            if output.returncode != 0:
-                print("wl-copy failed to copy to clipboard.")
-                return False
-            return True
+            if output.returncode == 0:
+                return True
+            print("wl-copy failed to copy to clipboard.")
         if "xclip" in installed:
             try:
                 output = subprocess.run(
@@ -52,7 +51,8 @@ def copy() -> bool:
                 print("xclip failed to copy to clipboard.")
                 return False
             return True
-        print("No clipboard utility found. Please install xclip or wl-clipboard.")
+        if not installed:
+            print("No clipboard utility found. Please install xclip or wl-clipboard.")
         return False
     if platform.system() == "Darwin":
         try:
@@ -66,6 +66,67 @@ def copy() -> bool:
             print("pbcopy failed to copy to clipboard.")
             return False
         return True
+    if platform.system() == "Windows":
+        import ctypes
+        from ctypes import wintypes
+
+        CF_UNICODETEXT = 13
+        GMEM_MOVEABLE = 0x0002
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+
+        # Declare return/argument types so handles and pointers are not
+        # truncated to 32 bits on 64-bit Python.
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.GetActiveWindow.restype = wintypes.HWND
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.restype = wintypes.HGLOBAL
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+
+        # Allocate and fill the movable buffer (UTF-16 text plus its
+        # terminating null) before touching the clipboard, so an allocation or
+        # lock failure leaves the user's existing clipboard intact (#5152).
+        data = ctypes.create_unicode_buffer(text)
+        size = ctypes.sizeof(data)
+        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, size)
+        if not handle:
+            print("Failed to allocate clipboard memory.")
+            return False
+        locked = kernel32.GlobalLock(handle)
+        if not locked:
+            kernel32.GlobalFree(handle)
+            print("Failed to lock clipboard memory.")
+            return False
+        try:
+            ctypes.memmove(locked, data, size)
+        finally:
+            kernel32.GlobalUnlock(handle)
+
+        # Open with an owner window when the thread has one so that
+        # EmptyClipboard() leaves a valid owner; fall back to NULL otherwise.
+        owner = user32.GetActiveWindow()
+        if not user32.OpenClipboard(owner):
+            kernel32.GlobalFree(handle)
+            print("Failed to open Windows clipboard.")
+            return False
+        try:
+            user32.EmptyClipboard()
+            # SetClipboardData takes ownership of the handle on success, so it
+            # must only be freed on failure.
+            if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+                kernel32.GlobalFree(handle)
+                print("Failed to set Windows clipboard data.")
+                return False
+            return True
+        finally:
+            user32.CloseClipboard()
 
     return False
 
@@ -142,7 +203,7 @@ def paste_text() -> str | None:
                 )
                 if result.returncode == 0:
                     return result.stdout
-            elif "xclip" in installed:
+            if "xclip" in installed:
                 result = subprocess.run(
                     ["xclip", "-selection", "clipboard", "-o"],
                     capture_output=True,
@@ -164,16 +225,33 @@ def paste_text() -> str | None:
                 return result.stdout
         elif platform.system() == "Windows":
             import ctypes
+            from ctypes import wintypes
 
-            CF_TEXT = 1
+            CF_UNICODETEXT = 13
             user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-            user32.OpenClipboard(0)
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            user32.OpenClipboard.argtypes = [wintypes.HWND]
+            user32.GetClipboardData.argtypes = [wintypes.UINT]
+            user32.GetClipboardData.restype = wintypes.HANDLE
+            kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalLock.restype = ctypes.c_void_p
+            kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+
+            if not user32.OpenClipboard(None):
+                return None
             try:
-                if user32.IsClipboardFormatAvailable(CF_TEXT):
-                    data = user32.GetClipboardData(CF_TEXT)
-                    text_data = ctypes.c_char_p(data)
-                    if text_data.value:
-                        return text_data.value.decode("utf-8", errors="replace")
+                if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+                    return None
+                handle = user32.GetClipboardData(CF_UNICODETEXT)
+                if not handle:
+                    return None
+                pointer = kernel32.GlobalLock(handle)
+                if not pointer:
+                    return None
+                try:
+                    return ctypes.wstring_at(pointer)
+                finally:
+                    kernel32.GlobalUnlock(handle)
             finally:
                 user32.CloseClipboard()
     except Exception:

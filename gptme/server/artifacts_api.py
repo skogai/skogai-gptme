@@ -26,7 +26,8 @@ from pydantic import BaseModel, Field
 
 from ..codeblock import Codeblock
 from ..logmanager import LogManager
-from .api_v2_common import _validate_conversation_id
+from ..util import resolve_path
+from .api_v2_common import _validate_conversation_id, server_error
 from .auth import require_auth
 from .openapi_docs import ErrorResponse, api_doc_simple
 
@@ -518,7 +519,7 @@ def _normalize_workspace_path(raw: str, workspace: Path) -> str | None:
         return None
     candidate = Path(raw) if Path(raw).is_absolute() else workspace / raw
     try:
-        return str(candidate.resolve().relative_to(workspace))
+        return str(resolve_path(candidate).relative_to(workspace))
     except (ValueError, OSError):
         return None
 
@@ -721,7 +722,7 @@ def list_artifacts(conversation_id: str):
         return flask.jsonify({"artifacts": [a.model_dump() for a in artifacts]})
     except Exception as e:
         logger.exception("Error listing artifacts")
-        return flask.jsonify({"error": str(e)}), 500
+        return server_error(e)
 
 
 @artifacts_api.route(
@@ -752,4 +753,4 @@ def get_artifact(conversation_id: str, artifact_id: str):
         return flask.jsonify({"error": "Artifact not found"}), 404
     except Exception as e:
         logger.exception("Error getting artifact")
-        return flask.jsonify({"error": str(e)}), 500
+        return server_error(e)

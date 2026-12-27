@@ -6,6 +6,43 @@ import { MenuIcon, StarIcon } from "./icons";
 
 export type PageMeta = { title: string; description: string; path: string };
 
+const SITE_URL = "https://gptme.org/";
+
+const PUBLISHER = {
+  "@type": "Organization",
+  name: "Superuser Labs",
+  url: "https://superuserlabs.org/",
+};
+
+// Structured data for search engines and AI crawlers. Every page describes the
+// site; the home page also describes the product itself, which is what makes
+// it eligible for a richer search result.
+function structuredData({ description, path }: PageMeta): string {
+  const graph: Record<string, unknown>[] = [
+    {
+      "@type": "WebSite",
+      name: "gptme",
+      url: SITE_URL,
+      description,
+      publisher: PUBLISHER,
+    },
+  ];
+  if (path === "/") {
+    graph.push({
+      "@type": "SoftwareApplication",
+      name: "gptme",
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "Linux, macOS, Windows",
+      url: SITE_URL,
+      description,
+      license: "https://opensource.org/licenses/MIT",
+      offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+      publisher: PUBLISHER,
+    });
+  }
+  return JSON.stringify({ "@context": "https://schema.org", "@graph": graph });
+}
+
 export function Head({ title, description, path }: PageMeta) {
   const canonical = new URL(path, "https://gptme.org").toString();
   return (
@@ -17,6 +54,12 @@ export function Head({ title, description, path }: PageMeta) {
       <meta property="og:description" content={description} />
       <meta property="og:image" content="https://gptme.org/media/logo.png" />
       <meta property="og:type" content="website" />
+      <script
+        type="application/ld+json"
+        // Raw JSON, not JSX text: React would HTML-escape the quotes inside a
+        // <script> body and leave invalid JSON-LD.
+        dangerouslySetInnerHTML={{ __html: structuredData({ title, description, path }) }}
+      />
     </>
   );
 }
@@ -42,7 +85,7 @@ function Header({ stats }: { stats: SiteStats }) {
               className="h-[34px] w-[34px] max-sm:h-[30px] max-sm:w-[30px]"
             />
           </a>
-          <div className="flex flex-col gap-px">
+          <div className="flex flex-col gap-px whitespace-nowrap">
             <a
               href="/"
               className="font-mono text-xl font-semibold leading-[1.1] text-heading hover:text-heading max-sm:text-lg max-sm:leading-[1.1]"
@@ -72,7 +115,7 @@ function Header({ stats }: { stats: SiteStats }) {
           <ul
             id="nav-links"
             className={cn(
-              "m-0 flex list-none items-center gap-[30px] p-0 text-[15px] font-medium",
+              "m-0 flex list-none items-center gap-[30px] p-0 text-[15px] font-medium max-lg:gap-4",
               "max-md:no-js:flex-wrap max-md:no-js:gap-x-5 max-md:no-js:gap-y-3",
               "max-md:js:hidden",
               "max-md:js:data-[open=true]:absolute max-md:js:data-[open=true]:inset-x-0 max-md:js:data-[open=true]:top-full max-md:js:data-[open=true]:z-20",
@@ -81,6 +124,16 @@ function Header({ stats }: { stats: SiteStats }) {
               "max-md:js:data-[open=true]:px-8 max-md:js:data-[open=true]:pb-5 max-md:js:data-[open=true]:pt-2 max-md:js:data-[open=true]:shadow-lg max-sm:js:data-[open=true]:px-5",
             )}
           >
+            <li>
+              <a className={navLink} href={links.downloads}>
+                Download
+              </a>
+            </li>
+            <li>
+              <a className={navLink} href="/#agents">
+                Agents
+              </a>
+            </li>
             <li>
               <a className={navLink} href={links.docs}>
                 Docs
@@ -92,11 +145,12 @@ function Header({ stats }: { stats: SiteStats }) {
               </a>
             </li>
             <li>
-              <a className={navLink} href={links.stats}>
+              <a className={navLink} href="/stats/">
                 Stats
               </a>
             </li>
-            <li>
+            {/* No room between 900 and 1180px; it is also in the docs index below. */}
+            <li className="max-[1180px]:hidden max-md:block">
               <a className={navLink} href={links.timeline}>
                 Timeline
               </a>
@@ -104,7 +158,7 @@ function Header({ stats }: { stats: SiteStats }) {
             <li>
               <a className={navLink} href={links.github} aria-label={`GitHub, ${stats.starsLabel} stars`}>
                 <StarIcon />
-                <span>GitHub {stats.starsLabel}</span>
+                <span className="whitespace-nowrap">GitHub {stats.starsLabel}</span>
               </a>
             </li>
             <li>
@@ -127,6 +181,7 @@ const docsColumns: Array<[string, Array<[string, string]>]> = [
   [
     "Start",
     [
+      ["Download", links.downloads],
       ["Getting started", links.gettingStarted],
       ["Usage", links.usage],
       ["Examples", links.examples],
@@ -248,8 +303,10 @@ function SuperuserBand() {
 }
 
 const footerLinks: Array<[string, string]> = [
+  ["Download", links.downloads],
   ["Docs", links.docs],
   ["README", "/readme/"],
+  ["Stats", "/stats/"],
   ["GitHub", links.github],
   ["Discord", links.discord],
   ["gptme.ai", links.gptmeAi],

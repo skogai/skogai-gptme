@@ -528,6 +528,141 @@ class TestAutoIncludeLessonsHook:
         results = list(auto_include_lessons_hook(manager))
         assert results == []
 
+    @pytest.mark.parametrize("resume", [False, True])
+    @pytest.mark.parametrize("first_match_count", [1, 3])
+    @patch("gptme.tools.lessons._get_lesson_index")
+    @patch("gptme.tools.lessons.get_config")
+    def test_respects_per_turn_limit(
+        self, mock_config, mock_index, first_match_count, resume
+    ):
+        """Per-turn limit leaves session budget for lessons matched later."""
+        config = MagicMock()
+        config.get_env_bool.side_effect = lambda key, default: default
+        config.get_env.side_effect = lambda key: {
+            "GPTME_LESSONS_MAX_SESSION": "20",
+            "GPTME_LESSONS_MAX_PER_TURN": "2",
+        }.get(key)
+        mock_config.return_value = config
+
+        lessons = [
+            _lesson(path=f"/lessons/l{i}.md", title=f"Lesson {i}") for i in range(3)
+        ]
+        mock_idx = MagicMock()
+        mock_idx.lessons = lessons
+        mock_index.return_value = mock_idx
+
+        manager = self._make_manager([_msg("user", "trigger content")])
+
+        with patch("gptme.tools.lessons.LessonMatcher") as MockMatcher:
+            mock_matcher = MagicMock()
+            mock_matcher.match.return_value = [
+                _match_result(lesson) for lesson in lessons
+            ]
+            MockMatcher.return_value = mock_matcher
+
+            all_matches = mock_matcher.match.return_value
+            mock_matcher.match.return_value = all_matches[:first_match_count]
+            first = list(auto_include_lessons_hook(manager))
+            manager.log.messages.extend(first)
+            manager.log.messages.append(_msg("assistant", "```shell\npwd\n```"))
+            manager.log.messages.append(_msg("system", "Tool output"))
+            if resume:
+                _reset_session_stats()
+            mock_matcher.match.return_value = all_matches
+            # A second tool step can use only the remainder of the same budget.
+            continuation = list(auto_include_lessons_hook(manager))
+            if first_match_count == 1:
+                assert isinstance(continuation[0], Message)
+                assert "Lesson 1" in continuation[0].content
+                assert "Lesson 2" not in continuation[0].content
+                manager.log.messages.extend(continuation)
+            else:
+                assert continuation == []
+            assert list(auto_include_lessons_hook(manager)) == []
+
+            # Identical prompt text still starts a new turn.
+            manager.log.messages.append(_msg("user", "trigger content"))
+            second = list(auto_include_lessons_hook(manager))
+
+        assert isinstance(first[0], Message)
+        assert isinstance(second[0], Message)
+        assert "Lesson 0" in first[0].content
+        assert ("Lesson 1" in first[0].content) == (first_match_count > 1)
+        assert "Lesson 2" not in first[0].content
+        assert "Lesson 2" in second[0].content
+        assert _get_session_stats().unique_lessons == {
+            "/lessons/l0.md",
+            "/lessons/l1.md",
+            "/lessons/l2.md",
+        }
+
+    @patch("gptme.tools.lessons._get_lesson_index")
+    @patch("gptme.tools.lessons.get_config")
+    def test_harness_nudge_does_not_reset_per_turn_limit(self, mock_config, mock_index):
+        """A user-role harness nudge stays inside the turn (#5247)."""
+        config = MagicMock()
+        config.get_env_bool.side_effect = lambda key, default: default
+        config.get_env.side_effect = lambda key: {
+            "GPTME_LESSONS_MAX_SESSION": "20",
+            "GPTME_LESSONS_MAX_PER_TURN": "2",
+        }.get(key)
+        mock_config.return_value = config
+        lessons = [_lesson(path=f"/lessons/l{i}.md") for i in range(4)]
+        mock_index.return_value.lessons = lessons
+        manager = self._make_manager([_msg("user", "trigger content")])
+
+        with patch("gptme.tools.lessons.LessonMatcher") as MockMatcher:
+            matcher = MockMatcher.return_value
+            matcher.match.return_value = [_match_result(x) for x in lessons[:2]]
+            first = list(auto_include_lessons_hook(manager))
+            assert len(first) == 1
+            manager.log.messages.extend(first)
+            manager.log.messages.append(_msg("assistant", "no tool call"))
+            manager.log.messages.append(
+                Message(
+                    "user",
+                    "<system>No tool call detected in last message.</system>",
+                    metadata={"harness_nudge": True},
+                )
+            )
+            matcher.match.return_value = [_match_result(x) for x in lessons]
+            assert list(auto_include_lessons_hook(manager)) == []
+            # Identical pasted text without provenance starts a genuine turn.
+            manager.log.messages.append(
+                _msg("user", "<system>No tool call detected in last message.</system>")
+            )
+            assert len(list(auto_include_lessons_hook(manager))) == 1
+
+    @pytest.mark.parametrize("limit", [None, "0", "-1", "invalid"])
+    @patch("gptme.tools.lessons._get_lesson_index")
+    @patch("gptme.tools.lessons.get_config")
+    def test_disabled_per_turn_limit(self, mock_config, mock_index, limit):
+        """Unset, non-positive, and invalid values keep uncapped turn behavior."""
+        config = MagicMock()
+        config.get_env_bool.side_effect = lambda key, default: default
+        config.get_env.side_effect = lambda key: {
+            "GPTME_LESSONS_MAX_SESSION": "20",
+            "GPTME_LESSONS_MAX_PER_TURN": limit,
+        }.get(key)
+        mock_config.return_value = config
+        lessons = [_lesson(path=f"/lessons/l{i}.md") for i in range(3)]
+        mock_index.return_value.lessons = lessons
+        manager = self._make_manager([_msg("user", "trigger content")])
+
+        with patch("gptme.tools.lessons.LessonMatcher") as MockMatcher:
+            MockMatcher.return_value.match.return_value = [
+                _match_result(lesson) for lesson in lessons
+            ]
+            results = list(auto_include_lessons_hook(manager))
+
+        assert len(results) == 1
+        assert isinstance(results[0], Message)
+        assert _get_session_stats().unique_lessons == {
+            str(lesson.path) for lesson in lessons
+        }
+        for lesson in lessons:
+            assert f"*Path: {lesson.path}*" in results[0].content
+
     @patch("gptme.tools.lessons._get_lesson_index")
     @patch("gptme.tools.lessons.get_config")
     def test_updates_session_stats(self, mock_config, mock_index):
@@ -762,3 +897,251 @@ class TestToolSpec:
         # Hooks are tuples of (hook_type, function, priority)
         assert auto_hook[0] == "step.pre"
         assert end_hook[0] == "session.end"
+
+
+# --- Keyworded memories as lesson candidates ---
+
+
+class TestMemoryLessonsAutoInclude:
+    @pytest.fixture
+    def env(self, tmp_path, monkeypatch):
+        from gptme.memory import MemoryEntry
+        from gptme.tools.lessons import _memory_lessons_var
+
+        mem = tmp_path / "mem"
+        mem.mkdir()
+        (mem / "release-rule.md").write_text(
+            MemoryEntry(
+                name="release-rule",
+                type="feedback",
+                keywords=["stable release"],
+                body="Verify the tag before announcing.",
+            ).to_markdown()
+        )
+        (mem / "ambient.md").write_text(
+            MemoryEntry(name="ambient", body="stable release facts").to_markdown()
+        )
+        monkeypatch.setenv("GPTME_MEMORY_DIRS", str(mem))
+        monkeypatch.setenv("GPTME_LESSONS_INCLUDE_MEMORIES", "true")
+        _memory_lessons_var.set(None)
+        index = MagicMock()
+        index.lessons = [
+            _lesson(path="/lessons/deploy.md", title="Deploy", keywords=["deploy"])
+        ]
+        with patch("gptme.tools.lessons._get_lesson_index", return_value=index):
+            yield tmp_path
+        _memory_lessons_var.set(None)
+
+    def _manager(self, workspace, messages):
+        manager = MagicMock()
+        manager.log.messages = messages
+        manager.workspace = workspace
+        return manager
+
+    def test_keyworded_memory_is_included_with_lessons(self, env):
+        manager = self._manager(env, [_msg("user", "deploy the stable release")])
+        (msg,) = list(auto_include_lessons_hook(manager))
+        assert isinstance(msg, Message)
+        assert "## Deploy" in msg.content
+        assert "*Category: memory*" in msg.content
+        assert "Verify the tag before announcing." in msg.content
+        assert "release-rule.md" in msg.content
+        # Entries without keywords never trigger, even if their body matches.
+        assert "ambient" not in msg.content
+
+    def test_memory_not_repeated_once_in_log(self, env):
+        first = list(
+            auto_include_lessons_hook(
+                self._manager(env, [_msg("user", "cut the stable release")])
+            )
+        )
+        assert len(first) == 1
+        log = [_msg("user", "cut the stable release"), first[0]]
+        log.append(_msg("user", "stable release again"))
+        assert list(auto_include_lessons_hook(self._manager(env, log))) == []
+
+    def test_opt_out(self, env, monkeypatch):
+        monkeypatch.setenv("GPTME_LESSONS_INCLUDE_MEMORIES", "false")
+        manager = self._manager(env, [_msg("user", "cut the stable release")])
+        assert list(auto_include_lessons_hook(manager)) == []
+
+    def test_memory_store_failure_keeps_lessons(self, env):
+        manager = self._manager(env, [_msg("user", "deploy the stable release")])
+        with patch("gptme.memory.MemoryStore.from_workspace", side_effect=OSError):
+            (msg,) = list(auto_include_lessons_hook(manager))
+            assert isinstance(msg, Message)
+        assert "## Deploy" in msg.content
+        assert "release-rule" not in msg.content
+
+    def test_memory_changes_mid_conversation_refresh_candidates(self, env):
+        from gptme.memory import MemoryEntry
+        from gptme.tools.lessons import _get_memory_lessons
+
+        mem = env / "mem"
+        assert [lesson.path.name for lesson in _get_memory_lessons(env)] == [
+            "release-rule.md"
+        ]
+        # A memory saved during the conversation becomes a candidate...
+        (mem / "hotfix-rule.md").write_text(
+            MemoryEntry(
+                name="hotfix-rule",
+                type="feedback",
+                keywords=["hotfix"],
+                body="Backport hotfixes to the stable branch.",
+            ).to_markdown()
+        )
+        manager = self._manager(env, [_msg("user", "ship the hotfix")])
+        (msg,) = list(auto_include_lessons_hook(manager))
+        assert isinstance(msg, Message)
+        assert "Backport hotfixes to the stable branch." in msg.content
+        # ...and one retired mid-conversation stops being one.
+        (mem / "release-rule.md").write_text(
+            MemoryEntry(
+                name="release-rule",
+                type="feedback",
+                status="historical",
+                keywords=["stable release"],
+                body="Verify the tag before announcing.",
+            ).to_markdown()
+        )
+        assert [lesson.path.name for lesson in _get_memory_lessons(env)] == [
+            "hotfix-rule.md"
+        ]
+
+    def test_failed_memory_load_is_retried(self, env):
+        from gptme.tools.lessons import _get_memory_lessons
+
+        with patch("gptme.memory.MemoryStore.from_workspace", side_effect=OSError):
+            assert _get_memory_lessons(env) == []
+        assert [lesson.path.name for lesson in _get_memory_lessons(env)] == [
+            "release-rule.md"
+        ]
+
+    def test_description_only_memory_delivers_description(self, env):
+        from gptme.memory import MemoryEntry
+
+        (env / "mem" / "rollback-rule.md").write_text(
+            MemoryEntry(
+                name="rollback-rule",
+                type="feedback",
+                keywords=["rollback"],
+                description="Snapshot the database before any rollback.",
+            ).to_markdown()
+        )
+        manager = self._manager(env, [_msg("user", "do the rollback")])
+        (msg,) = list(auto_include_lessons_hook(manager))
+        assert isinstance(msg, Message)
+        body = msg.content.split("## rollback-rule", 1)[-1]
+        assert "Snapshot the database before any rollback." in body
+
+
+def test_autouse_fixture_isolates_memory_roots_from_mocked_config():
+    """Mocking get_config defeats the env opt-out; roots must still be empty."""
+    from gptme.memory.roots import resolve_roots
+    from gptme.tools.lessons import _get_memory_lessons
+
+    roots = resolve_roots()
+    assert [r.scope for r in roots] == ["explicit"]
+    assert not any(roots[0].path.iterdir())
+    with patch("gptme.tools.lessons.get_config", return_value=MagicMock()):
+        assert _get_memory_lessons(None) == []
+
+
+# --- Slash-invoked skills must not re-match themselves (gptme/gptme#6001) ---
+
+
+def _skill(name: str, body: str) -> Lesson:
+    return Lesson(
+        path=Path(f"/skills/{name}/SKILL.md"),
+        metadata=LessonMetadata(name=name),
+        title=name,
+        description="test skill",
+        category="skills",
+        body=body,
+    )
+
+
+def _skill_prompt(skill: Lesson, args: str = "") -> Message:
+    from gptme.lessons.skill_commands import build_skill_prompt
+
+    content = build_skill_prompt(skill, MagicMock(), args, args.split())
+    return Message("user", content, metadata={"skill_invocation_id": "inv-1"})
+
+
+class TestSlashInvokedSkillIsNotAmbientMatched:
+    def _run_hook(self, messages: list[Message], lessons: list[Lesson]):
+        manager = MagicMock()
+        manager.log.messages = messages
+        manager.chat_id = "test-chat"
+        config = MagicMock()
+        config.get_env_bool.side_effect = lambda key, default: default
+        config.get_env.return_value = None
+        idx = MagicMock()
+        idx.lessons = lessons
+        with (
+            patch("gptme.tools.lessons.get_config", return_value=config),
+            patch("gptme.tools.lessons._get_lesson_index", return_value=idx),
+            patch("gptme.tools.lessons.active_matches", side_effect=lambda _i, m: m),
+        ):
+            return list(auto_include_lessons_hook(manager))
+
+    @pytest.mark.parametrize(
+        ("name", "body"),
+        [
+            # Long name: also mentioned in its own body.
+            ("python-repl", "Use the python-repl to evaluate snippets."),
+            # Short name: matched only through the /skill:plan header.
+            ("plan", "Write a step-by-step plan before editing."),
+        ],
+    )
+    def test_invoked_skill_is_not_reincluded(self, name: str, body: str):
+        skill = _skill(name, body)
+        assert self._run_hook([_skill_prompt(skill)], [skill]) == []
+
+    def test_invoked_skill_stays_deduped_on_later_turns(self):
+        skill = _skill("plan", "Write a step-by-step plan before editing.")
+        messages = [
+            _skill_prompt(skill),
+            _msg("assistant", "Here is the plan."),
+            _msg("user", "now run /skill:plan again mentally"),
+        ]
+        assert self._run_hook(messages, [skill]) == []
+
+    def test_invoked_skill_does_not_hide_a_case_distinct_skill(self):
+        """Skill commands are case-sensitive: /skill:deploy is not /skill:Deploy."""
+        invoked = _skill("deploy", "deploy other things.")
+        distinct = _skill("Deploy", "Deploy things with deploy-tool.")
+        messages = [
+            _skill_prompt(invoked),
+            _msg("assistant", "ok"),
+            _msg("user", "please run /skill:Deploy deploy-tool"),
+        ]
+        results = self._run_hook(messages, [distinct, invoked])
+        assert len(results) == 1
+        assert "/skills/Deploy/SKILL.md" in results[0].content
+        assert "/skills/deploy/SKILL.md" not in results[0].content
+
+    def test_other_lessons_still_match_skill_body_and_args(self):
+        skill = _skill("plan", "Write a plan. Consider the database migration.")
+        by_body = _lesson("/lessons/db.md", "DB", keywords=["database migration"])
+        by_args = _lesson("/lessons/auth.md", "Auth", keywords=["oauth refresh"])
+        results = self._run_hook(
+            [_skill_prompt(skill, "fix oauth refresh")], [skill, by_body, by_args]
+        )
+        assert len(results) == 1
+        content = results[0].content
+        assert "/lessons/db.md" in content
+        assert "/lessons/auth.md" in content
+        assert "/skills/plan/SKILL.md" not in content
+
+    def test_typed_header_without_invocation_metadata_still_matches(self):
+        skill = _skill("plan", "Write a plan.")
+        results = self._run_hook([_msg("user", "Skill invoked: /skill:plan")], [skill])
+        assert len(results) == 1
+        assert "/skills/plan/SKILL.md" in results[0].content
+
+    def test_extract_message_content_drops_skill_header(self):
+        skill = _skill("plan", "Write a plan.")
+        content = _extract_message_content([_skill_prompt(skill, "now")])
+        assert "skill:plan" not in content
+        assert content == "now\n\nWrite a plan."

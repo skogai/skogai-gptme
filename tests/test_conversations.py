@@ -2,11 +2,13 @@
 
 import json
 import sys
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 
 import gptme.logmanager.conversations as conversations_mod
+from gptme.logmanager import LogManager
 from gptme.logmanager.conversations import (
     ConversationMeta,
     get_conversations,
@@ -22,7 +24,10 @@ def _make_conversation(
     conv_dir = tmp_path / conv_id
     conv_dir.mkdir()
     jsonl = conv_dir / "conversation.jsonl"
-    jsonl.write_text("\n".join(json.dumps(msg) for msg in messages) + "\n")
+    jsonl.write_text(
+        "\n".join(json.dumps(msg, ensure_ascii=False) for msg in messages) + "\n",
+        encoding="utf-8",
+    )
     return conv_dir
 
 
@@ -148,6 +153,70 @@ def test_last_message_preview_empty_conversation(logs_dir):
     conv = convs[0]
     assert conv.last_message_role is None
     assert conv.last_message_preview is None
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        # `gptme -n` runs end on a bare tool call.
+        ('@complete(call_2830051709591742765): {"result":"four"}', "complete: four"),
+        ("@complete(call_1): {}", "complete"),
+        (
+            '@save(call_3332767284901225715): {"path": "fib.py", '
+            '"content": "def fib(n):\\n    return n"}',
+            "save: fib.py",
+        ),
+        # Text around the call stays; only the first line of an argument is shown.
+        (
+            'I will run it.\n@shell(call_9): {"command": "python fib.py\\nls"}\nDone.',
+            "I will run it. shell: python fib.py Done.",
+        ),
+        (
+            '@save(c1): {"path": "a.py", "content": "x"}\n'
+            '@shell(c2): {"command": "python a.py"}',
+            "save: a.py shell: python a.py",
+        ),
+        # An interrupted reply leaves the JSON unterminated.
+        (
+            'Starting.\n@save(call_5): {"path": "b.py", "content": "pri',
+            "Starting. save",
+        ),
+        # An example inside a fenced block is not a call; the text after it stays.
+        (
+            'Try:\n```\n@save(c1): {"path": "a.py"\n```\nWhy does it hang?',
+            'Try: ``` @save(c1): {"path": "a.py" ``` Why does it hang?',
+        ),
+        # A ~~~ fence is a fence too.
+        (
+            'Try:\n~~~\n@save(c1): {"path": "a.py"}\n~~~\nWhy does it hang?',
+            'Try: ~~~ @save(c1): {"path": "a.py"} ~~~ Why does it hang?',
+        ),
+        # Deeply nested JSON must not raise out of the listing.
+        (
+            "@save(c): " + '{"a":' * 100000 + "1" + "}" * 100000,
+            "save",
+        ),
+        # A number past the int-digit limit raises a plain ValueError, not a JSONDecodeError.
+        ('@save(c): {"n": ' + "1" * 5000 + "}", "save"),
+    ],
+)
+def test_last_message_preview_shortens_tool_calls(logs_dir, content, expected):
+    """A preview shows a short form of tool calls, not the raw call text."""
+    _make_conversation(
+        logs_dir,
+        "test-toolcall",
+        [
+            {"role": "user", "content": "go", "timestamp": "2025-01-01T00:00:00Z"},
+            {
+                "role": "assistant",
+                "content": content,
+                "timestamp": "2025-01-01T00:00:01Z",
+            },
+        ],
+    )
+    conv = next(iter(get_conversations()))
+    assert conv.last_message_role == "assistant"
+    assert conv.last_message_preview == expected
 
 
 def test_conversation_meta_defaults():
@@ -453,3 +522,461 @@ def test_conversation_meta_models_usage_interleaved(logs_dir):
     assert claude["input_tokens"] == 1500  # (1000 + 0) + (450 + 50)
     assert claude["output_tokens"] == 300  # 200 + 100
     assert claude["cache_read_tokens"] == 50  # 0 + 50
+
+
+def _fast_and_full(logs_dir: Path, conv_id: str, messages: list[dict[str, object]]):
+    _make_conversation(logs_dir, conv_id, messages)
+    conversations_mod._count_messages.cache_clear()
+    full = [c for c in get_conversations(detail=True) if c.id == conv_id]
+    fast = [c for c in get_conversations(detail=False) if c.id == conv_id]
+    assert len(full) == len(fast) == 1
+    return fast[0], full[0]
+
+
+@pytest.mark.parametrize("size", [100, 8200, 20000])
+def test_detail_false_long_final_message(logs_dir, size):
+    """A final line larger than the tail window must keep preview and model.
+
+    Regression: the fast scanner dropped the partial first tail line, so a
+    final JSONL line longer than _TAIL_BYTES consumed the whole tail and fast
+    metadata lost the last-turn preview and model that the full scan reports.
+    """
+    messages: list[dict[str, object]] = [
+        {
+            "role": "user",
+            "content": "Earlier question",
+            "timestamp": "2025-01-01T00:00:00Z",
+        },
+        {
+            "role": "assistant",
+            "content": "final-answer-sentinel " + "x" * size,
+            "timestamp": "2025-01-01T00:00:01Z",
+            "metadata": {"model": "synthetic/test-model"},
+        },
+    ]
+    fast, full = _fast_and_full(logs_dir, f"long-final-{size}", messages)
+    assert full.last_message_preview is not None
+    assert full.last_message_preview.startswith("final-answer-sentinel")
+    assert fast.last_message_preview == full.last_message_preview
+    assert fast.last_message_role == full.last_message_role == "assistant"
+    assert fast.model == full.model == "synthetic/test-model"
+    assert fast.messages == full.messages == 2
+
+
+def test_detail_false_long_unicode_final_message(logs_dir):
+    """Multi-byte content across the window boundary parses intact."""
+    messages: list[dict[str, object]] = [
+        {"role": "user", "content": "Fråga", "timestamp": "2025-01-01T00:00:00Z"},
+        {
+            "role": "assistant",
+            "content": "svar-sentinel " + "åäö€😀" * 4000,
+            "timestamp": "2025-01-01T00:00:01Z",
+            "metadata": {"model": "synthetic/unicode-model"},
+        },
+    ]
+    fast, full = _fast_and_full(logs_dir, "long-final-unicode", messages)
+    data = (logs_dir / "long-final-unicode" / "conversation.jsonl").read_bytes()
+    # The initial read starts on a UTF-8 continuation byte, not ASCII escapes.
+    boundary = len(data) - conversations_mod._TAIL_BYTES
+    assert data[boundary] & 0xC0 == 0x80
+    assert fast.last_message_preview == full.last_message_preview
+    assert (
+        full.last_message_preview is not None
+        and full.last_message_preview.startswith("svar-sentinel")
+    )
+    assert fast.model == full.model == "synthetic/unicode-model"
+
+
+def test_detail_false_large_trailing_tool_message(logs_dir):
+    """A huge tool result after the last answer must not hide that answer."""
+    messages: list[dict[str, object]] = [
+        {"role": "user", "content": "Run it", "timestamp": "2025-01-01T00:00:00Z"},
+        {
+            "role": "assistant",
+            "content": "answer-before-tool-sentinel",
+            "timestamp": "2025-01-01T00:00:01Z",
+            "metadata": {"model": "synthetic/tool-model"},
+        },
+        {
+            "role": "system",
+            "content": "Ran shell command\n" + "output line\n" * 3000,
+            "timestamp": "2025-01-01T00:00:02Z",
+        },
+    ]
+    fast, full = _fast_and_full(logs_dir, "large-trailing-tool", messages)
+    assert full.last_message_preview == "answer-before-tool-sentinel"
+    assert fast.last_message_preview == full.last_message_preview
+    assert fast.last_message_role == full.last_message_role == "assistant"
+    assert fast.model == full.model == "synthetic/tool-model"
+    assert fast.messages == full.messages == 3
+
+
+@pytest.mark.parametrize("trailing_newline", [False, True])
+def test_tail_reads_each_chunk_once(trailing_newline: bool) -> None:
+    """Large tool tails must not reread windows or pull in old history."""
+
+    class CountingReader(BytesIO):
+        reads: list[int]
+
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.reads = []
+
+        def read(self, size: int | None = -1) -> bytes:
+            self.reads.append(-1 if size is None else size)
+            return super().read(size)
+
+    old = json.dumps({"role": "system", "content": "old" * 100000}).encode()
+    answer = json.dumps(
+        {"role": "assistant", "content": "answer", "metadata": {"model": "test"}}
+    ).encode()
+    tool = json.dumps({"role": "system", "content": "tool" * 20000}).encode()
+    tail = answer + b"\n" + tool + (b"\n" if trailing_newline else b"")
+    data = old + b"\n" + tail
+    reader = CountingReader(data)
+    for line in conversations_mod._read_tail_lines(reader, len(data)):
+        if conversations_mod._is_candidate_line(line):
+            assert line == answer
+            break
+    else:
+        pytest.fail("missing assistant line")
+    assert all(0 < size <= conversations_mod._TAIL_BYTES for size in reader.reads)
+    assert sum(reader.reads) <= len(tail) + conversations_mod._TAIL_BYTES
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 7, 32, 8192])
+@pytest.mark.parametrize("data", [b"", b"one", b"one\n", b"one\ntwo", b"one\n\ntwo\n"])
+def test_tail_line_chunk_boundaries(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int, data: bytes
+) -> None:
+    """Line reconstruction handles BOF, empty lines and a missing final LF."""
+    monkeypatch.setattr(conversations_mod, "_TAIL_BYTES", chunk_size)
+    lines = list(conversations_mod._read_tail_lines(BytesIO(data), len(data)))
+    assert [line for line in lines if line] == list(reversed(data.split()))
+
+
+def test_detail_false_long_user_message_keeps_previous_model(logs_dir):
+    """Completing a long user line must not hide the preceding model."""
+    messages: list[dict[str, object]] = [
+        {"role": "system", "content": "padding" * 20000},
+        {
+            "role": "assistant",
+            "content": "a" * 1000,
+            "metadata": {"model": "synthetic/previous-model"},
+        },
+        {"role": "user", "content": "u" * 16000},
+    ]
+    fast, full = _fast_and_full(logs_dir, "long-user-previous-model", messages)
+    assert fast.last_message_preview == full.last_message_preview
+    assert fast.model == full.model == "synthetic/previous-model"
+
+
+def test_unknown_chat_config_key_does_not_hide_other_conversations(logs_dir):
+    """An unknown saved key does not hide listings or discard valid fields."""
+    messages: list[dict[str, object]] = [{"role": "user", "content": "hi"}]
+    _make_conversation(logs_dir, "good", messages)
+    bad = _make_conversation(logs_dir, "bad", messages)
+    config = '[chat]\nname = "Bad"\nfuture_key = 1\n'
+    (bad / "config.toml").write_text(config)
+
+    found = {conv.id: conv for conv in list_conversations()}
+    assert set(found) == {"good", "bad"}
+    assert found["bad"].name == "Bad"
+    assert (bad / "config.toml").read_text() == config
+
+
+def test_count_messages_cache_sees_same_tick_writes(tmp_path):
+    """Appends and rewrites within one mtime tick must not return a cached count."""
+    import os
+
+    conv = tmp_path / "conversation.jsonl"
+    line = b'{"role": "user", "content": "' + b"x" * 200 + b'"}\n'
+    other = b'{"role": "user", "content": "' + b"y" * 200 + b'"}\n'
+    conv.write_bytes(line * 3)
+    ts = 1_800_000_000_000_000_000
+    os.utime(conv, ns=(ts, ts))
+    conversations_mod._count_messages.cache_clear()
+
+    def count() -> int:
+        st = conv.stat()
+        return conversations_mod._count_messages(
+            str(conv), st.st_mtime_ns, st.st_size, st.st_ino
+        )
+
+    assert count() == 3
+    with open(conv, "ab") as f:
+        f.write(line)
+    os.utime(conv, ns=(ts, ts))  # append landed in the same timestamp tick
+    assert count() == 4
+
+    # A rewrite (undo/edit) replaces the file through a temporary file. Here
+    # the replacement has the same size and timestamp but one message fewer.
+    tmp = tmp_path / "conversation.jsonl.tmp"
+    tmp.write_bytes(line * 2 + other[:-1] + b" " * len(line) + b"\n")
+    assert tmp.stat().st_size == conv.stat().st_size
+    os.utime(tmp, ns=(ts, ts))
+    os.replace(tmp, conv)
+    assert count() == 3
+
+
+def test_count_messages_cache_survives_large_listing(logs_dir: Path) -> None:
+    """Repeated scans of more than 256 large logs must not recount every file."""
+    messages: list[dict[str, object]] = [
+        {
+            "role": "user",
+            "content": "x" * 600,
+            "timestamp": "2026-01-01T00:00:00Z",
+        }
+    ] * 20
+    count = 300
+    for i in range(count):
+        conv_dir = _make_conversation(logs_dir, f"conv-{i:04d}", messages)
+        assert (conv_dir / "conversation.jsonl").stat().st_size > 8192
+
+    conversations_mod._count_messages.cache_clear()
+    conversations_mod._fast_meta_cached.cache_clear()
+    try:
+        first = [meta.messages for meta in get_conversations(detail=False)]
+        after_first_count = conversations_mod._count_messages.cache_info()
+        after_first_meta = conversations_mod._fast_meta_cached.cache_info()
+        second = [meta.messages for meta in get_conversations(detail=False)]
+        after_second_count = conversations_mod._count_messages.cache_info()
+        after_second_meta = conversations_mod._fast_meta_cached.cache_info()
+        assert first == second == [20] * count
+        assert after_first_count.misses == count
+        assert after_first_meta.misses == count
+        assert after_second_count.misses == count, (
+            "second listing recounted unchanged logs"
+        )
+        assert after_second_meta.misses == count, (
+            "second listing re-read unchanged metadata"
+        )
+        assert after_second_meta.hits == count
+    finally:
+        conversations_mod._count_messages.cache_clear()
+        conversations_mod._fast_meta_cached.cache_clear()
+
+
+def test_fast_meta_cache_invalidation_and_isolation(
+    logs_dir: Path, tmp_path: Path
+) -> None:
+    """_fast_meta_cached must invalidate on conv/config/metadata/agent edits and isolate mutables."""
+    import os
+
+    messages: list[dict[str, object]] = [
+        {
+            "role": "user",
+            "content": "x" * 600,
+            "timestamp": "2026-01-01T00:00:00Z",
+        }
+    ] * 20
+    conv_dir = _make_conversation(logs_dir, "conv-cache-test", messages)
+    conv_file = conv_dir / "conversation.jsonl"
+    assert conv_file.stat().st_size > 8192
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    agent_toml = agent_dir / "gptme.toml"
+    agent_toml.write_text('[agent]\nname = "AgentOne"\n', encoding="utf-8")
+
+    cfg_file = conv_dir / "config.toml"
+    cfg_file.write_text(
+        f'[chat]\nname = "NameOne"\nagent = "{agent_dir}"\n', encoding="utf-8"
+    )
+    meta_file = conv_dir / "metadata.toml"
+    meta_file.write_text('starred = false\ntags = ["alpha"]\n', encoding="utf-8")
+
+    ts = 1_800_000_000_000_000_000
+    for f in (conv_file, cfg_file, meta_file, agent_toml):
+        os.utime(f, ns=(ts, ts))
+
+    conversations_mod._count_messages.cache_clear()
+    conversations_mod._fast_meta_cached.cache_clear()
+    try:
+        # Pass 1: miss; Pass 2: hit
+        m1 = list(get_conversations(detail=False))[0]
+        assert m1.name == "NameOne"
+        assert m1.agent_name == "AgentOne"
+        assert m1.starred is False
+        assert m1.tags == ["alpha"]
+        assert m1.messages == 20
+
+        # Mutating returned containers must not poison cached values
+        m1.tags.append("poisoned")
+        m2 = list(get_conversations(detail=False))[0]
+        assert m2.tags == ["alpha"]
+        assert conversations_mod._fast_meta_cached.cache_info().hits == 1
+
+        # Same-tick metadata.toml atomic update invalidates _fast_meta_cached
+        # while _count_messages STILL hits (conversation.jsonl unchanged).
+        tmp_meta = conv_dir / "metadata.toml.tmp"
+        tmp_meta.write_text('starred = true\ntags = ["beta"]\n', encoding="utf-8")
+        os.utime(tmp_meta, ns=(ts, ts))
+        os.replace(tmp_meta, meta_file)
+        m3 = list(get_conversations(detail=False))[0]
+        assert m3.starred is True
+        assert m3.tags == ["beta"]
+        assert conversations_mod._count_messages.cache_info().hits == 1
+
+        # Same-tick config.toml atomic update invalidates _fast_meta_cached
+        tmp_cfg = conv_dir / "config.toml.tmp"
+        tmp_cfg.write_text(
+            f'[chat]\nname = "NameTwo"\nagent = "{agent_dir}"\n', encoding="utf-8"
+        )
+        os.utime(tmp_cfg, ns=(ts, ts))
+        os.replace(tmp_cfg, cfg_file)
+        m4 = list(get_conversations(detail=False))[0]
+        assert m4.name == "NameTwo"
+
+        # Editing agent's gptme.toml is seen immediately (resolved outside _fast_meta_cached)
+        agent_toml.write_text('[agent]\nname = "AgentTwo"\n', encoding="utf-8")
+        os.utime(agent_toml, ns=(ts + 1_000_000_000, ts + 1_000_000_000))
+        m5 = list(get_conversations(detail=False))[0]
+        assert m5.agent_name == "AgentTwo"
+
+        # Same-tick append to conversation.jsonl invalidates both caches
+        with open(conv_file, "ab") as fh:
+            fh.write(
+                b'{"role": "assistant", "content": "new-reply", "timestamp": "2026-01-01T00:01:00Z"}\n'
+            )
+        os.utime(conv_file, ns=(ts, ts))
+        m6 = list(get_conversations(detail=False))[0]
+        assert m6.messages == 21
+        assert m6.last_message_preview == "new-reply"
+    finally:
+        conversations_mod._count_messages.cache_clear()
+        conversations_mod._fast_meta_cached.cache_clear()
+
+
+def _large_conversation(logs_dir: Path, conv_id: str) -> Path:
+    messages: list[dict[str, object]] = [
+        {"role": "user", "content": "x" * 600, "timestamp": "2026-01-01T00:00:00Z"}
+    ] * 20
+    conv_dir = _make_conversation(logs_dir, conv_id, messages)
+    assert (conv_dir / "conversation.jsonl").stat().st_size > 8192
+    return conv_dir
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges")
+def test_fast_meta_cache_follows_retargeted_workspace_link(
+    logs_dir: Path, tmp_path: Path
+) -> None:
+    """Retargeting a linked <conv>/workspace under `@log` must reach listings."""
+    conv_dir = _large_conversation(logs_dir, "conv-ws-link")
+    (conv_dir / "config.toml").write_text(
+        '[chat]\nworkspace = "@log"\n', encoding="utf-8"
+    )
+    first, second = tmp_path / "ws-one", tmp_path / "ws-two"
+    first.mkdir()
+    second.mkdir()
+    link = conv_dir / "workspace"
+    link.symlink_to(first, target_is_directory=True)
+
+    conversations_mod._fast_meta_cached.cache_clear()
+    try:
+        assert list(get_conversations(detail=False))[0].workspace == str(first)
+        # Same config.toml and conversation.jsonl: only the link changes.
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        assert list(get_conversations(detail=False))[0].workspace == str(second)
+    finally:
+        conversations_mod._fast_meta_cached.cache_clear()
+
+
+def test_fast_meta_cache_does_not_pin_failed_reads(
+    logs_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient config/metadata read failure must be retried, not cached."""
+    import gptme.config.chat as chat_mod
+
+    conv_dir = _large_conversation(logs_dir, "conv-read-fail")
+    (conv_dir / "config.toml").write_text('[chat]\nname = "Named"\n', encoding="utf-8")
+    (conv_dir / "metadata.toml").write_text("starred = true\n", encoding="utf-8")
+
+    real_read_config = chat_mod._read_config_text
+    real_read_metadata = conversations_mod.read_metadata
+    failing = {"config": True, "metadata": True}
+
+    def flaky_config(path: Path) -> str:
+        if failing["config"]:
+            raise PermissionError("sharing violation")
+        return real_read_config(path)
+
+    def flaky_metadata(logdir: Path, **kwargs: bool):
+        if failing["metadata"]:
+            raise PermissionError("sharing violation")
+        return real_read_metadata(logdir, **kwargs)
+
+    monkeypatch.setattr(chat_mod, "_read_config_text", flaky_config)
+    monkeypatch.setattr(conversations_mod, "read_metadata", flaky_metadata)
+
+    conversations_mod._fast_meta_cached.cache_clear()
+    try:
+        broken = list(get_conversations(detail=False))[0]
+        assert broken.name == "conv-read-fail"
+        assert broken.starred is False
+
+        # Files are untouched, so the stat keys are identical to the failed read.
+        failing["config"] = failing["metadata"] = False
+        healed = list(get_conversations(detail=False))[0]
+        assert healed.name == "Named"
+        assert healed.starred is True
+    finally:
+        conversations_mod._fast_meta_cached.cache_clear()
+
+
+@pytest.mark.parametrize("detail", [True, False])
+def test_unnamed_conversation_gets_readable_name(logs_dir, capsys, detail):
+    """Listings show a generated ID as words, and still print the ID itself."""
+    from gptme.tools.chats import list_chats
+
+    conv_id = "2026-12-19-dancing-blue-walrus"
+    conv_dir = _make_conversation(
+        logs_dir,
+        conv_id,
+        [{"role": "user", "content": "hi", "timestamp": "2026-12-19T00:00:00+00:00"}],
+    )
+
+    (conv,) = get_conversations(detail=detail)
+    assert (conv.id, conv.name) == (conv_id, "Dancing Blue Walrus")
+    assert LogManager.load(conv_dir, lock=False).name == "Dancing Blue Walrus"
+
+    list_chats()
+    assert f"Dancing Blue Walrus (id: {conv_id}) (1 msgs)" in capsys.readouterr().out
+
+    (conv_dir / "config.toml").write_text('[chat]\nname = "Fix login"\n')
+    (conv,) = get_conversations(detail=detail)
+    assert conv.name == "Fix login"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("<think>plan</think>Answer", "Answer"),
+        ("<thinking>a</thinking>x<think>b</think>y", "xy"),
+        ("Answer<think>never closed", "Answer"),
+        ("<think>a</think>kept<think>never closed", "kept"),
+        ("<think>mismatched</thinking>rest", "rest"),
+    ],
+)
+def test_parse_preview_strips_think_blocks(content: str, expected: str) -> None:
+    import json
+
+    from gptme.logmanager.conversations import _parse_preview
+
+    line = json.dumps({"role": "assistant", "content": content}).encode()
+    assert _parse_preview(line) == ("assistant", expected)
+
+
+def test_parse_preview_unterminated_think_openers_are_linear() -> None:
+    """A large last message with many ``<think>`` openers and no closer
+    (112 KB took ~6 s with the lazy regex) must not stall the listing."""
+    import json
+    import time
+
+    from gptme.logmanager.conversations import _parse_preview
+
+    line = json.dumps({"role": "user", "content": "<think>" * 20000}).encode()
+    start = time.perf_counter()
+    assert _parse_preview(line) == (None, None)
+    assert time.perf_counter() - start < 2.0

@@ -12,7 +12,7 @@ name: WebUI Visual Diff
 # See: https://securitylab.github.com/research/github-actions-preventing-pwn-requests/
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] fork artifacts are data in /tmp; the PR number comes from event/API data and the baseline from master
     workflows: ["WebUI"]
     types: [completed]
 
@@ -24,6 +24,7 @@ jobs:
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       pull-requests: write
       contents: write  # CML needs write access to create draft release assets for image hosting
@@ -41,7 +42,7 @@ jobs:
     # Storing them in /tmp survives the checkout step.
     - name: Download "after" screenshots
       id: download
-      uses: actions/download-artifact@v7
+      uses: actions/download-artifact@v8
       with:
         run-id: ${{ github.event.workflow_run.id }}
         name: webui-visual-snapshots

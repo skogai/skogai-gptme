@@ -1,5 +1,7 @@
-import importlib
+import contextvars
 import logging
+import os
+import re
 import shutil
 import time
 from collections.abc import Callable
@@ -9,9 +11,18 @@ from queue import Empty, Queue
 from threading import Event, Lock, Thread
 from typing import Any, Literal, TypeVar, cast
 
-from playwright.sync_api import Browser, BrowserContext, Playwright, sync_playwright
+from playwright.sync_api import (
+    Browser,
+    BrowserContext,
+    Page,
+    Playwright,
+    sync_playwright,
+)
 
 from gptme.config import get_config
+
+from ..util.install import get_browser_deps_command, get_browser_install_command
+from ..util.output_scope import detach_output
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +34,9 @@ TIMEOUT = 20  # seconds - accounts for retry attempts with browser restarts
 # Set GPTME_BROWSER_ENGINE=firefox to use Firefox instead of Chromium.
 # Set GPTME_BROWSER_ENGINE to a filesystem path or executable name to use a
 # custom browser binary (e.g. a fingerprint-patched Firefox build).
+# Set GPTME_BROWSER_EXECUTABLE_PATH to specify a custom executable path
+# independently of engine selection (e.g. for Chromium with a custom binary).
+# Explicit constructor paths override this setting and legacy engine paths.
 BrowserEngine = Literal["chromium", "firefox"]
 _VALID_ENGINES: tuple[BrowserEngine, ...] = ("chromium", "firefox")
 
@@ -35,10 +49,11 @@ DEFAULT_CONTEXT_OPTIONS: dict[str, Any] = {
     "permissions": ["geolocation"],
 }
 
-# In-session override set by load_browser_state().  Takes priority over the
-# GPTME_BROWSER_STORAGE_STATE env var so the agent can reload state without
-# restarting the process.
+# Overrides set by load_browser_state() take priority over the environment.
+# Keep the CLI/test owner (None) separate from named server conversations so
+# switching callers or clearing one override never discards another's state.
 _override_storage_state: Path | None = None
+_conversation_storage_states: dict[str, Path] = {}
 
 
 def set_storage_state_override(path: Path | None) -> None:
@@ -47,8 +62,16 @@ def set_storage_state_override(path: Path | None) -> None:
     Called by ``load_browser_state()`` so the next ``open_page()`` picks up the
     new authentication state without needing a process restart.
     """
+    from gptme.hooks import current_conversation_id
+
     global _override_storage_state
-    _override_storage_state = path
+    owner = current_conversation_id.get()
+    if owner is None:
+        _override_storage_state = path
+    elif path is None:
+        _conversation_storage_states.pop(owner, None)
+    else:
+        _conversation_storage_states[owner] = path
 
 
 def get_context_options() -> dict[str, Any]:
@@ -78,12 +101,19 @@ def get_context_options() -> dict[str, Any]:
     """
     options = dict(DEFAULT_CONTEXT_OPTIONS)
 
-    # In-session override takes precedence over the env var.
-    if _override_storage_state is not None:
-        options["storage_state"] = str(_override_storage_state)
-        logger.info(
-            "Using in-session storage state override: %s", _override_storage_state
-        )
+    from gptme.hooks import current_conversation_id
+
+    # Explicitly loaded credentials belong only to the loading conversation.
+    # Operator-configured environment state remains the process-wide default.
+    owner = current_conversation_id.get()
+    override = (
+        _override_storage_state
+        if owner is None
+        else _conversation_storage_states.get(owner)
+    )
+    if override is not None:
+        options["storage_state"] = str(override)
+        logger.info("Using in-session storage state override: %s", override)
         return options
 
     storage_path_raw = get_config().get_env("BROWSER_STORAGE_STATE")
@@ -217,17 +247,34 @@ class BrowserThread:
         executable_path: str | None = None,
     ) -> None:
         self.cdp_url = cdp_url or get_config().get_env("BROWSER_CDP_URL")
+        # Borrowing a default context is a process-owner decision. Project
+        # or conversation configuration cannot opt in or select that endpoint.
+        process_endpoint = os.environ.get("GPTME_BROWSER_CDP_URL") or os.environ.get(
+            "BROWSER_CDP_URL"
+        )
+        self.cdp_use_default_context = bool(
+            self.cdp_url
+            and self.cdp_url == (cdp_url or process_endpoint)
+            and os.environ.get("GPTME_BROWSER_CDP_USE_DEFAULT_CONTEXT", "").lower()
+            in {"1", "true", "yes", "on"}
+        )
 
-        # Resolve engine and executable_path: explicit args > env var > default "chromium"
+        # Resolve engine: explicit arg > env var > default "chromium".
+        legacy_executable = None
         if engine is None:
             raw = (get_config().get_env("BROWSER_ENGINE") or "").strip()
             if raw:
-                parsed_engine, parsed_executable = _parse_engine_env(raw)
-                engine = parsed_engine
-                if executable_path is None:
-                    executable_path = parsed_executable
+                engine, legacy_executable = _parse_engine_env(raw)
             else:
                 engine = "chromium"
+
+        # Explicit path > independent setting > legacy engine-path setting.
+        # An explicit engine does not inherit a legacy engine-path choice.
+        if executable_path is None:
+            executable_path = (
+                get_config().get_env("BROWSER_EXECUTABLE_PATH") or ""
+            ).strip() or legacy_executable
+
         self.engine: BrowserEngine = engine
         self.executable_path: str | None = executable_path
         self.queue: Queue[tuple[Command | Action, object]] = Queue()
@@ -236,9 +283,16 @@ class BrowserThread:
         self.ready = Event()
         self._init_error: Exception | None = None
         # Session-scoped context for CDP connections — isolates this gptme
-        # session from other agents/tabs sharing the same browser.
+        # session from other agents/tabs sharing the same browser. A remote
+        # provider may lend us its default context instead; that context is not
+        # ours to close.
         self._session_context: BrowserContext | None = None
+        self._session_context_owned = True
+        # Tabs gptme opened in a borrowed provider context. Disconnecting does
+        # not close them, so they are closed explicitly before each disconnect.
+        self._borrowed_pages: list[Page] = []
         self.thread = Thread(target=self._run, daemon=True)
+        detach_output(self.thread)  # one browser for all conversations
         self.thread.start()
         # Wait for browser to be ready
         if not self.ready.wait(timeout=TIMEOUT):
@@ -247,6 +301,20 @@ class BrowserThread:
             raise self._init_error
 
         logger.debug("Browser thread started")
+
+    def _close_borrowed_pages(self) -> None:
+        """Close gptme's tabs in a borrowed context before disconnecting.
+
+        Closing a CDP-connected browser only disconnects, so tabs opened in a
+        provider's default context would otherwise stay open in its session.
+        """
+        pages, self._borrowed_pages = self._borrowed_pages, []
+        for page in pages:
+            try:
+                if not page.is_closed():
+                    page.close()
+            except Exception:
+                logger.debug("Error closing borrowed-context tab during cleanup")
 
     def _run(self):
         playwright: Playwright | None = None
@@ -257,6 +325,7 @@ class BrowserThread:
             if playwright is None:
                 playwright = sync_playwright().start()
             try:
+                self._close_borrowed_pages()
                 if browser is not None:
                     try:
                         browser.close()
@@ -266,44 +335,54 @@ class BrowserThread:
                 # Drop any session context bound to the old (now dead) connection
                 # so we don't open tabs on a stale context after a reconnect.
                 if self._session_context is not None:
-                    try:
-                        self._session_context.close()
-                    except Exception:
-                        pass
+                    if self._session_context_owned:
+                        try:
+                            self._session_context.close()
+                        except Exception:
+                            pass
                     self._session_context = None
+                    self._session_context_owned = True
                 browser = _connect_or_launch_browser(
                     playwright, self.cdp_url, self.engine, self.executable_path
                 )
-                # For CDP, (re)create an isolated session context so parallel
-                # gptme instances don't share cookies/tabs. Recreated on every
-                # (re)connect so it never points at a dead browser.
-                if self.cdp_url:
-                    self._session_context = browser.new_context(**get_context_options())
-                    logger.info("Created isolated session context for CDP connection")
+                # _create_page lazily creates the isolated CDP context inside
+                # execute()'s caller scope. Launch/reconnect runs outside that
+                # ContextVar scope and must not load the CLI owner's credentials.
                 return None
             except Exception as e:
                 browser = None  # Ensure browser is None after failed launch
                 error: Exception
 
-                if "Executable doesn't exist" in str(e):
+                install_target = (
+                    "chromium-headless-shell"
+                    if self.engine == "chromium"
+                    else self.engine
+                )
+                missing_library = re.search(
+                    r"error while loading shared libraries: ([^:\s]+)", str(e)
+                )
+                if missing_library:
+                    error = RuntimeError(
+                        "The browser needs system libraries that are not installed "
+                        f"({missing_library[1]}). On Debian or Ubuntu, run: "
+                        + get_browser_deps_command(install_target)
+                    )
+                elif "executable doesn't exist" in str(e).lower():
                     if self.executable_path:
                         error = RuntimeError(
                             f"Custom browser executable not found: {self.executable_path}. "
                             "Ensure the path exists and is executable."
                         )
                     else:
-                        pw_version = importlib.metadata.version("playwright")
-                        install_target = (
-                            "chromium-headless-shell"
-                            if self.engine == "chromium"
-                            else self.engine
-                        )
                         error = RuntimeError(
-                            f"Browser executable not found. Run: pipx run playwright=={pw_version} install {install_target}"
+                            "Browser executable not found. Run: "
+                            + get_browser_install_command(install_target)
                         )
                 else:
                     error = e
-                logger.error(f"Failed to launch browser: {e}", exc_info=True)
+                # A missing browser or library is explained by our own message.
+                # Playwright's names a command that pipx and uv don't install.
+                logger.error(f"Failed to launch browser: {error}", exc_info=error is e)
                 return error
 
         try:
@@ -364,13 +443,17 @@ class BrowserThread:
             self.ready.set()  # Prevent hanging in __init__
             raise
         finally:
-            # Close session context before browser
+            self._close_borrowed_pages()
+            # Close session context before browser. A context borrowed from a
+            # remote provider belongs to that provider, so only drop the handle.
             if self._session_context is not None:
-                try:
-                    self._session_context.close()
-                except Exception:
-                    logger.debug("Error closing session context during cleanup")
+                if self._session_context_owned:
+                    try:
+                        self._session_context.close()
+                    except Exception:
+                        logger.debug("Error closing session context during cleanup")
                 self._session_context = None
+                self._session_context_owned = True
 
             # Close browser with isolated error handling
             if browser is not None:
@@ -398,7 +481,16 @@ class BrowserThread:
             raise RuntimeError("Browser thread died")
 
         cmd_id = object()  # unique id
-        self.queue.put((Command(func, args, kwargs), cmd_id))
+        # Run the command inside a copy of the caller's context so
+        # ContextVar-based session state (e.g. the URL host allowlist) set in
+        # the calling session reaches checks that execute on this worker
+        # thread -- per session, not process-wide.
+        ctx = contextvars.copy_context()
+
+        def run_in_context(browser: Any, *call_args: Any, **call_kwargs: Any) -> T:
+            return ctx.run(func, browser, *call_args, **call_kwargs)
+
+        self.queue.put((Command(run_in_context, args, kwargs), cmd_id))
 
         deadline = time.monotonic() + TIMEOUT
         while time.monotonic() < deadline:

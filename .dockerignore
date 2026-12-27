@@ -21,6 +21,8 @@ screenshot_*
 # Build scripts
 scripts
 !scripts/computer_home
+!scripts/github_bot.py
+!scripts/check_npm_optional_deps.cjs
 .github
 
 # Build/test/coverage/docs/prof directories
@@ -78,7 +80,7 @@ docker-compose.yml
 
 # Keep these files/directories
 !pyproject.toml
-!poetry.lock
+!uv.lock
 !README.md
 !gptme
 !static

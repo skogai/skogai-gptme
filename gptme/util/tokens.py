@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import threading
+import time
 import typing
 
 if typing.TYPE_CHECKING:
@@ -24,6 +25,13 @@ _tokenizer_cache: dict[str, "tiktoken.Encoding"] = {}
 # duplicate — prevents unbounded stuck daemon threads in long-running offline sessions.
 _inflight_loads: dict[str, "tuple[threading.Thread, list]"] = {}
 _inflight_lock = threading.Lock()
+
+# Encoding name -> monotonic time before which a failed or timed-out download is
+# not retried. len_tokens() runs for every message, often more than a hundred
+# times per reply: without this, an offline run repeats the warning each time and
+# a network that silently drops packets costs the full timeout each time.
+_retry_after: dict[str, float] = {}
+_RETRY_SECONDS = 600.0
 
 _warned_models: set[str] = set()
 
@@ -80,8 +88,8 @@ class _GetTokenizer:
         (e.g. offline/airgapped environments). Callers should fall back to
         character-based approximation when None is returned.
 
-        Successful loads are cached; failed or timed-out loads are NOT cached,
-        allowing retries after network recovery or TIKTOKEN_CACHE_DIR is populated.
+        Successful loads are cached. A failed or timed-out load is retried after
+        ``_RETRY_SECONDS``, or as soon as a late download finishes.
 
         The first call for a given encoding may trigger a network download of
         BPE data from OpenAI's CDN. To avoid blocking indefinitely on local /
@@ -109,53 +117,43 @@ class _GetTokenizer:
             )
             return None
 
+        encoding_name = "cl100k_base"
         try:
             # Determine the encoding name without loading BPE data (instant).
-            if "gpt-4o" in model:
-                encoding_name = "o200k_base"
-            else:
-                # Strip known provider prefixes so tiktoken.encoding_for_model can
-                # match the bare model name (e.g. "openai/o1" → "o1").
-                _provider_prefixes = [
-                    "openai/",
-                    "anthropic/",
-                    "google/",
-                    "azure/",
-                    "vertex/",
-                ]
-                bare_model = model
-                for prefix in _provider_prefixes:
-                    if model.startswith(prefix):
-                        bare_model = model[len(prefix) :]
-                        break
+            # Strip known provider prefixes so tiktoken can match the bare model
+            # name (e.g. "openai/o1" → "o1").
+            bare_model = _bare_model_name(model)
 
-                try:
-                    # MODEL_TO_ENCODING is a static dict — no network needed.
-                    _enc: str | None = tiktoken.model.MODEL_TO_ENCODING.get(bare_model)
-                    if _enc is None:
-                        # Check prefix table (e.g. "gpt-3.5-turbo-*")
-                        _enc = next(
-                            (
-                                enc
-                                for prefix, enc in tiktoken.model.MODEL_PREFIX_TO_ENCODING.items()
-                                if bare_model.startswith(prefix)
-                            ),
-                            None,
+            try:
+                # MODEL_TO_ENCODING is a static dict — no network needed.
+                _enc: str | None = tiktoken.model.MODEL_TO_ENCODING.get(bare_model)
+                if _enc is None:
+                    # Check prefix table (e.g. "gpt-3.5-turbo-*")
+                    _enc = next(
+                        (
+                            enc
+                            for prefix, enc in tiktoken.model.MODEL_PREFIX_TO_ENCODING.items()
+                            if bare_model.startswith(prefix)
+                        ),
+                        None,
+                    )
+                if _enc is None:
+                    global _warned_models
+                    if bare_model not in _warned_models:
+                        logger.debug(
+                            f"No tokenizer for '{bare_model}'. Using tiktoken cl100k_base."
+                            " Use results only as estimates."
                         )
-                    if _enc is None:
-                        global _warned_models
-                        if bare_model not in _warned_models:
-                            logger.debug(
-                                f"No tokenizer for '{bare_model}'. Using tiktoken cl100k_base."
-                                " Use results only as estimates."
-                            )
-                            _warned_models |= {bare_model}
-                        encoding_name = "cl100k_base"
-                    else:
-                        encoding_name = _enc
-                except AttributeError:
-                    # Older tiktoken versions may not expose MODEL_TO_ENCODING.
+                        _warned_models |= {bare_model}
                     encoding_name = "cl100k_base"
+                else:
+                    encoding_name = _enc
+            except AttributeError:
+                # Older tiktoken versions may not expose MODEL_TO_ENCODING.
+                encoding_name = "cl100k_base"
+
+            if time.monotonic() < _retry_after.get(encoding_name, 0.0):
+                return None
 
             # Load encoding with a timeout so we don't hang on airgapped systems.
             # Use a daemon thread so a timed-out fetch doesn't keep a short-lived
@@ -180,6 +178,10 @@ class _GetTokenizer:
                             result_holder[0] = exc
                         finally:
                             with _inflight_lock:
+                                # A slow download that finished after the caller
+                                # gave up is usable from the next call on.
+                                if not isinstance(result_holder[0], Exception):
+                                    _retry_after.pop(_enc, None)
                                 _inflight_loads.pop(_enc, None)
 
                     t = threading.Thread(
@@ -194,6 +196,10 @@ class _GetTokenizer:
                 # Thread still running after timeout.  Leave it in _inflight_loads
                 # so the next call for this encoding joins the same thread rather
                 # than spawning yet another one.
+                with _inflight_lock:
+                    # Not if the download finished since the check above.
+                    if encoding_name in _inflight_loads:
+                        _retry_after[encoding_name] = time.monotonic() + _RETRY_SECONDS
                 logger.warning(
                     f"tiktoken encoding '{encoding_name}' fetch timed out after"
                     f" {_TIKTOKEN_TIMEOUT:.1f}s. Using character-based approximation"
@@ -213,20 +219,74 @@ class _GetTokenizer:
             return enc_or_exc
 
         except Exception as e:
+            _retry_after[encoding_name] = time.monotonic() + _RETRY_SECONDS
             logger.warning(
-                f"Failed to load tiktoken encoding: {e}. "
-                "Token counts will use character-based approximation (~4 chars/token)."
+                f"Failed to load tiktoken encoding ({type(e).__name__}). "
+                "Token counts will use character-based approximation (~4 chars/token). "
+                "Set GPTME_TIKTOKEN_TIMEOUT=0 to skip the download."
             )
+            logger.debug("tiktoken load failed: %s", e)
             return None
 
     def cache_clear(self) -> None:
         """Clear the tokenizer cache (for testing or after environment changes)."""
         _tokenizer_cache.clear()
+        _retry_after.clear()
         with _inflight_lock:
             _inflight_loads.clear()
 
 
 get_tokenizer = _GetTokenizer()
+
+
+def tokenizer_loaded(model: str) -> bool:
+    """Whether ``len_tokens`` counts exactly for this model. Never loads anything."""
+    return model in _tokenizer_cache
+
+
+_PROVIDER_PREFIXES = (
+    "openai/",
+    "openrouter/openai/",
+    "requesty/openai/",
+    "gptme/openrouter/openai/",
+    "anthropic/",
+    "google/",
+    "azure/",
+    "vertex/",
+)
+
+
+def _bare_model_name(model: str) -> str:
+    """Strip a recognized provider route from a tiktoken model name."""
+    for prefix in _PROVIDER_PREFIXES:
+        if model.startswith(prefix):
+            return model[len(prefix) :]
+    return model
+
+
+def has_known_tokenizer(model: str) -> bool:
+    """Return True if tiktoken has a native encoding for this model.
+
+    Returns False for models that fall back to cl100k_base (e.g. Claude,
+    Gemini, or any unrecognized name), so callers can warn the user that
+    the count is an estimate. This check is instant — it never loads BPE
+    data or touches the network.
+    """
+    try:
+        import tiktoken  # fmt: skip
+    except ImportError:
+        return False
+
+    bare_model = _bare_model_name(model)
+    try:
+        if tiktoken.model.MODEL_TO_ENCODING.get(bare_model) is not None:
+            return True
+        return any(
+            bare_model.startswith(prefix)
+            for prefix in tiktoken.model.MODEL_PREFIX_TO_ENCODING
+        )
+    except AttributeError:
+        return False
 
 
 def _hash_content(content: str) -> str:

@@ -387,15 +387,15 @@ def test_smart_cleanup_removes_branch_when_worktree_is_clean(tmp_path):
     )
 
 
-def test_legacy_isolated_bool_always_does_full_cleanup(tmp_path):
-    """isolated=True without isolation_mode always removes both dir and branch."""
+def test_legacy_isolated_bool_uses_smart_cleanup(tmp_path):
+    """isolated=True without isolation_mode uses smart cleanup: dir removed, branch preserved if changed."""
     from gptme.tools.subagent.types import Subagent
     from gptme.util.git_worktree import create_worktree
 
     repo = _make_repo(tmp_path, "repo-legacy")
     wt = create_worktree(repo, branch_name="legacy-wt", worktree_base=tmp_path / "wts")
 
-    # Make the worktree dirty
+    # Make the worktree dirty (uncommitted changes)
     (wt / "file.txt").write_text("changed\n")
 
     sa = Subagent(
@@ -405,15 +405,19 @@ def test_legacy_isolated_bool_always_does_full_cleanup(tmp_path):
         logdir=tmp_path / "log",
         model=None,
         isolated=True,
-        isolation_mode=None,  # legacy: no string mode → full cleanup regardless
+        isolation_mode=None,  # legacy: no string mode — smart cleanup applies (dir removed, branch kept if changed)
         worktree_path=wt,
         repo_path=repo,
     )
 
     preserved = subagent_execution._cleanup_isolation(sa)
 
-    assert not wt.exists(), "Working tree should be removed"
-    assert preserved is None, "Legacy isolated=True should always do full cleanup"
+    # Directory is always removed regardless of changes.
+    assert not wt.exists(), "Working tree directory should be removed"
+    # Branch is preserved when there are local changes so the orchestrator can recover the work.
+    assert preserved == "legacy-wt", (
+        "Legacy isolated=True now uses smart cleanup: branch preserved if changed"
+    )
 
     result = subprocess.run(
         ["git", "branch", "--list", "legacy-wt"],
@@ -422,7 +426,9 @@ def test_legacy_isolated_bool_always_does_full_cleanup(tmp_path):
         text=True,
         check=False,
     )
-    assert "legacy-wt" not in result.stdout, "Branch should be deleted in legacy mode"
+    assert "legacy-wt" in result.stdout, (
+        "Branch should be retained when worktree had local changes"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -547,9 +553,13 @@ def test_acp_cleanup_patches_branch_onto_cached_result(tmp_path, monkeypatch):
         async def __aexit__(self, exc_type, exc, tb):
             return None
 
-        async def run(self, prompt, cwd=None):
+        async def new_session(self, cwd):
+            self.cwd = cwd
+            return "session-1"
+
+        async def prompt(self, session_id, message):
             # Simulate the agent leaving uncommitted work in its worktree.
-            (Path(cwd) / "output.txt").write_text("acp agent result\n")
+            (Path(self.cwd) / "output.txt").write_text("acp agent result\n")
             return FakeRunResult()
 
     monkeypatch.setattr(acp_client, "GptmeAcpClient", FakeAcpClient)
@@ -611,3 +621,130 @@ def test_update_subagent_result_with_branch_skips_structured_results():
     with _subagent_results_lock:
         result = _subagent_results["schema-agent"]
     assert "Changes preserved on branch" in (result.result or "")
+
+
+# ---------------------------------------------------------------------------
+# Non-git isolation directory preservation (gptme/gptme#4555 slice)
+# ---------------------------------------------------------------------------
+
+
+def _fake_isolated_subagent(path: Path):
+    """Minimal stand-in exposing only the fields _cleanup_isolation reads."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        agent_id="tempdir-isolation",
+        isolated=True,
+        worktree_path=path,
+        repo_path=None,
+        isolation_mode=None,
+    )
+
+
+def test_cleanup_preserves_non_empty_non_git_isolation(tmp_path: Path):
+    """Work written into a non-git isolation dir must not be deleted silently.
+
+    ``_run_planner()`` falls back to ``tempfile.mkdtemp()`` when the workspace is
+    not a git repo (or ``create_worktree`` fails) and builds the Subagent without
+    ``isolation_mode``, so cleanup used to remove the directory outright — taking
+    the child's output with it and telling the caller nothing.
+    """
+    isolated = tmp_path / "isolation"
+    isolated.mkdir()
+    artifact = isolated / "result.md"
+    artifact.write_text("unpublished work\n", encoding="utf-8")
+
+    preserved = subagent_execution._cleanup_isolation(_fake_isolated_subagent(isolated))
+
+    assert preserved == str(isolated), "cleanup must report the preserved path"
+    assert artifact.exists(), "child output must survive cleanup"
+    assert artifact.read_text() == "unpublished work\n"
+
+
+def test_cleanup_removes_empty_non_git_isolation(tmp_path: Path):
+    """An empty non-git isolation dir is still cleaned up (no directory leak)."""
+    isolated = tmp_path / "isolation"
+    isolated.mkdir()
+
+    preserved = subagent_execution._cleanup_isolation(_fake_isolated_subagent(isolated))
+
+    assert preserved is None
+    assert not isolated.exists()
+
+
+def test_preserved_notice_distinguishes_path_from_branch():
+    """A preserved path must not be rendered as a branch to merge."""
+    from gptme.tools.subagent.types import preserved_notice
+
+    path_notice = preserved_notice("/tmp/subagent-x-123")
+    assert "isolated workspace" in path_notice
+    assert "git merge" not in path_notice
+
+    branch_notice = preserved_notice("subagent-x-abc123")
+    assert "Changes preserved on branch" in branch_notice
+    assert "git merge subagent-x-abc123" in branch_notice
+
+
+def test_worktree_creation_failure_preserves_fallback_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, git_repo: Path
+) -> None:
+    """A failed worktree launch must treat the fallback as a non-git directory."""
+    git_worktree = importlib.import_module("gptme.util.git_worktree")
+    _patch_subagent_env(monkeypatch, tmp_path)
+    fallback = tmp_path / "fallback"
+    fallback.mkdir()
+    monkeypatch.setattr("tempfile.mkdtemp", lambda **kw: str(fallback))
+    monkeypatch.setattr(git_worktree, "get_git_root", lambda _: git_repo)
+
+    def fail_worktree(*args: object, **kwargs: object) -> Path:
+        raise RuntimeError("worktree unavailable")
+
+    def write_output(**kwargs: object) -> None:
+        (fallback / "result.txt").write_text("saved work\n")
+
+    monkeypatch.setattr(git_worktree, "create_worktree", fail_worktree)
+    monkeypatch.setattr(subagent_execution, "_create_subagent_thread", write_output)
+
+    subagent("fallback-output", "write output", isolation="worktree", workdir=git_repo)
+    _wait_for_agent("fallback-output")
+
+    assert (fallback / "result.txt").read_text() == "saved work\n"
+    with _subagent_results_lock:
+        result = _subagent_results["fallback-output"]
+    assert str(fallback) in (result.result or "")
+    assert "git merge" not in (result.result or "")
+
+
+@pytest.mark.parametrize("cancel_wins", [False, True])
+def test_thread_failure_reports_preserved_workspace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cancel_wins: bool
+) -> None:
+    """Execution failure must report saved work, even after a cancellation race."""
+    git_worktree = importlib.import_module("gptme.util.git_worktree")
+    _patch_subagent_env(monkeypatch, tmp_path)
+    isolated = tmp_path / "isolated"
+    isolated.mkdir()
+    monkeypatch.setattr("tempfile.mkdtemp", lambda **kw: str(isolated))
+    monkeypatch.setattr(git_worktree, "get_git_root", lambda _: None)
+
+    def write_then_fail(**kwargs: object) -> None:
+        (isolated / "result.txt").write_text("partial work\n")
+        if cancel_wins:
+            with _subagent_results_lock:
+                _subagent_results["failure-output"] = ReturnType(
+                    "timeout", "Cancelled after deadline"
+                )
+        raise RuntimeError("model request failed")
+
+    monkeypatch.setattr(subagent_execution, "_create_subagent_thread", write_then_fail)
+    subagent("failure-output", "write output", isolated=True, workdir=tmp_path)
+    _wait_for_agent("failure-output")
+
+    assert (isolated / "result.txt").read_text() == "partial work\n"
+    with _subagent_results_lock:
+        result = _subagent_results["failure-output"]
+    assert result.status == ("timeout" if cancel_wins else "failure")
+    assert str(isolated) in (result.result or "")
+    assert ("Cancelled after deadline" if cancel_wins else "model request failed") in (
+        result.result or ""
+    )

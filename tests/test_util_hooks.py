@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import textwrap
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -16,10 +16,6 @@ from gptme.cli.cmd_hooks import (
     _is_hook_installed,
 )
 from gptme.cli.util import main
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
 
 # ---------------------------------------------------------------------------
 # Helper fixtures
@@ -242,6 +238,75 @@ def test_status_shows_installed(runner: CliRunner, workspace: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# --codex
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    return home
+
+
+def test_codex_lifecycle_keeps_other_hooks(
+    runner: CliRunner, tmp_path: Path, codex_home: Path
+) -> None:
+    """Install, status and uninstall edit only gptme's entries in hooks.json."""
+    codex_home.mkdir()
+    hooks_file = codex_home / "hooks.json"
+    other = {"hooks": [{"type": "command", "command": "other_hook.py"}]}
+    hooks_file.write_text(json.dumps({"hooks": {"UserPromptSubmit": [other]}}))
+    # User-level, like --global: a directory without gptme.toml is fine.
+    where = ["--workspace", str(tmp_path)]
+
+    result = runner.invoke(main, ["hooks", "install", "--codex", *where])
+    assert result.exit_code == 0, result.output
+    assert "/hooks" in result.output  # Codex skips hooks that are not approved
+    cfg = json.loads(hooks_file.read_text())["hooks"]
+    assert cfg["UserPromptSubmit"][0] == other
+    assert _is_hook_installed(cfg, "UserPromptSubmit")
+    assert _is_hook_installed(cfg, "PreToolUse")
+    assert not (tmp_path / ".claude").exists()
+
+    # Installing again changes nothing, but still says what Codex needs.
+    result = runner.invoke(main, ["hooks", "install", "--codex", *where])
+    assert "already present" in result.output
+    assert "/hooks" in result.output
+
+    result = runner.invoke(main, ["hooks", "status", *where])
+    codex_status = result.output.split("[codex]")[1]
+    assert str(hooks_file) in codex_status
+    assert codex_status.count("✅") == 2
+
+    result = runner.invoke(main, ["hooks", "uninstall", "--codex", *where])
+    assert result.exit_code == 0, result.output
+    cfg = json.loads(hooks_file.read_text())["hooks"]
+    assert cfg == {"UserPromptSubmit": [other], "PreToolUse": []}
+
+
+@pytest.mark.parametrize("command", ["install", "uninstall"])
+def test_codex_with_global_is_refused(
+    runner: CliRunner, codex_home: Path, command: str
+) -> None:
+    """Not silently one of the two."""
+    result = runner.invoke(main, ["hooks", command, "--codex", "--global"])
+    assert result.exit_code == 2
+    assert "one at a time" in result.output
+    assert not codex_home.exists()
+
+
+def test_codex_defaults_to_home(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    result = runner.invoke(main, ["hooks", "install", "--codex"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / ".codex" / "hooks.json").exists()
+
+
+# ---------------------------------------------------------------------------
 # hooks run
 # ---------------------------------------------------------------------------
 
@@ -358,9 +423,7 @@ def test_run_no_matching_lesson_returns_continue(
     )
     assert result.exit_code == 0, result.output
     out = json.loads(result.output)
-    # Should return continue=True; additionalContext may or may not be set
-    assert out.get("continue") is True
-    assert "additionalContext" not in out
+    assert out == {"continue": True}
 
 
 def test_run_matching_lesson_returns_context(runner: CliRunner, tmp_path: Path) -> None:
@@ -392,8 +455,8 @@ def test_run_matching_lesson_returns_context(runner: CliRunner, tmp_path: Path) 
     )
     assert result.exit_code == 0, result.output
     out = json.loads(result.output)
-    assert "additionalContext" in out
-    assert "Frob Lesson" in out["additionalContext"]
+    assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    assert "Frob Lesson" in out["hookSpecificOutput"]["additionalContext"]
     assert out.get("continue") is True
 
 
@@ -427,7 +490,7 @@ def test_run_archived_lesson_skipped(runner: CliRunner, tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     out = json.loads(result.output)
     # Archived lesson should not appear
-    assert "additionalContext" not in out or "Archived Lesson" not in out.get(
+    assert "Archived Lesson" not in out.get("hookSpecificOutput", {}).get(
         "additionalContext", ""
     )
 
@@ -496,8 +559,8 @@ def test_run_missing_session_id_uses_unique_fallback(
         assert result.exit_code == 0, result.output
         out = json.loads(result.output)
         # Each anonymous invocation should see the lesson (no cross-session dedup)
-        assert "additionalContext" in out, "lesson should be injected for anon session"
-        assert "Frob Lesson" in out["additionalContext"]
+        assert "hookSpecificOutput" in out, "lesson should be injected for anon session"
+        assert "Frob Lesson" in out["hookSpecificOutput"]["additionalContext"]
 
 
 # ---------------------------------------------------------------------------
@@ -523,3 +586,353 @@ def test_extract_pretooluse_text_transcript() -> None:
     }
     text = _extract_pretooluse_text(hook_input)
     assert "merge conflict" in text.lower()
+
+
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "PreToolUse"])
+@pytest.mark.parametrize("action", ["uninstall", "force-install"])
+@pytest.mark.parametrize("standalone", [False, True])
+def test_hook_lifecycle_preserves_mixed_entry(
+    runner: CliRunner, workspace: Path, event: str, action: str, standalone: bool
+) -> None:
+    """Owning one command does not imply ownership of its enclosing entry."""
+    settings_path = workspace / ".claude" / "settings.json"
+    settings_path.parent.mkdir()
+    own = {"type": "command", "command": "gptme-util hooks run", "timeout": 10}
+    before = {"type": "command", "command": "printf before-å", "timeout": 7}
+    after = {"type": "prompt", "prompt": "Independent policy β"}
+    sibling = {"hooks": [{"type": "command", "command": "printf sibling"}]}
+    mixed = {
+        "matcher": "Read",
+        "fixture_metadata": "preserve me",
+        "hooks": [before, own, after, own],
+    }
+    initial = {
+        "permissions": {"deny": ["Bash(rm:*)"]},
+        "env": {"FIXTURE": "å β 🧪"},
+        "hooks": {
+            event: [sibling, mixed] + ([{"hooks": [own]}] if standalone else []),
+            "Stop": [sibling],
+        },
+    }
+    settings_path.write_text(json.dumps(initial))
+    args = ["hooks", "uninstall", "--workspace", str(workspace)]
+    if action == "force-install":
+        args = ["hooks", "install", "--force", "--workspace", str(workspace)]
+    result = runner.invoke(main, args)
+    assert result.exit_code == 0, result.output
+    settings = json.loads(settings_path.read_text())
+    expected = {**mixed, "hooks": [before, after]}
+    assert settings["hooks"][event][:2] == [sibling, expected]
+    assert settings["hooks"]["Stop"] == [sibling]
+    assert settings["permissions"] == initial["permissions"]
+    assert settings["env"] == initial["env"]
+    entries = settings["hooks"][event]
+    if action == "uninstall":
+        assert entries == [sibling, expected]
+        assert not _is_hook_installed(settings["hooks"], event)
+    else:
+        assert len(entries) == 3
+        replacement: dict[str, object] = {"hooks": [own]}
+        if event == "PreToolUse":
+            replacement["matcher"] = cmd_hooks._PRETOOLUSE_MATCHER
+        assert entries[-1] == replacement
+    # A repeat must not further change settings or duplicate the new registration.
+    result = runner.invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert json.loads(settings_path.read_text()) == settings
+
+
+# ---------------------------------------------------------------------------
+# Keyworded memories fire through the same hook (gptme/gptme#4868)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def memory_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A workspace with no lessons and one keyworded memory."""
+    from gptme.memory.schema import MemoryEntry
+
+    (tmp_path / "gptme.toml").write_text("[agent]\nname = 'Test'\n")
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    (mem / "persist-transcripts.md").write_text(
+        MemoryEntry(
+            name="persist-transcripts",
+            type="feedback",
+            keywords=["no-session-persistence"],
+            body="Never disable session persistence, even for one-shot calls.",
+        ).to_markdown()
+    )
+    (mem / "ambient.md").write_text(
+        MemoryEntry(name="ambient", body="no-session-persistence facts").to_markdown()
+    )
+    monkeypatch.setenv("GPTME_MEMORY_DIRS", str(mem))
+    monkeypatch.setenv("GPTME_LESSONS_INCLUDE_MEMORIES", "true")
+    # Memory-only assertions must not depend on the developer's user lessons.
+    monkeypatch.setattr(cmd_hooks, "_user_lesson_dirs", lambda: [])
+    return tmp_path
+
+
+def _run_hook(runner: CliRunner, workspace: Path, event: str) -> dict:
+    result = runner.invoke(
+        main,
+        ["hooks", "run", "--workspace", str(workspace)],
+        input=event,
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    return json.loads(result.output)
+
+
+@pytest.mark.parametrize("event_type", ["UserPromptSubmit", "PreToolUse"])
+def test_run_context_uses_claude_code_event_envelope(
+    runner: CliRunner, memory_workspace: Path, event_type: str
+) -> None:
+    """Claude Code consumes context from hookSpecificOutput, not the top level."""
+    event = _make_event(
+        event_type=event_type,
+        prompt="should we use no-session-persistence?",
+        tool_name="SendMessage",
+        tool_input={"message": "add --no-session-persistence"},
+    )
+    out = _run_hook(runner, memory_workspace, event)
+    assert out["continue"] is True
+    assert "additionalContext" not in out
+    specific = out["hookSpecificOutput"]
+    assert specific["hookEventName"] == event_type
+    assert "Never disable session persistence" in specific["additionalContext"]
+
+
+def test_run_injects_keyworded_memory_on_pending_tool_call(
+    runner: CliRunner, memory_workspace: Path
+) -> None:
+    """The incident: a SendMessage carrying the flag triggers the memory pre-send."""
+    event = _make_event(
+        event_type="PreToolUse",
+        tool_name="SendMessage",
+        tool_input={
+            "message": "add --no-session-persistence to both, looks safe",
+        },
+    )
+    out = _run_hook(runner, memory_workspace, event)
+    context = out["hookSpecificOutput"]["additionalContext"]
+    assert "Never disable session persistence" in context
+    assert "ambient" not in context
+
+
+def test_run_memory_in_nested_tool_arguments(
+    runner: CliRunner, memory_workspace: Path
+) -> None:
+    event = _make_event(
+        event_type="PreToolUse",
+        tool_name="SendMessage",
+        tool_input={"args": [{"text": "add --no-session-persistence"}, None, 3]},
+    )
+    out = _run_hook(runner, memory_workspace, event)
+    assert (
+        "Never disable session persistence"
+        in out["hookSpecificOutput"]["additionalContext"]
+    )
+
+
+def test_run_injects_keyworded_memory_on_prompt_once_per_session(
+    runner: CliRunner, memory_workspace: Path
+) -> None:
+    event = _make_event(prompt="should we use no-session-persistence here?")
+    first = _run_hook(runner, memory_workspace, event)
+    assert (
+        "Never disable session persistence"
+        in first["hookSpecificOutput"]["additionalContext"]
+    )
+    # Same session: already delivered, so the hook stays silent.
+    assert _run_hook(runner, memory_workspace, event) == {"continue": True}
+
+
+def test_run_memory_from_git_root_without_gptme_config(
+    runner: CliRunner, memory_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Global hooks find the same project memories as memory save/match."""
+    import subprocess
+
+    (memory_workspace / "gptme.toml").unlink()
+    subprocess.run(
+        ["git", "init", str(memory_workspace)], check=True, capture_output=True
+    )
+    subdir = memory_workspace / "src"
+    subdir.mkdir()
+    monkeypatch.chdir(subdir)
+    monkeypatch.delenv("GPTME_WORKSPACE", raising=False)
+    monkeypatch.delenv("GPTME_MEMORY_DIRS", raising=False)
+    monkeypatch.setenv("HOME", str(memory_workspace / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(memory_workspace / "config"))
+    result = runner.invoke(
+        main,
+        ["hooks", "run"],
+        input=_make_event(prompt="add no-session-persistence?"),
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    out = json.loads(result.output)
+    assert (
+        "Never disable session persistence"
+        in out["hookSpecificOutput"]["additionalContext"]
+    )
+
+
+def test_run_memory_only_does_not_scan_lessons(
+    runner: CliRunner, memory_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No lesson dirs means no default discovery, even when memories match."""
+    (memory_workspace / "gptme.toml").write_text("[lessons]\ndirs = []\n")
+    monkeypatch.setattr(cmd_hooks, "_user_lesson_dirs", lambda: [])
+    scans: list[object] = []
+
+    def unexpected_index(*args: object, **kwargs: object) -> None:
+        scans.append(kwargs)
+        raise AssertionError("Memory-only hooks must not construct a lesson index")
+
+    monkeypatch.setattr("gptme.lessons.index.LessonIndex", unexpected_index)
+    out = _run_hook(
+        runner, memory_workspace, _make_event(prompt="add no-session-persistence?")
+    )
+    assert scans == []
+    assert (
+        "Never disable session persistence"
+        in out["hookSpecificOutput"]["additionalContext"]
+    )
+
+
+def test_run_memory_opt_out(
+    runner: CliRunner, memory_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GPTME_LESSONS_INCLUDE_MEMORIES", "false")
+    event = _make_event(prompt="should we use no-session-persistence here?")
+    assert _run_hook(runner, memory_workspace, event) == {"continue": True}
+
+
+def test_run_memory_store_failure_is_silent(
+    runner: CliRunner, memory_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*args: object, **kwargs: object) -> None:
+        raise OSError("unreadable memory dir")
+
+    monkeypatch.setattr("gptme.memory.MemoryStore.from_workspace", boom)
+    event = _make_event(prompt="should we use no-session-persistence here?")
+    out = _run_hook(runner, memory_workspace, event)
+    assert out == {"continue": True}
+
+
+def test_run_memory_and_lesson_together(
+    runner: CliRunner, memory_workspace: Path
+) -> None:
+    lessons = memory_workspace / "lessons"
+    lessons.mkdir()
+    (memory_workspace / "gptme.toml").write_text(f'[lessons]\ndirs = ["{lessons}"]\n')
+    (lessons / "persist.md").write_text(
+        textwrap.dedent("""\
+            ---
+            match:
+              keywords:
+                - no-session-persistence
+            status: active
+            ---
+            # Trajectory Persistence
+            Never disable trajectories.
+        """)
+    )
+    event = _make_event(prompt="add no-session-persistence?")
+    ctx = _run_hook(runner, memory_workspace, event)["hookSpecificOutput"][
+        "additionalContext"
+    ]
+    assert "Trajectory Persistence" in ctx
+    assert "Never disable session persistence" in ctx
+
+
+# ---------------------------------------------------------------------------
+# CLAUDE_CONFIG_DIR policy for hooks install / status / uninstall
+# ---------------------------------------------------------------------------
+
+
+def test_global_hooks_respect_claude_config_dir(
+    runner: CliRunner,
+    workspace: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home_dir = tmp_path / "home"
+    custom_dir = tmp_path / "custom-claude"
+    monkeypatch.setattr(Path, "home", lambda: home_dir)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom_dir))
+
+    install_res = runner.invoke(
+        main, ["hooks", "install", "--workspace", str(workspace), "--global"]
+    )
+    assert install_res.exit_code == 0, install_res.output
+    assert (custom_dir / "settings.json").exists()
+    assert not (home_dir / ".claude" / "settings.json").exists()
+
+    status_res = runner.invoke(main, ["hooks", "status", "--workspace", str(workspace)])
+    assert status_res.exit_code == 0, status_res.output
+    assert str(custom_dir / "settings.json") in status_res.output
+    assert "✅ UserPromptSubmit" in status_res.output
+
+    uninstall_res = runner.invoke(
+        main, ["hooks", "uninstall", "--workspace", str(workspace), "--global"]
+    )
+    assert uninstall_res.exit_code == 0, uninstall_res.output
+    settings = json.loads((custom_dir / "settings.json").read_text())
+    assert not _is_hook_installed(settings.get("hooks", {}), "UserPromptSubmit")
+
+
+def test_global_hooks_reject_invalid_claude_config_dir(
+    runner: CliRunner,
+    workspace: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home_dir = tmp_path / "home"
+    default_settings = home_dir / ".claude" / "settings.json"
+    default_settings.parent.mkdir(parents=True)
+    default_settings.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "UserPromptSubmit": [
+                        {
+                            "hooks": [
+                                {"type": "command", "command": "gptme-util hooks run"}
+                            ]
+                        }
+                    ],
+                    "PreToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                {"type": "command", "command": "gptme-util hooks run"}
+                            ],
+                        }
+                    ],
+                }
+            }
+        )
+    )
+    before = default_settings.read_text()
+
+    monkeypatch.setattr(Path, "home", lambda: home_dir)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "relative/claude-dir")
+
+    install_res = runner.invoke(
+        main, ["hooks", "install", "--workspace", str(workspace), "--global"]
+    )
+    assert install_res.exit_code != 0
+    assert default_settings.read_text() == before
+
+    uninstall_res = runner.invoke(
+        main, ["hooks", "uninstall", "--workspace", str(workspace), "--global"]
+    )
+    assert uninstall_res.exit_code != 0
+    assert default_settings.read_text() == before
+
+    status_res = runner.invoke(main, ["hooks", "status", "--workspace", str(workspace)])
+    assert status_res.exit_code == 0, status_res.output
+    assert str(default_settings) not in status_res.output

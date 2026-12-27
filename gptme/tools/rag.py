@@ -5,9 +5,11 @@ The RAG tool provides context-aware assistance by indexing and semantically sear
 
 .. rubric:: Installation
 
-The RAG tool requires the ``gptme-rag`` CLI to be installed::
+The RAG tool requires the ``gptme-rag`` CLI to be installed. The ``gptme-rag``
+release on PyPI predates the gptme-contrib package and lacks options this tool
+passes, so install it from gptme-contrib with the ``full`` extra::
 
-    pipx install gptme-rag
+    uv tool install "gptme-rag[full] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-rag"
 
 .. rubric:: Configuration
 
@@ -16,7 +18,7 @@ Configure RAG in your ``gptme.toml``::
     [rag]
     enabled = true
     post_process = false # Whether to post-process the context with an LLM to extract the most relevant information
-    post_process_model = "openai/gpt-4o-mini" # Which model to use for post-processing
+    post_process_model = "openai/gpt-6-luna" # Which model to use for post-processing
     post_process_prompt = "" # Optional prompt to use for post-processing (overrides default prompt)
     workspace_only = true # Whether to only search in the workspace directory, or the whole RAG index
     paths = [] # List of paths to include in the RAG index. Has no effect if workspace_only is true.
@@ -35,12 +37,26 @@ Configure RAG in your ``gptme.toml``::
    - Only indexes user and assistant messages (skips system prompts)
    - Enables semantic search across your conversation history
 
+Explicit project indexes use ``<gptme data dir>/rag/projects-v2/<SHA-256 of the
+exact UTF-8 project name>``. Indexing, search and status share this identity;
+case, punctuation and whitespace are significant. Omitting ``project`` (or
+passing an empty string) still uses the CLI's global index.
+
+Legacy ``rag/<sanitized-name>`` directories are never selected or changed,
+even for ordinary names: sanitization did not record the original identity,
+so their contents may belong to another name. After upgrading, explicitly
+rebuild each project from its own source files with
+``rag_index("/path/to/project", project="exact project name")``.
+Search and status use the new index immediately, without falling back to old
+data. Keep legacy directories as backups; there is no automatic migration.
+
 3. Automatic Context Enhancement
 
    - Retrieves semantically similar documents
    - Preserves conversation flow with hidden context messages
 """
 
+import hashlib
 import logging
 import re
 import shutil
@@ -55,7 +71,12 @@ from ..config import RagConfig, get_project_config
 from ..dirs import get_data_dir, get_logs_dir, get_project_gptme_dir
 from ..llm import _chat_complete
 from ..message import Message
-from .base import ToolFunction, ToolSpec, ToolUse
+from ..util.workspace import current_workspace
+from .base import (
+    ToolFunction,
+    ToolSpec,
+    ToolUse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +96,28 @@ def _project_persist_dir(project: str | None) -> Path | None:
     """Return the persist directory for a project, or None to use the global index."""
     if not project:
         return None
-    return get_data_dir() / "rag" / _sanitize_project_name(project)
+    root = get_data_dir() / "rag"
+    # Hash the exact name, not its lossy legacy spelling. A separate namespace
+    # avoids reusing any old index, whose original project identity is unknown.
+    identity = hashlib.sha256(project.encode("utf-8")).hexdigest()
+    legacy_name = _sanitize_project_name(project)
+    if (
+        len(legacy_name.encode("utf-8")) <= 255
+        and (root / legacy_name).exists()
+        # The namespace can also contain a real legacy index for this name.
+        # Child project directories alone do not make it a legacy index.
+        and (
+            legacy_name != "projects-v2"
+            or (root / legacy_name / "chroma.sqlite3").is_file()
+        )
+    ):
+        logger.warning(
+            "Legacy RAG index at %s is not reused: its project identity is ambiguous. "
+            "Rebuild with rag_index('/path/to/project', project=%r); legacy data is unchanged.",
+            root / legacy_name,
+            project,
+        )
+    return root / "projects-v2" / identity
 
 
 instructions = """
@@ -158,15 +200,26 @@ def _has_gptme_rag() -> bool:
 
 def _run_rag_cmd(cmd: list[str]) -> subprocess.CompletedProcess:
     """Run a gptme-rag command and handle errors."""
+    # Embedding a few hundred files takes minutes on a CPU. A killed run leaves a
+    # partial index.
+    timeout = 60 * 60 if cmd[1:2] == ["index"] else 60
     start = time.monotonic()
     try:
         return subprocess.run(
-            cmd, capture_output=True, text=True, check=True, timeout=60
+            cmd, capture_output=True, text=True, check=True, timeout=timeout
         )
     except subprocess.TimeoutExpired as e:
-        logger.error("gptme-rag command timed out after 60s")
-        raise RuntimeError("gptme-rag command timed out after 60s") from e
+        logger.error(f"gptme-rag command timed out after {timeout}s")
+        raise RuntimeError(f"gptme-rag command timed out after {timeout}s") from e
     except subprocess.CalledProcessError as e:
+        if re.search(r"Collection \[[^\]]*\] does not exist", e.stderr or ""):
+            # A project has its own index, which the command line can't fill.
+            fix = (
+                "call `rag_index(PATH, project=...)` with the same project"
+                if "--persist-dir" in cmd
+                else "run `gptme-util context index PATH`"
+            )
+            raise RuntimeError(f"nothing is indexed yet: {fix} first") from e
         logger.error(f"gptme-rag command failed: {e.stderr}")
         raise RuntimeError(f"gptme-rag command failed: {e.stderr}") from e
     finally:
@@ -190,7 +243,8 @@ def rag_index(*paths: str, glob: str | None = None, project: str | None = None) 
     cmd = ["gptme-rag", "index"]
     cmd.extend(paths)
     if glob:
-        cmd.extend(["--glob", glob])
+        # gptme-rag's index option is --pattern/-p (there is no --glob)
+        cmd.extend(["--pattern", glob])
     persist_dir = _project_persist_dir(project)
     if persist_dir is not None:
         cmd.extend(["--persist-dir", str(persist_dir)])
@@ -214,16 +268,18 @@ def rag_search(
         project: Project name to restrict the search to. Must match the project
             used when indexing. When omitted, searches the global index.
     """
-    cmd = ["gptme-rag", "search", query]
+    cmd = ["gptme-rag", "search"]
     if return_full:
-        # shows full context of the search results
-        cmd.extend(["--raw"])
+        # full document content, without syntax highlighting
+        cmd.extend(["--format", "full", "--raw"])
     if top_k is not None:
-        cmd.extend(["--top-k", str(top_k)])
+        # gptme-rag's search option is --n-results/-n (there is no --top-k)
+        cmd.extend(["--n-results", str(top_k)])
     persist_dir = _project_persist_dir(project)
     if persist_dir is not None:
         cmd.extend(["--persist-dir", str(persist_dir)])
 
+    cmd.extend(["--", query])
     result = _run_rag_cmd(cmd)
     return result.stdout.strip()
 
@@ -257,6 +313,24 @@ def rag_status(project: str | None = None) -> str:
     return result.stdout.strip()
 
 
+_CONVERSATION_EXPORT_MARKER = "<!-- gptme:conversation-export:v1 -->\n"
+
+
+def _is_conversation_export(path: Path) -> bool:
+    """Recognise marked exports without claiming unmarked user transcripts.
+
+    Legacy exports have no ownership marker and cannot be distinguished from
+    user-written Markdown. Preserve them rather than guessing ownership.
+    """
+    marker = _CONVERSATION_EXPORT_MARKER.encode("utf-8")
+    try:
+        with path.open("rb") as f:
+            head = f.read(len(marker))
+    except OSError:
+        return False
+    return head == marker
+
+
 def rag_index_conversations(
     n: int = 100,
     output_dir: str | None = None,
@@ -270,6 +344,8 @@ def rag_index_conversations(
         n: Maximum number of recent conversations to index (default: 100).
         output_dir: Directory to write exported conversation files.
             Defaults to a temporary directory managed by gptme-rag.
+            Existing files without a gptme export marker are preserved,
+            including legacy exports; use a new directory to regenerate them.
 
     Returns:
         Status message from the indexing operation.
@@ -298,14 +374,19 @@ def rag_index_conversations(
         cleanup = True
 
     exported = 0
+    skipped: list[str] = []
     try:
         for conv_file in conv_files:
             conv_id = conv_file.parent.name
+            out_file = export_path / f"{conv_id}.md"
             msgs = list(_gen_read_jsonl(conv_file))
-            # Only include user and assistant messages — system prompts add noise
-            content_msgs = [m for m in msgs if m.role in ("user", "assistant")]
-            if not content_msgs:
-                continue
+            # Index dialogue, not system prompts or injected configuration data.
+            content_msgs = [
+                m
+                for m in msgs
+                if m.role in ("user", "assistant")
+                and not (m.metadata or {}).get("context_only")
+            ]
 
             lines = []
             for msg in content_msgs:
@@ -323,18 +404,52 @@ def rag_index_conversations(
                     lines.append(f"**{role_label}**: {text.strip()}")
 
             if lines:
-                out_file = export_path / f"{conv_id}.md"
-                out_file.write_text("\n\n".join(lines), encoding="utf-8")
+                # Conversation ids are user-chosen log directory names, so a
+                # reused output_dir may hold the user's own {conv_id}.md.
+                # Only overwrite files this exporter wrote.
+                if out_file.exists() and not _is_conversation_export(out_file):
+                    logger.warning(
+                        "Not overwriting %s: it exists and is not a gptme "
+                        "conversation export",
+                        out_file,
+                    )
+                    skipped.append(conv_id)
+                    continue
+                out_file.write_text(
+                    _CONVERSATION_EXPORT_MARKER + "\n" + "\n\n".join(lines),
+                    encoding="utf-8",
+                    newline="\n",
+                )
                 exported += 1
+            else:
+                # A reused output_dir may hold an export from a previous run
+                # (e.g. a conversation that now has no dialogue). Only
+                # remove it if gptme wrote it; the user's own files must survive.
+                if _is_conversation_export(out_file):
+                    out_file.unlink(missing_ok=True)
 
+        skipped_note = (
+            f"\nSkipped {len(skipped)} conversation(s) whose export file in "
+            f"{export_path} is not a gptme export: {', '.join(skipped)}"
+            if skipped
+            else ""
+        )
         if exported == 0:
-            return "No conversation content to index."
+            return f"No conversation content to index.{skipped_note}"
 
         result = _run_rag_cmd(["gptme-rag", "index", str(export_path)])
-        return f"Indexed {exported} conversations.\n{result.stdout.strip()}"
+        return (
+            f"Indexed {exported} conversations.{skipped_note}\n{result.stdout.strip()}"
+        )
     finally:
         if cleanup:
             shutil.rmtree(export_path, ignore_errors=True)
+
+
+_RAG_CONFIG_HINT = (
+    "rag is off for this project: set [rag] enabled = true in gptme.toml, then "
+    "start gptme there and approve the project"
+)
 
 
 def init() -> ToolSpec:
@@ -346,14 +461,15 @@ def init() -> ToolSpec:
 
     # Check project configuration
     project_dir = get_project_gptme_dir()
-    if project_dir and (config := get_project_config(project_dir)):
+    # quiet: in a subfolder, this is not the config the session uses
+    if project_dir and (config := get_project_config(project_dir, quiet=True)):
         enabled = config.rag.enabled
         if not enabled:
             logger.debug("RAG not enabled in the project configuration")
-            return replace(tool, available=False)
+            return replace(tool, available=False, available_hint=_RAG_CONFIG_HINT)
     else:
         logger.debug("Project configuration not found, not enabling")
-        return replace(tool, available=False)
+        return replace(tool, available=False, available_hint=_RAG_CONFIG_HINT)
 
     return tool
 
@@ -369,15 +485,7 @@ def get_rag_context(
         rag_config.post_process and rag_config.post_process_model is not None
     )
 
-    cmd = [
-        "gptme-rag",
-        "search",
-        query,
-    ]
-    if workspace and rag_config.workspace_only:
-        cmd.append(workspace.as_posix())
-    elif rag_config.paths:
-        cmd.extend(rag_config.paths)
+    cmd = ["gptme-rag", "search"]
     if not should_post_process:
         cmd.append("--score")
     cmd.extend(["--format", "full"])
@@ -386,6 +494,13 @@ def get_rag_context(
         cmd.extend(["--max-tokens", str(rag_config.max_tokens)])
     if rag_config.min_relevance:
         cmd.extend(["--min-relevance", str(rag_config.min_relevance)])
+
+    # Positionals go last, after the option terminator
+    cmd.extend(["--", query])
+    if workspace and rag_config.workspace_only:
+        cmd.append(workspace.as_posix())
+    elif rag_config.paths:
+        cmd.extend(rag_config.paths)
     rag_result = _run_rag_cmd(cmd).stdout
 
     # Post-process the context with an LLM (if enabled)
@@ -430,13 +545,16 @@ def _rag_context_hook(
     workspace = kwargs.get("workspace")
 
     # Load config
-    config = get_project_config(Path.cwd())
+    config = get_project_config(current_workspace())
     rag_config = config.rag if config and config.rag else RagConfig()
 
     if not rag_config.enabled:
         return
 
-    last_msg = messages[-1] if messages else None
+    last_msg = next(
+        (m for m in reversed(messages) if not (m.metadata or {}).get("context_only")),
+        None,
+    )
     if last_msg and last_msg.role == "user":
         try:
             # Get context using gptme-rag CLI
@@ -456,11 +574,17 @@ tool = ToolSpec(
         for f in [rag_index, rag_search, rag_status, rag_index_conversations]
     ],
     available=_has_gptme_rag,
+    available_hint=(
+        "rag needs the gptme-rag command on PATH: uv tool install "
+        "'gptme-rag[full] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-rag'"
+    ),
     init=init,
     hooks={
         "rag_context": ("generation.pre", _rag_context_hook, 0),
     },
-    read_only=True,
+    # Not read_only: rag_index reads and stores any path, including secret
+    # directories, and rag_index_conversations writes to a caller-chosen
+    # output_dir. read_only is per tool and auto-approves every call.
 )
 
 __doc__ = tool.get_doc(__doc__)

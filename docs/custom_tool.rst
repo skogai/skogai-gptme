@@ -70,16 +70,16 @@ The ``ToolSpec`` class requires these parameters:
 Examples
 --------
 
-For examples of script-based tools, see:
+For examples of community-contributed tools and scripts, see:
 
 **gptme-contrib** - A collection of community-contributed tools and scripts:
 
-- `Twitter CLI <https://github.com/gptme/gptme-contrib/blob/master/scripts/twitter.py>`_: Twitter client with OAuth support
+- `Twitter CLI <https://github.com/gptme/gptme-contrib/blob/master/scripts/twitter/twitter.py>`_: Twitter client with OAuth support
 - `Perplexity CLI <https://github.com/gptme/gptme-contrib/blob/master/scripts/perplexity.py>`_: Perplexity search tool
 
-**Standalone Tools** - Independent tool repositories:
+**gptme-contrib packages** - Reusable packages published from the gptme-contrib repository:
 
-- `gptme-rag <https://github.com/gptme/gptme-rag/>`_: Document indexing and retrieval
+- `gptme-rag <https://github.com/gptme/gptme-contrib/tree/master/packages/gptme-rag>`_: Document indexing and retrieval
 
 For examples of custom tools, see:
 
@@ -97,8 +97,10 @@ Here's a minimal example of a custom tool:
     from gptme.tools import ToolSpec, Parameter, ToolUse
     from gptme.message import Message
 
-    def execute(code, args, kwargs, confirm):
-        name = kwargs.get('name', 'World')
+    def execute(code, args, kwargs):
+        # Native tool calls pass kwargs and code=None;
+        # fenced ```hello blocks pass the block content and kwargs=None.
+        name = (kwargs or {}).get('name') or (code or '').strip() or 'World'
         yield Message('system', f"Hello, {name}!")
 
     tool = ToolSpec(
@@ -128,6 +130,8 @@ Registering Commands in Tools
 Tools can register commands in their ``ToolSpec`` definition:
 
 .. code-block:: python
+
+   from collections.abc import Generator
 
    from gptme.tools.base import ToolSpec
    from gptme.commands import CommandContext

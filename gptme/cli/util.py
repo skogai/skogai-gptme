@@ -11,6 +11,8 @@ Command groups are split into separate modules for maintainability:
 - cmd_batch.py: Batch runner for stdin prompts as fresh non-interactive sessions
 - cmd_skills.py: Skills and lessons (list, show, search, install, validate, etc.)
 - cmd_snapshot.py: Workspace snapshot management (list snapshots outside a session)
+- cmd_sound.py: Play notification sounds (e.g. the ding from Claude Code hooks)
+- cmd_trust.py: Approvals of project gptme.toml files (list, revoke)
 
 Inline command groups (smaller, live in this file):
 - context: RAG index/retrieve plus workspace/git/journal context generation
@@ -26,26 +28,34 @@ warnings.filterwarnings(
     message=r".*urllib3.*chardet.*charset_normalizer.*",
 )
 
+import fnmatch
 import glob
 import importlib
 import io
 import json
+import locale
 import logging
 import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from pathlib import Path, PurePath
+from typing import TYPE_CHECKING, NamedTuple, TypeVar, cast
 
 import click
 
 from ..util.git_cmd import GIT_CMD
+from ..util.stdio import allow_unencodable_stdout
+from ..util.terminal import set_env_hint
 
 if TYPE_CHECKING:
+    from click.shell_completion import CompletionItem
     from rich.tree import Tree as RichTree
+
+_T = TypeVar("_T")
 
 _LAZY_COMMANDS: dict[str, tuple[str, str]] = {
     "agents": (".cmd_agents", "agents"),
@@ -55,8 +65,8 @@ _LAZY_COMMANDS: dict[str, tuple[str, str]] = {
     "chats": (".cmd_chats", "chats"),
     "computer": (".cmd_computer", "computer"),
     "explain": (".cmd_explain", "explain"),
+    "guard": (".cmd_guard", "guard"),
     "hooks": (".cmd_hooks", "hooks"),
-    "knowledge": (".cmd_knowledge", "knowledge"),
     "mcp": (".cmd_mcp", "mcp"),
     "memory": (".cmd_memory", "memory"),
     "resume": (".cmd_resume", "resume"),
@@ -67,14 +77,53 @@ _LAZY_COMMANDS: dict[str, tuple[str, str]] = {
     "skills": (".cmd_skills", "skills"),
     "slop": (".cmd_slop", "slop"),
     "snapshot": (".cmd_snapshot", "snapshot"),
+    "sound": (".cmd_sound", "sound"),
     "stats": (".cmd_stats", "stats"),
     "status": (".cmd_status", "status"),
     "dataset": (".cmd_dataset", "dataset"),
+    "trust": (".cmd_trust", "trust"),
+}
+
+# Short help for lazy commands, so --help and shell completion do not import every
+# cmd_* module. Kept in sync with the real commands by tests/test_console_script_imports.py.
+_LAZY_HELP: dict[str, str] = {
+    "agents": "Inspect live agent processes on this host.",
+    "attest": "Generate and verify output attestations.",
+    "batch": "Run stdin prompts as fresh non-interactive gptme sessions.",
+    "capabilities": "Export a session-resolved snapshot of tools, skills, plugins, and MCP servers.",
+    "chats": "Commands for managing chat logs and queued follow-ups.",
+    "computer": "Computer-use tooling: audit, diagnostics.",
+    "dataset": "Build fine-tuning datasets from gptme session trajectories.",
+    "explain": "Explain a gptme concept, offline.",
+    "guard": "Pre-execution command guards.",
+    "hooks": "Integrate gptme lessons with Claude Code and Codex via hooks.",
+    "mcp": "Commands for managing MCP servers.",
+    "memory": "Cross-harness memory store: CC-compatible entries, layered roots.",
+    "resume": "Rehydrate a <<RESUMED SESSION>> prompt from a prior session trajectory.",
+    "review": "Unified review pipeline: AI reviewer + AI author fix loop.",
+    "review-watch": "Watch a PR for new review comments and iterate automatically.",
+    "skills": "Browse and inspect skills and lessons.",
+    "slop": "Detect LLM-generated slop in text (hedging, tics, em-dash abuse, …).",
+    "snapshot": "Commands for managing workspace snapshots.",
+    "sound": "Play gptme notification sounds from other harnesses' hooks.",
+    "stats": "Show global LLM usage and cost statistics across all conversation logs.",
+    "status": "Generate a portable operator handoff / session-status document.",
+    "trust": "Show and take back approvals of project gptme.toml files.",
 }
 
 # Inline groups defined via @main.group() in this file
 _INLINE_COMMANDS = frozenset(
-    {"providers", "tokens", "context", "llm", "tools", "prompts", "models", "profile"}
+    {
+        "providers",
+        "tokens",
+        "context",
+        "llm",
+        "tools",
+        "prompts",
+        "models",
+        "profile",
+        "completions",
+    }
 )
 
 # All top-level subcommand names for gptme-util — exported for the gptme main CLI
@@ -113,10 +162,60 @@ def get_config(*args, **kwargs):
 class LazyGroup(click.Group):
     """Click group that imports heavyweight subcommands on demand."""
 
+    _describing = False
+
+    def invoke(self, ctx: click.Context) -> object:
+        """Report a broken config or logs directory as one line, not a traceback."""
+        try:
+            return super().invoke(ctx)
+        except OSError as e:
+            from ..dirs import LogsDirError
+
+            if isinstance(e, LogsDirError):
+                raise click.ClickException(str(e)) from e
+            raise
+        except ValueError as e:
+            # Imported only on failure: this module stays free of tomlkit at
+            # import time (see the per-script --help import budget).
+            from ..config.user import InvalidConfigError
+
+            if isinstance(e, InvalidConfigError):
+                raise click.ClickException(str(e)) from e
+            # A TOOL_ALLOWLIST (env or [env]) that is invalid or names an unknown
+            # tool makes init_tools() raise; gptme reports it as a usage error, so
+            # do the same here rather than printing a traceback.
+            from ..tools import UnknownToolError
+
+            if isinstance(e, UnknownToolError):
+                raise click.ClickException(str(e)) from e
+            raise
+
     def list_commands(self, ctx: click.Context) -> list[str]:
         commands = set(super().list_commands(ctx))
         commands.update(_LAZY_COMMANDS)
         return sorted(commands)
+
+    def _describe(self, fn: Callable[..., _T], *args: object) -> _T:
+        """Run fn with lazy commands replaced by help-only stubs.
+
+        Listing subcommands (--help, shell completion) only needs names and a
+        short help line, so it must not import every cmd_* module.
+        """
+        self._describing = True
+        try:
+            return fn(*args)
+        finally:
+            self._describing = False
+
+    def format_commands(
+        self, ctx: click.Context, formatter: click.HelpFormatter
+    ) -> None:
+        self._describe(super().format_commands, ctx, formatter)
+
+    def shell_complete(
+        self, ctx: click.Context, incomplete: str
+    ) -> "list[CompletionItem]":
+        return self._describe(super().shell_complete, ctx, incomplete)
 
     def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
         command = super().get_command(ctx, cmd_name)
@@ -126,6 +225,9 @@ class LazyGroup(click.Group):
         target = _LAZY_COMMANDS.get(cmd_name)
         if target is None:
             return None
+
+        if self._describing and cmd_name in _LAZY_HELP:
+            return click.Command(cmd_name, help=_LAZY_HELP[cmd_name])
 
         module_name, attr_name = target
         module = importlib.import_module(module_name, package=__package__)
@@ -142,9 +244,24 @@ if _parent_prog := os.environ.get("GPTME_PARENT_PROG"):
 @click.option("-v", "--verbose", is_flag=True, help="Enable verbose output.")
 def main(verbose: bool = False):
     """Utility commands for gptme."""
+    allow_unencodable_stdout()
 
     if verbose:
         logging.getLogger().setLevel(logging.DEBUG)
+
+
+@main.command("completions")
+@click.option("--shell", type=click.Choice(["bash", "zsh", "fish"]))
+def completions(shell: str | None) -> None:
+    """Install or update shell completions for gptme's Click CLIs."""
+    from .setup import _detect_shell, _install_click_completions
+
+    shell = shell or _detect_shell()
+    if shell is None:
+        raise click.ClickException(
+            "Could not detect shell; pass --shell bash, zsh, or fish."
+        )
+    _install_click_completions(shell)
 
 
 @main.group()
@@ -189,10 +306,14 @@ def providers_list(discover: bool = True, as_json: bool = False):
         return
 
     if not config.user.providers:
+        from ..config.user import get_user_config_paths  # fmt: skip
+        from ..util import path_with_tilde  # fmt: skip
+
         click.echo("📭 No custom providers configured")
         click.echo()
         click.echo("Run `gptme providers add` to configure one interactively, or")
-        click.echo("add manually to your gptme.toml:")
+        # Not gptme.toml: a project cannot define providers.
+        click.echo(f"add manually to {path_with_tilde(get_user_config_paths()[0])}:")
         click.echo()
         click.echo("[[providers]]")
         click.echo('name = "my-provider"')
@@ -401,7 +522,8 @@ def providers_add():
     """Interactively add a custom OpenAI-compatible provider.
 
     Prompts for provider name, base URL, API key, and default model, then
-    writes the configuration to gptme.toml.
+    writes them to config.toml in your user config folder (~/.config/gptme), or
+    to config.local.toml there if you enter an API key.
 
     Example providers: Ollama (http://localhost:11434/v1), LM Studio
     (http://localhost:1234/v1), vLLM, or any OpenAI-compatible relay.
@@ -427,17 +549,48 @@ def tokens():
 )
 def tokens_count(text: str | None, model: str, file: str | None):
     """Count tokens in text or file."""
-    from ..util.tokens import len_tokens  # fmt: skip
+    from ..util.tokens import has_known_tokenizer, len_tokens  # fmt: skip
 
-    # Get text from file if specified (or stdin via "-")
-    if file:
-        if file == "-":
-            text = sys.stdin.read()
-        else:
-            with open(file) as f:
-                text = f.read()
-    elif text == "-":
-        text = sys.stdin.read()
+    # Warn if both --file and a text argument are provided; --file takes precedence.
+    if file and text:
+        print(
+            "Warning: Both --file and text argument provided; text argument ignored.",
+            file=sys.stderr,
+        )
+
+    # Get text from file if specified (or stdin via "-"). Read raw bytes and
+    # decode explicitly: UTF-8 first, then the locale encoding as a fallback
+    # so valid non-UTF-8 text files (e.g. cp1252) keep working as before.
+    data: bytes | None = None
+    try:
+        if file:
+            if file == "-":
+                data = sys.stdin.buffer.read()
+            else:
+                with open(file, "rb") as f:
+                    data = f.read()
+        elif text == "-":
+            data = sys.stdin.buffer.read()
+
+        if data is not None:
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as e:
+                source = "stdin" if file in (None, "-") else file
+                fallback = locale.getpreferredencoding(False) or "utf-8"
+                try:
+                    text = data.decode(fallback)
+                except (UnicodeDecodeError, LookupError):
+                    raise click.ClickException(
+                        f"{source} is not valid UTF-8 text"
+                        f" (and not decodable as {fallback}): {e.reason}"
+                    ) from None
+                click.echo(
+                    f"Warning: {source} is not UTF-8; decoded using {fallback}",
+                    err=True,
+                )
+    except OSError as e:
+        raise click.ClickException(f"failed to read {file}: {e}") from None
 
     if not text:
         print(
@@ -445,6 +598,14 @@ def tokens_count(text: str | None, model: str, file: str | None):
             "or '-' to read from stdin."
         )
         sys.exit(1)
+
+    # Warn when tiktoken has no native encoding for this model. The helper may
+    # use cl100k_base or a character approximation, so don't claim which one.
+    if not has_known_tokenizer(model):
+        print(
+            f"Warning: No native tokenizer for '{model}'; count is an estimate.",
+            file=sys.stderr,
+        )
 
     # Count tokens via gptme's shared tokenizer helper. It handles gptme's
     # canonical "provider/model" names (e.g. "openai/gpt-4o" -> o200k_base),
@@ -474,8 +635,13 @@ def context_index(path: str):
     init()
 
     # Index the file/directory
-    n_docs = rag_index(path)
-    print(f"Indexed {n_docs} documents")
+    click.echo("Indexing. This can take minutes for hundreds of files.", err=True)
+    try:
+        output = rag_index(path)
+    except RuntimeError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    print(output)
 
 
 @context.command("retrieve")
@@ -577,34 +743,279 @@ def _git_run(cmd: list[str], check: bool = True, timeout: int = 10) -> tuple[str
         return "", False
     except subprocess.CalledProcessError as e:
         return e.stderr.strip(), False
+    except FileNotFoundError:
+        # Git is optional for ``context tree`` (ignoreCase lookup). Missing
+        # binary must not abort the command.
+        return "", False
 
 
 def _codeblock(langtag: str, content: str) -> str:
     return f"```{langtag}\n{content}\n```"
 
 
-def _read_gitignore(path: str) -> list[str]:
-    ignores: list[str] = []
-    for fp in [
-        os.path.join(path, ".gitignore"),
-        os.path.expanduser("~/.config/git/ignore"),
-    ]:
+class _IgnoreRule(NamedTuple):
+    """One gitignore-style rule, matched relative to the workspace root."""
+
+    pattern: str
+    negated: bool
+    dir_only: bool
+    anchored: bool
+
+
+def _trim_unescaped_trailing_spaces(line: str) -> str:
+    """Git drops unescaped trailing spaces; an escaped trailing space is kept."""
+    i = len(line)
+    while i > 0 and line[i - 1] == " ":
+        bs = 0
+        j = i - 2
+        while j >= 0 and line[j] == "\\":
+            bs += 1
+            j -= 1
+        if bs % 2 == 1:
+            # ``foo\\ `` → pattern ``foo `` (backslash consumed, space kept)
+            return line[: i - 2] + " "
+        i -= 1
+    return line[:i]
+
+
+def _unescape_gitignore_pattern(pattern: str) -> str | None:
+    """Decode gitignore backslash escapes into an fnmatch pattern.
+
+    Git: ``\\X`` is a literal ``X``. After trailing-space handling, leftover
+    ``\\\\`` pairs are a literal backslash. Python ``fnmatch`` does not treat
+    ``\\\\`` as an escaped backslash, so they must be decoded here. Escaped
+    glob metacharacters become character classes so they stay literal.
+
+    A trailing unmatched ``\\`` is an invalid gitignore pattern and never
+    matches (git check-ignore ignores the rule).
+    """
+    special = {"*": "[*]", "?": "[?]", "[": "[[]", "]": "[]]"}
+    out: list[str] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern[i] == "\\":
+            if i + 1 >= n:
+                return None
+            nxt = pattern[i + 1]
+            out.append(special.get(nxt, nxt))
+            i += 2
+        else:
+            out.append(pattern[i])
+            i += 1
+    return "".join(out)
+
+
+def _parse_gitignore_pattern(raw: str) -> _IgnoreRule | None:
+    """Parse a single gitignore line into a match rule.
+
+    Implements the subset that ``context tree`` advertised but did not honor
+    when it used ``Path.match`` on absolute paths: ``#`` comments, ``!``
+    negation (last match wins), trailing ``/`` (directories only), and a
+    leading ``/`` or any interior ``/`` (anchored to the gitignore directory).
+
+    Git does not strip leading whitespace: `` !secret`` is a pattern, not a
+    negation, and ``#`` comments only when ``#`` is the first character.
+    """
+    line = _trim_unescaped_trailing_spaces(raw.rstrip("\r\n"))
+    if not line or line.startswith("#"):
+        return None
+
+    negated = line.startswith("!")
+    if negated:
+        line = line[1:]
+        if not line:
+            return None
+
+    dir_only = line.endswith("/")
+    if dir_only:
+        line = line[:-1]
+        if not line:
+            return None
+
+    # gitignore: a slash other than a trailing one anchors the pattern to the
+    # .gitignore directory. A leading slash is the explicit form of that.
+    anchored = line.startswith("/") or ("/" in line)
+    if line.startswith("/"):
+        line = line[1:]
+        if not line:
+            return None
+
+    pattern = _unescape_gitignore_pattern(line)
+    if pattern is None:
+        return None
+    return _IgnoreRule(
+        pattern=pattern,
+        negated=negated,
+        dir_only=dir_only,
+        anchored=anchored,
+    )
+
+
+def _global_gitignore_path() -> str:
+    return os.path.expanduser("~/.config/git/ignore")
+
+
+def _read_gitignore(path: str) -> list[_IgnoreRule]:
+    # Git applies core.excludesFile / ~/.config/git/ignore first, then the
+    # repository .gitignore. Last-match-wins, so repo rules must come last.
+    rules: list[_IgnoreRule] = []
+    for fp in [_global_gitignore_path(), os.path.join(path, ".gitignore")]:
         if os.path.exists(fp):
-            with open(fp) as f:
-                ignores += [
-                    line.strip()
-                    for line in f
-                    if line.strip() and not line.startswith("#")
-                ]
-    return ignores
+            # Git treats .gitignore as bytes. surrogateescape round-trips
+            # invalid bytes the same way os.walk decodes filenames, so
+            # patterns containing them still match.
+            with open(fp, encoding="utf-8", errors="surrogateescape") as f:
+                for raw in f:
+                    rule = _parse_gitignore_pattern(raw)
+                    if rule is not None:
+                        rules.append(rule)
+    return rules
+
+
+def _default_ignore_case() -> bool:
+    """Git's default core.ignoreCase: true on Windows, false elsewhere."""
+    return os.name == "nt"
+
+
+def _git_ignore_case(workspace: str) -> bool:
+    """Honor ``core.ignoreCase`` when set; otherwise Git's platform default."""
+    out, ok = _git_run(
+        ["-C", workspace, "config", "--get", "--bool", "core.ignoreCase"],
+        check=False,
+    )
+    val = out.lower()
+    if ok and val in ("true", "false"):
+        return val == "true"
+    return _default_ignore_case()
+
+
+def _fnmatch_part(name: str, pat: str, *, ignore_case: bool) -> bool:
+    """Match one path component.
+
+    Python's ``fnmatch.fnmatch`` is only case-insensitive on Windows, so
+    ``core.ignoreCase=true`` on POSIX has to fold both sides explicitly.
+    """
+    if ignore_case:
+        name = name.lower()
+        pat = pat.lower()
+    return fnmatch.fnmatchcase(name, pat)
+
+
+def _glob_match_parts(
+    text_parts: list[str],
+    pattern_parts: list[str],
+    *,
+    ignore_case: bool | None = None,
+) -> bool:
+    """Match path components against a gitignore glob, including ``**``.
+
+    ``*`` / ``?`` do not cross ``/``. ``**`` as a whole component matches zero
+    or more directories; a trailing ``/**`` matches one or more descendants
+    (contents of the prefix, not the prefix itself).
+
+    Iterative DP so a rule with many ``**/`` components cannot RecursionError
+    or hang on a long walked path (untrusted gitignore complexity bound, not a
+    hot-path optimization).
+    """
+    if ignore_case is None:
+        ignore_case = _default_ignore_case()
+    n = len(text_parts)
+    m = len(pattern_parts)
+    reachable = [False] * (n + 1)
+    reachable[0] = True
+
+    for pi, pat in enumerate(pattern_parts):
+        nxt = [False] * (n + 1)
+        if pat == "**":
+            if pi == m - 1:
+                return any(reachable[ti] for ti in range(n))
+            filled = False
+            for ti in range(n + 1):
+                if reachable[ti]:
+                    filled = True
+                if filled:
+                    nxt[ti] = True
+        else:
+            for ti in range(n):
+                if reachable[ti] and _fnmatch_part(
+                    text_parts[ti], pat, ignore_case=ignore_case
+                ):
+                    nxt[ti + 1] = True
+        reachable = nxt
+        if not any(reachable):
+            return False
+
+    return reachable[n]
+
+
+def _glob_match(text: str, pattern: str, *, ignore_case: bool | None = None) -> bool:
+    return _glob_match_parts(
+        text.split("/"), pattern.split("/"), ignore_case=ignore_case
+    )
+
+
+def _rule_matches(
+    rule: _IgnoreRule,
+    rel: str,
+    is_dir: bool,
+    *,
+    ignore_case: bool | None = None,
+) -> bool:
+    """True if *rule* matches this path itself (not an ancestor)."""
+    if rule.dir_only and not is_dir:
+        return False
+    if rule.anchored:
+        return _glob_match(rel, rule.pattern, ignore_case=ignore_case)
+    # Unanchored patterns match the basename in any directory (git).
+    return _glob_match(rel.rsplit("/", 1)[-1], rule.pattern, ignore_case=ignore_case)
+
+
+def _self_is_ignored(
+    rel: str,
+    is_dir: bool,
+    rules: list[_IgnoreRule],
+    *,
+    ignore_case: bool | None = None,
+) -> bool:
+    ignored = False
+    for rule in rules:
+        if _rule_matches(rule, rel, is_dir, ignore_case=ignore_case):
+            ignored = not rule.negated
+    return ignored
+
+
+def _path_is_ignored(
+    rel: str,
+    is_dir: bool,
+    rules: list[_IgnoreRule],
+    *,
+    ignore_case: bool | None = None,
+) -> bool:
+    """Return whether *rel* is ignored. Last matching rule wins (gitignore).
+
+    An ignored parent directory keeps its descendants ignored: git does not
+    re-include a file whose parent is excluded. Negations therefore apply only
+    to the path they match, not to descendants of that path.
+    """
+    if not rel:
+        return False
+    parts = rel.split("/")
+    for i in range(1, len(parts)):
+        if _self_is_ignored("/".join(parts[:i]), True, rules, ignore_case=ignore_case):
+            return True
+    return _self_is_ignored(rel, is_dir, rules, ignore_case=ignore_case)
 
 
 def _walk_directory(
     directory: Path,
     tree: "RichTree",
-    excludes: list[str],
+    rules: list[_IgnoreRule],
     max_depth: int | None,
     depth: int = 1,
+    *,
+    root: Path,
+    ignore_case: bool | None = None,
 ) -> None:
     from rich.filesize import decimal
     from rich.markup import escape
@@ -616,17 +1027,30 @@ def _walk_directory(
         for path in sorted(
             Path(directory).iterdir(), key=lambda p: (p.is_file(), p.name.lower())
         ):
-            if any(path.match(e) for e in excludes):
+            rel = path.relative_to(root).as_posix()
+            try:
+                is_dir = path.is_dir()
+            except OSError:
+                is_dir = False
+            if _path_is_ignored(rel, is_dir, rules, ignore_case=ignore_case):
                 continue
             try:
-                if path.is_dir():
+                if is_dir:
                     style = "dim" if path.name.startswith("__") else ""
                     branch = tree.add(
                         f"[bold magenta][link file://{path}]{escape(path.name)}/",
                         style=style,
                         guide_style=style,
                     )
-                    _walk_directory(path, branch, excludes, max_depth, depth + 1)
+                    _walk_directory(
+                        path,
+                        branch,
+                        rules,
+                        max_depth,
+                        depth + 1,
+                        root=root,
+                        ignore_case=ignore_case,
+                    )
                 else:
                     text = Text(path.name, "green")
                     text.highlight_regex(r"\..*$", "bold red")
@@ -671,7 +1095,10 @@ def context_git():
 
 @context.command("tree")
 @click.option(
-    "--path", type=click.Path(exists=True), default=".", help="Workspace root"
+    "--path",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True),
+    default=".",
+    help="Workspace root",
 )
 @click.option("--max-depth", type=click.IntRange(min=0), default=1, help="Tree depth")
 def context_tree(path: str, max_depth: int):
@@ -679,15 +1106,44 @@ def context_tree(path: str, max_depth: int):
     from rich.console import Console
     from rich.tree import Tree
 
-    excludes = _read_gitignore(path) + [".git"]
+    root = Path(path)
+    rules = _read_gitignore(path)
+    ignore_case = _git_ignore_case(path)
+    # Always hide git metadata, even when .gitignore doesn't mention it.
+    # Linked worktrees and submodules use a ``.git`` *file*, so this is not
+    # directory-only — basename ``.git`` is hidden regardless of type.
+    rules.append(
+        _IgnoreRule(pattern=".git", negated=False, dir_only=False, anchored=False)
+    )
     abs_path = os.path.abspath(path)
     tree = Tree(abs_path, guide_style="bold bright_blue")
-    _walk_directory(Path(path), tree, excludes, max_depth)
+    _walk_directory(root, tree, rules, max_depth, root=root, ignore_case=ignore_case)
     buffer = io.StringIO()
     console = Console(file=buffer, force_terminal=False, color_system=None)
     console.print(tree)
     print("## Workspace structure")
     print(_codeblock("tree", buffer.getvalue().rstrip()))
+
+
+def _relpath_matches_exclude(relpath: PurePath | None, pat: str) -> bool:
+    """Match a workspace-relative path against a gptme.toml exclude pattern.
+
+    ``fnmatch`` treats ``/`` as a literal, so Windows ``str(Path)`` backslashes
+    miss directory globs such as ``private/*``. Use POSIX separators.
+    """
+    if relpath is None:
+        return False
+    return fnmatch.fnmatch(relpath.as_posix(), pat)
+
+
+def _workspace_glob_pattern(pattern: PurePath) -> str:
+    """Return a gptme.toml include glob using POSIX separators.
+
+    ``Path.glob`` and ``glob.has_magic`` treat ``/`` as the directory
+    separator in patterns. Windows ``str(Path)`` uses backslashes, so a
+    config glob such as ``src/types/*.ts`` would fail to expand.
+    """
+    return pattern.as_posix()
 
 
 @context.command("files")
@@ -703,10 +1159,16 @@ def context_files(config: str | None):
     Replaces ad-hoc context scripts in non-gptme harnesses (autonomous runs,
     project-monitoring) that manually concatenate gptme.toml prompt files.
     """
+    import copy
+    from glob import has_magic
+
     if sys.version_info >= (3, 11):
         import tomllib
     else:
         import tomli as tomllib
+
+    from ..config.models import ProjectConfig
+    from ..prompts.workspace import _sorted_workspace_matches
 
     # Discover gptme.toml from cwd → git root
     toml_path: Path | None
@@ -723,27 +1185,103 @@ def context_files(config: str | None):
         click.echo("No gptme.toml found. Use --config to specify path.", err=True)
         raise SystemExit(1)
 
-    with open(toml_path, "rb") as f:
-        cfg = tomllib.load(f)
+    # The same reader the project-config loader uses: a gptme.toml left behind
+    # by an older install in the platform's preferred encoding stays readable,
+    # so this command cannot crash on a file the rest of gptme accepts.
+    from ..config.user import _read_config_text
 
-    files = cfg.get("prompt", {}).get("files", [])
+    cfg = tomllib.loads(_read_config_text(toml_path))
+
+    workspace = toml_path.parent.resolve()
+    try:
+        project = ProjectConfig.from_dict(copy.deepcopy(cfg), workspace=workspace)
+    except ValueError as e:
+        # A wrong-typed value (e.g. [rag] enabled = "false") is a config
+        # error, not a crash: name the file and exit cleanly.
+        raise click.ClickException(f"{toml_path}: {e}") from e
+    files = project.files or []
     if not files:
-        click.echo("No [prompt] files configured in gptme.toml.", err=True)
+        click.echo("No prompt files configured in gptme.toml.", err=True)
         raise SystemExit(1)
 
-    workspace = toml_path.parent
-    for rel in files:
-        fpath = workspace / rel
-        if not fpath.exists():
-            click.echo(f"# FILE: {rel} (not found)\n", err=True)
+    seen: set[Path] = set()
+    for pattern in files:
+        expanded = Path(pattern).expanduser()
+        glob_pattern = _workspace_glob_pattern(expanded)
+        # Absolute entries were supported before glob expansion was added.
+        candidates = (
+            [expanded]
+            if expanded.is_absolute()
+            else _sorted_workspace_matches(workspace, glob_pattern)
+        )
+        matches = [path for path in candidates if path.is_file()]
+        if not matches:
+            click.echo(f"# FILE: {pattern} (not found)\n", err=True)
             continue
-        print(f"## FILE: {rel}\n")
-        print(fpath.read_text())
-        print("---\n")
+        for fpath in matches:
+            resolved = fpath.resolve()
+            if resolved in seen:
+                continue
+            try:
+                relative = fpath.relative_to(workspace)
+            except ValueError:
+                relative = None
+            try:
+                normalized_relative = Path(os.path.abspath(fpath)).relative_to(
+                    workspace
+                )
+            except ValueError:
+                normalized_relative = None
+            try:
+                resolved_relative = resolved.relative_to(workspace)
+            except ValueError:
+                resolved_relative = None
+            # Relative globs and in-workspace aliases must not pull in external
+            # symlink targets. Explicit external files (absolute, home-expanded,
+            # or literal parent-relative entries) remain supported.
+            explicit_parent_file = (
+                not expanded.is_absolute()
+                and not has_magic(glob_pattern)
+                and normalized_relative is None
+            )
+            if (
+                resolved_relative is None
+                and not expanded.is_absolute()
+                and not explicit_parent_file
+            ):
+                continue
+            # Check the raw alias, its lexical normalization (without following
+            # symlinks), and the resolved target for workspace-relative exclusions.
+            if any(
+                fnmatch.fnmatch(fpath.name, pat)
+                or fnmatch.fnmatch(resolved.name, pat)
+                or any(
+                    _relpath_matches_exclude(relpath, pat)
+                    for relpath in (relative, normalized_relative, resolved_relative)
+                )
+                for pat in project.exclude
+            ):
+                continue
+            seen.add(resolved)
+            rel = relative.as_posix() if relative is not None else str(fpath)
+            print(f"## FILE: {rel}\n")
+            raw = fpath.read_bytes()
+            try:
+                print(raw.decode("utf-8"))
+            except UnicodeDecodeError:
+                # A prompt file saved in the machine's codec before gptme wrote UTF-8
+                print(
+                    raw.decode(
+                        locale.getpreferredencoding(False) or "utf-8", errors="replace"
+                    )
+                )
+            print("---\n")
 
 
 @context.command("journal")
-@click.option("--days", type=int, default=7, help="Days to look back")
+@click.option(
+    "--days", type=click.IntRange(min=1, max=36500), default=7, help="Days to look back"
+)
 @click.option(
     "--path",
     type=click.Path(exists=True, file_okay=False),
@@ -780,7 +1318,7 @@ def context_journal(days: int, path: str | None):
         flat_files = glob.glob(os.path.join(journal_dir, f"*{date}*.md"))
         subdir_files = glob.glob(os.path.join(journal_dir, date, "*.md"))
         for file in flat_files + subdir_files:
-            with open(file) as f:
+            with open(file, encoding="utf-8", errors="replace") as f:
                 entries.append(f"\n# {date} — {os.path.basename(file)}\n{f.read()}")
 
     if entries:
@@ -957,6 +1495,41 @@ def tools():
     """Tool-related utilities."""
 
 
+def _load_tool_plugins() -> None:
+    """Register plugins the way a chat does, so their tools are found."""
+    from ..init import _init_plugins  # fmt: skip
+
+    # A broken plugin must not take the built-in tools down with it, and what a
+    # plugin prints while loading must not mix with output that scripts parse.
+    try:
+        with redirect_stdout(sys.stderr):
+            _init_plugins()
+    except Exception as exc:
+        click.echo(f"Warning: could not load plugins: {exc}", err=True)
+
+
+def _init_tools_with_plugins(quiet: bool = False) -> None:
+    """Initialize tools, including those from plugins.
+
+    *quiet* keeps everything printed or logged meanwhile out of JSON on stdout. Log
+    handlers can hold the real stdout, so redirecting alone does not catch them.
+    """
+    from ..tools import init_tools  # fmt: skip
+
+    if not quiet:
+        _load_tool_plugins()
+        init_tools()
+        return
+    previous = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        _load_tool_plugins()  # its failure warning goes to stderr
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            init_tools()
+    finally:
+        logging.disable(previous)
+
+
 @tools.command("list")
 @click.option(
     "--available/--all", default=True, help="Show only available tools or all tools"
@@ -970,19 +1543,14 @@ def tools_list(available: bool, langtags: bool, compact: bool, as_json: bool):
     By default shows only available tools (dependencies installed).
     Use --all to include unavailable tools as well.
     """
-    from ..tools import get_available_tools, init_tools  # fmt: skip
+    from ..tools import get_available_tools  # fmt: skip
     from ..util.tool_format import (  # fmt: skip
         format_langtags,
         format_tools_list,
         tool_to_dict,
     )
 
-    # Suppress console output during init for JSON mode (e.g. rich console.log)
-    if as_json:
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            init_tools()
-    else:
-        init_tools()
+    _init_tools_with_plugins(quiet=as_json)
 
     # get_available_tools() returns all discovered tools (loaded or not)
     tools = get_available_tools()
@@ -1024,15 +1592,11 @@ def tools_info(
 
     Output is truncated by default. Use -v for full output.
     """
-    from ..tools import get_available_tools, get_tool, init_tools  # fmt: skip
+    from ..tools import get_available_tools, get_tool  # fmt: skip
+    from ..tools.base import _loaded_tool_names, render_tool_conditionals  # fmt: skip
     from ..util.tool_format import format_tool_info, tool_to_dict  # fmt: skip
 
-    # Suppress console output during init for JSON mode (e.g. rich console.log)
-    if as_json:
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            init_tools()
-    else:
-        init_tools()
+    _init_tools_with_plugins(quiet=as_json)
 
     # Look in both loaded and all available tools
     tool = get_tool(tool_name)
@@ -1041,27 +1605,33 @@ def tools_info(
         if tool_name in available_dict:
             tool = available_dict[tool_name]
         else:
+            # Only list tools that are actually available (deps installed)
+            available_names = sorted(
+                name for name, t in available_dict.items() if t.is_available
+            )
             if as_json:
                 click.echo(
                     json.dumps(
                         {
                             "tool": tool_name,
                             "error": f"Tool '{tool_name}' not found",
-                            "available_tools": sorted(available_dict.keys()),
+                            "available_tools": available_names,
                         },
                         indent=2,
                     )
                 )
             else:
                 print(f"Tool '{tool_name}' not found. Available tools:")
-                for name in sorted(available_dict.keys()):
+                for name in available_names:
                     print(f"  - {name}")
             sys.exit(1)
 
     if as_json:
         d = tool_to_dict(tool)
         # Include full instructions and examples for info output
-        d["instructions"] = tool.instructions.strip() if tool.instructions else ""
+        d["instructions"] = render_tool_conditionals(
+            tool.instructions or "", _loaded_tool_names()
+        ).strip()
         examples = tool.get_examples()
         d["examples"] = examples.strip() if examples else ""
         print(json.dumps(d, indent=2))
@@ -1104,6 +1674,7 @@ def tools_call(tool_name: str, function_name: str, arg: list[str]):
     # when the tool is available (has its runtime deps installed); tools that
     # are discovered but unavailable (is_available=False) fall through to the
     # default init so get_toolchain's strict-mode dep check is never hit.
+    _load_tool_plugins()
     available_names = {t.name for t in get_available_tools() if t.is_available}
     if tool_name in available_names:
         init_tools(allowlist=[tool_name])
@@ -1113,7 +1684,9 @@ def tools_call(tool_name: str, function_name: str, arg: list[str]):
     tool = get_tool(tool_name)
     if not tool:
         print(f"Tool '{tool_name}' not found. Available tools:")
-        for t in sorted(get_available_tools(), key=lambda t: t.name):
+        for t in sorted(
+            (t for t in get_available_tools() if t.is_available), key=lambda t: t.name
+        ):
             print(f"- {t.name}")
         sys.exit(1)
 
@@ -1194,13 +1767,132 @@ def prompts_expand(prompt: tuple[str, ...]):
         if disabled_path_include is not None:
             os.environ["GPTME_DISABLE_PATH_INCLUDE"] = disabled_path_include
 
+    # Mixed-text tokens are heuristic (prose, or relative to another expanded
+    # path) and must stay silent. Warn only when the entire prompt is a single
+    # Click argument that is an explicit path and wasn't found.
+    _warn_if_whole_prompt_path_missing(prompt)
+
     # Print the expanded content exactly as it would be sent to the LLM
     print(expanded_msg.content)
+
+
+def _warn_if_whole_prompt_path_missing(prompt: tuple[str, ...]) -> None:
+    """Warn on stderr when the whole prompt is one missing explicit path.
+
+    Use Click's argument boundary, not whitespace: a quoted path with spaces
+    (``"/tmp/missing file.txt"``) is still one path. Multiple arguments stay
+    silent — that is mixed text. A single argument that starts with a complete
+    path then continues as prose (``"./missing.txt is discussed here"``) is
+    also silent.
+
+    Existence follows ``_find_potential_paths`` punctuation stripping so
+    ``/tmp/existing.txt.`` does not false-warn after a successful expand.
+    """
+    if len(prompt) != 1:
+        return
+    stripped = prompt[0].strip()
+    if not stripped:
+        return
+    if not _looks_like_explicit_file_path(stripped):
+        return
+    if _is_quoted_mixed_prose(stripped):
+        return
+    if _is_slash_command_token(stripped):
+        return
+    # Same trailing-punct strip as gptme.util.context._find_potential_paths.
+    normalized = stripped.rstrip("?").rstrip(".").rstrip(",").rstrip("!")
+    if Path(stripped).expanduser().exists() or Path(normalized).expanduser().exists():
+        return
+    click.echo(f"warning: path not found, not expanded: {stripped}", err=True)
+
+
+def _is_quoted_mixed_prose(prompt: str) -> bool:
+    """True when one Click argument starts with a complete path then continues as text.
+
+    Distinguishes ``./missing.txt is discussed here`` (mixed prose, silent)
+    from ``/tmp/missing file.txt`` (one spaced filename, warn). A single
+    argument is prose when the first token is already a complete file name —
+    its *basename* carries an extension — or when there are three or more
+    words (a sentence). Testing the basename rather than the whole token keeps
+    ``./missing file.txt`` and ``/tmp/v1.2/missing file.txt`` warning, while
+    ``/tmp/v1.2/readme is discussed here`` stays silent on its word count.
+    """
+    parts = prompt.split(None, 2)
+    if len(parts) < 2:
+        return False
+    first = parts[0]
+    if not _looks_like_explicit_file_path(first):
+        return False
+    if "." in Path(first).name:
+        return True
+    return len(parts) >= 3
+
+
+def _looks_like_explicit_file_path(path: str) -> bool:
+    """True for a whole-prompt token intended as a filesystem path, not prose.
+
+    Absolute (`/`), home (`~/`), cwd-relative (`./`), parent-relative (`../`),
+    and Windows drive-absolute (`C:/`, `C:\\`) forms. Bare names like
+    `README.md` stay silent — those are heuristic, not explicit paths.
+    """
+    if path.startswith(("/", "~/", "./", "../")):
+        return True
+    return len(path) >= 3 and path[0].isalpha() and path[1] == ":" and path[2] in "/\\"
+
+
+def _is_slash_command_token(word: str) -> bool:
+    """True for actual /commands, not single-component filesystem paths.
+
+    ``is_message_command`` treats any first token with exactly one slash as a
+    command, so ``/nonexistent`` would skip the missing-path warning.
+    Restrict the exemption to registered commands and discovered tool names.
+    """
+    if not word.startswith("/") or "/" in word[1:] or not word[1:]:
+        return False
+    name = word[1:]
+    try:
+        from ..commands.base import get_registered_commands  # fmt: skip
+        from ..commands.meta import COMMANDS  # fmt: skip
+
+        if name in COMMANDS or name in get_registered_commands():
+            return True
+        from ..tools import get_available_tools  # fmt: skip
+
+        return any(t.name == name for t in get_available_tools(include_mcp=False))
+    except Exception:
+        return False
 
 
 @main.group()
 def models():
     """Model-related utilities."""
+
+
+def _init_model_plugins() -> None:
+    # Click runs group callbacks before leaf --help; initialize only in command
+    # bodies so help does not load gptme.init, the LLM stack, or the tools package.
+    # Provider plugins registered via the ``gptme.plugins`` entry-point group are
+    # only visible once the plugin registry is initialised (``gptme`` does this
+    # in ``init()``); without it, listing sees just the legacy ``gptme.providers``
+    # group and reports plugin models as unknown.
+    previous_logging_disable = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        # Imports and init callbacks can print before the subcommand's JSON
+        # guard runs. Keep startup diagnostics off stdout for all formats,
+        # including --simple and recommended --format json.
+        with redirect_stdout(sys.stderr):
+            from ..init import _init_plugins  # fmt: skip
+
+            _init_plugins()
+    except Exception as exc:
+        # Restore logging first so the failure is visible with --verbose.
+        logging.disable(previous_logging_disable)
+        logging.getLogger(__name__).debug(
+            "Plugin discovery failed for models command: %s", exc
+        )
+    finally:
+        logging.disable(previous_logging_disable)
 
 
 @models.command("list")
@@ -1221,7 +1913,7 @@ def models():
 @click.option(
     "--available",
     is_flag=True,
-    help="Only show models from providers with configured API keys",
+    help="Only show models from providers that are set up",
 )
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
 def models_list(
@@ -1235,6 +1927,19 @@ def models_list(
     as_json: bool,
 ):
     """List available models."""
+    _init_model_plugins()
+
+    def validate_provider() -> None:
+        if not provider:
+            return
+        from ..llm.models.listing import get_known_providers  # fmt: skip
+
+        known = sorted(str(p) for p in get_known_providers())
+        if provider not in known:
+            raise click.BadParameter(
+                f"unknown provider '{provider}'. Known providers: {', '.join(known)}",
+                param_hint="--provider",
+            )
 
     if as_json:
         # Keep JSON output machine-readable even if provider discovery logs warnings.
@@ -1247,16 +1952,12 @@ def models_list(
         logging.disable(logging.CRITICAL)
         try:
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                from ..llm import list_available_providers  # fmt: skip
+                from ..llm.models.listing import _get_configured_providers  # fmt: skip
 
-                configured = (
-                    {
-                        configured_provider
-                        for configured_provider, _ in list_available_providers()
-                    }
-                    if available
-                    else None
-                )
+                # Config loading in provider discovery can warn; keep it inside the
+                # JSON protection so the payload stays parseable.
+                validate_provider()
+                configured = _get_configured_providers() if available else None
                 models = get_model_list(
                     provider_filter=provider,
                     vision_only=vision,
@@ -1271,6 +1972,7 @@ def models_list(
         click.echo(json.dumps([model_to_dict(model) for model in models], indent=2))
         return
 
+    validate_provider()
     list_models(
         provider_filter=provider,
         show_pricing=pricing,
@@ -1299,6 +2001,7 @@ def models_recommended(fmt: str):
     This is what ``gptme -m <provider>`` resolves to when no model is given,
     and what the docs advertise (docs/evals.rst renders this at build time).
     """
+    _init_model_plugins()
     from ..llm.models import format_recommended_models  # fmt: skip
     from ..llm.models.recommended import RecommendedFormat  # fmt: skip
 
@@ -1310,13 +2013,23 @@ def models_recommended(fmt: str):
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
 def models_info(model_name: str, as_json: bool):
     """Show detailed information about a specific model."""
+    _init_model_plugins()
     from ..llm.models import get_model  # fmt: skip
 
+    # Model resolution can log fallback warnings. Keep JSON stdout machine-readable
+    # even when an earlier command configured Rich logging to use the shared stdout
+    # console; the explicit unknown-provider warning below still goes to stderr.
+    previous_logging_disable = logging.root.manager.disable
+    if as_json:
+        logging.disable(logging.CRITICAL)
     try:
         model = get_model(model_name)
     except Exception as e:
         print(f"Error getting model info: {e}")
         sys.exit(1)
+    finally:
+        if as_json:
+            logging.disable(previous_logging_disable)
 
     # Warn (on stderr, so it never corrupts stdout/JSON) when the provider
     # prefix isn't recognized — get_model() returns generic fallback metadata
@@ -1324,18 +2037,46 @@ def models_info(model_name: str, as_json: bool):
     # values. Mirror the provider check that `models test` performs. Only
     # applies to fully-qualified 'provider/model' names; bare names and known
     # custom providers (e.g. lmstudio/...) don't trigger the warning.
+    # Also tracks whether the provider is truly unrecognized (vs. a valid custom/
+    # plugin provider that internally uses provider="unknown" for routing).
+    unrecognized_provider = False
     if "/" in model_name:
         from ..llm import get_provider_from_model  # fmt: skip
 
         try:
             get_provider_from_model(model_name)
         except ValueError:
+            unrecognized_provider = True
             click.echo(
-                f"⚠️  Unrecognized provider in '{model_name}'; showing generic "
-                "fallback metadata. Run 'gptme-util models list --available' "
-                "to see known models.",
+                f"⚠️  Unrecognized provider in '{model_name}' — the model "
+                "information cannot be shown. Run 'gptme-util models list "
+                "--available' to see known models.",
                 err=True,
             )
+
+    # Exit 1 when the model resolved to pure fallback with no known provider.
+    # Prevents callers from silently scripting on fabricated context/capability values.
+    # Note: anthropic/unknown-model has provider="anthropic" (closest-match), so new
+    # models not yet in the registry still return 0; only fully-unknown models exit 1.
+    # Note: custom/plugin providers resolve to provider="unknown" internally for
+    # routing, but ARE valid — only exit 1 when the prefix itself is unrecognized.
+    # Bare names can also be valid custom providers (with a default_model), so
+    # check is_custom_provider before rejecting a bare-name fallback resolution.
+    from ..llm import is_custom_provider  # fmt: skip
+
+    bare_name = "/" not in model_name
+    if (
+        model.provider == "unknown"
+        and (unrecognized_provider or bare_name)
+        and not (bare_name and is_custom_provider(model_name))
+    ):
+        if bare_name:
+            click.echo(
+                f"Unknown model: {model_name!r}. "
+                "Run 'gptme-util models list' to see known models.",
+                err=True,
+            )
+        sys.exit(1)
 
     if as_json:
         print(json.dumps(model_to_dict(model), indent=2))
@@ -1379,6 +2120,7 @@ def models_test(model_name: str | None, as_json: bool):
         gptme-util models test anthropic/claude-opus-4-7  # specific model
         gptme-util models test --json anthropic   # machine-readable output
     """
+    _init_model_plugins()
     from ..llm import (
         PROVIDER_API_KEYS,
         get_provider_from_model,
@@ -1442,7 +2184,7 @@ def models_test(model_name: str | None, as_json: bool):
             else:
                 click.echo(f"❌ {result['error']}")
                 click.echo()
-                click.echo(f"Set it with: export {env_var}=your-api-key")
+                click.echo(f"Set it with: {set_env_hint(env_var, 'your-api-key')}")
                 click.echo("Or add to ~/.config/gptme/config.toml under [env]")
             sys.exit(1)
         result["api_key_env"] = env_var
@@ -1466,7 +2208,9 @@ def models_test(model_name: str | None, as_json: bool):
             ],
             model_name,
             tools=None,
-            max_tokens=5,
+            # Thinking counts as output: a tight limit can use it all up
+            # before the answer, and a working model looks broken.
+            max_tokens=2048,
         )
         elapsed = time.monotonic() - start
 
@@ -1585,7 +2329,8 @@ def profile_show(name: str):
 
     console.print(
         "\n[dim]Note: Tool restrictions are hard-enforced in subagent and CLI mode. "
-        "Behavior rules (read_only, no_network) remain soft/prompting-based.[/dim]"
+        "read_only also drops write-capable tools (save, patch, append, shell, "
+        "ipython, computer); no_network remains soft/prompting-based.[/dim]"
     )
 
 

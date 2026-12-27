@@ -4,25 +4,32 @@ Provides read-only conversation discovery (get_conversations, list_conversations
 and mutation operations (rename, delete) that work on persisted conversation logs.
 """
 
+import errno
 import functools
 import json
 import logging
+import os
 import re
 import shutil
+import stat
 import sys
+import tempfile
 from collections.abc import Generator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import islice
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePath
+from typing import Any, BinaryIO
 
 import tomlkit
 
 from ..config import ChatConfig, get_project_config
 from ..config.chat import chat_config_lock
+from ..config.user import _back_up_before_reencoding, _read_config_text
 from ..dirs import get_logs_dir
-from .manager import Log
+from ..util.generate_name import display_name_from_id
+from .metadata import METADATA_READ_ERRORS, ConversationMetadata, read_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -54,14 +61,24 @@ def _format_duration(seconds: float) -> str:
 
 def _conversation_files() -> list[Path]:
     # NOTE: only returns the main conversation, not branches (to avoid duplicates)
-    # returns the conversation files sorted by modified time (newest first)
+    # returns the conversation files sorted by modified time (newest first),
+    # then by id, so that the order is the one the server's cursors rely on
     logsdir = get_logs_dir()
+
+    def _mtime(f: Path) -> float:
+        try:
+            return f.stat().st_mtime
+        except FileNotFoundError:
+            return 0.0
+
     return sorted(
-        logsdir.glob("*/conversation.jsonl"), key=lambda f: -f.stat().st_mtime
+        logsdir.glob("*/conversation.jsonl"),
+        key=lambda f: (_mtime(f), f.parent.name),
+        reverse=True,
     )
 
 
-def _is_test_conversation_id(conv_id: str) -> bool:
+def is_test_conversation_id(conv_id: str) -> bool:
     """Return True when a conversation ID belongs to test/eval output."""
     return conv_id.startswith(("tmp", "test-")) or "gptme-evals-" in conv_id
 
@@ -90,6 +107,11 @@ class ConversationMeta:
     models_usage: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_message_role: str | None = None
     last_message_preview: str | None = None
+    # User-edited fields from the metadata.toml sidecar (see metadata.py)
+    starred: bool = False
+    description: str | None = None
+    tags: list[str] = field(default_factory=list)
+    pinned_order: int | None = None
 
     def format(self, metadata=False) -> str:
         """Format conversation metadata for display."""
@@ -128,6 +150,76 @@ class ConversationMeta:
         return output
 
 
+_THINK_OPEN = re.compile(r"<think(?:ing)?>")
+_THINK_CLOSE = re.compile(r"</think(?:ing)?>")
+
+
+def _strip_think_blocks(content: str) -> str:
+    """Drop <think>/<thinking> blocks; an unclosed opener drops the rest."""
+    # Lazy regex per opener rescans to the end when no closer exists (quadratic
+    # on large messages), so find each closer once and stop at the first miss.
+    parts: list[str] = []
+    pos = 0
+    while opener := _THINK_OPEN.search(content, pos):
+        parts.append(content[pos : opener.start()])
+        closer = _THINK_CLOSE.search(content, opener.end())
+        if closer is None:
+            return "".join(parts)
+        pos = closer.end()
+    parts.append(content[pos:])
+    return "".join(parts)
+
+
+def _short_tool_calls(content: str) -> str:
+    """Replace native tool calls (``@name(call_id): {...}``) with a short form.
+
+    A preview reader cannot use ``← @save(call_3332767284901225715): {"path"...``;
+    ``save: fib.py`` (the tool name and its first string argument) says the
+    same thing. Text around the calls is kept.
+    """
+    if "@" not in content:
+        return content
+    from ..tools.base import _codeblock_char_ranges, find_json_end, toolcall_re
+
+    # The helper knows backtick fences only. Rewriting ~ as ` (and blanking the real
+    # backticks) keeps every offset and makes it find the tilde fences.
+    fences = sorted(
+        _codeblock_char_ranges(content)
+        + _codeblock_char_ranges(content.replace("`", " ").replace("~", "`"))
+    )
+    parts: list[str] = []
+    pos = 0
+    while match := toolcall_re.search(content, pos):
+        # A call inside a fenced block is an example, not a call: leave it alone.
+        block_end = next((e for s, e in fences if s <= match.start() < e), None)
+        if block_end is not None:
+            parts.append(content[pos:block_end])
+            pos = block_end
+            continue
+        parts.append(content[pos : match.start()])
+        json_start = match.start(3)
+        json_end = find_json_end(content, json_start)
+        args: Any = None
+        # Not just JSONDecodeError: deeply nested text raises RecursionError and a
+        # 4300+ digit number raises a plain ValueError; neither may fail the listing.
+        with suppress(ValueError, RecursionError):
+            args = json.loads(content[json_start:json_end])
+        short = match.group(1)
+        if isinstance(args, dict):
+            first = next(
+                (v for v in args.values() if isinstance(v, str) and v.strip()), None
+            )
+            if first:
+                short += ": " + first.strip().splitlines()[0]
+        parts.append(f" {short} ")
+        if json_end is None:  # unterminated call (interrupted reply): drop the rest
+            pos = len(content)
+            break
+        pos = json_end
+    parts.append(content[pos:])
+    return "".join(parts)
+
+
 def _parse_preview(last_msg_line: bytes) -> tuple[str | None, str | None]:
     """Parse a JSONL line into (role, preview) for display."""
     try:
@@ -136,15 +228,7 @@ def _parse_preview(last_msg_line: bytes) -> tuple[str | None, str | None]:
         if role in ("user", "assistant"):
             content = msg.get("content", "")
             if content:
-                # Strip <think>/<thinking> tags and their content
-                content = re.sub(
-                    r"<think(?:ing)?>[\s\S]*?</think(?:ing)?>",
-                    "",
-                    content,
-                )
-                # Also strip unclosed opening tags and any trailing content
-                content = re.sub(r"<think(?:ing)?>[\s\S]*$", "", content)
-                content = content.strip()
+                content = _short_tool_calls(_strip_think_blocks(content)).strip()
             if content:
                 # Collapse whitespace first, then truncate to 100 chars
                 collapsed = " ".join(content.split())
@@ -161,18 +245,24 @@ def _parse_preview(last_msg_line: bytes) -> tuple[str | None, str | None]:
 _TAIL_BYTES = 8192
 
 
-@functools.lru_cache(maxsize=256)
-def _count_messages(path: str, mtime: float) -> int:
+# A listing scans every large log in order: if the cache cannot hold the working
+# set, each pass evicts entries before reusing them. Keep room for thousands of
+# conversations while bounding memory (only file keys and integer counts).
+@functools.lru_cache(maxsize=8192)
+def _count_messages(path: str, mtime_ns: int, size: int, inode: int) -> int:
     """Count non-empty lines in a conversation JSONL file.
 
-    Cached by (path, mtime) — when the file changes (mtime updates), the
-    cache key changes and the next call re-scans. mtime is passed as the
-    cache key component; its value is not used in the counting logic.
+    Cached by (path, mtime_ns, size, inode), so the key changes even when a
+    write lands in the same filesystem timestamp tick as the previous one:
+    appends grow the size, and rewrites (undo, edit, fork) replace the file
+    through a temporary file, which gives it a new inode. The key components
+    are not used in counting.
 
     Args:
         path: The conversation.jsonl file path.
-        mtime: File modification time — used as part of the cache key to
-            auto-invalidate when the conversation is appended to.
+        mtime_ns: File modification time (ns), part of the cache key.
+        size: File size in bytes, part of the cache key.
+        inode: File inode, part of the cache key.
 
     Returns:
         Number of non-empty JSONL lines.
@@ -185,22 +275,74 @@ def _count_messages(path: str, mtime: float) -> int:
     return count
 
 
+def _is_candidate_line(line: bytes) -> bool:
+    """Cheap pre-filter for a user/assistant message line (see _parse_preview)."""
+    return bool(line.strip()) and (b'"user"' in line or b'"assistant"' in line)
+
+
+def _read_tail_lines(f: BinaryIO, file_size: int) -> Generator[bytes, None, None]:
+    """Yield tail lines newest first, reading each fixed-size chunk once.
+
+    The caller stops once it has both a preview candidate and a model.
+    Keep fragments of only the unfinished line, joining once when its start
+    is reached. Completed tool/system lines can be consumed and discarded
+    immediately instead of retaining and rereading an expanding tail window.
+    """
+    position = file_size
+    fragments: list[bytes] = []
+    while position > 0:
+        size = min(position, _TAIL_BYTES)
+        position -= size
+        f.seek(position)
+        parts = f.read(size).split(b"\n")
+        # The rightmost part continues the line from the previous chunk.
+        fragments.append(parts.pop())
+        if parts:
+            line = b"".join(reversed(fragments))
+            fragments.clear()
+            yield line
+            # All interior lines are complete; the leftmost may be partial.
+            for line in reversed(parts[1:]):
+                yield line
+            fragments.append(parts[0])
+        if position == 0:
+            yield b"".join(reversed(fragments))
+
+
+def _row_metadata(line: bytes) -> dict[str, Any] | None:
+    """Return a row's ``metadata`` object, or None when the row is unusable.
+
+    Readers must skip a corrupt row instead of failing the whole scan, so a
+    line that is not a JSON object — or whose ``metadata`` is not one — yields
+    None rather than raising on the first ``.get``.
+    """
+    try:
+        row = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(row, dict):
+        return None
+    metadata = row.get("metadata")
+    return metadata if isinstance(metadata, dict) else None
+
+
 def _fast_scan_tail(
     conv_fn: Path, file_size: int
 ) -> tuple[int, str | None, bytes | None]:
     """Read only the tail of a JSONL file to extract preview and model.
 
-    For the message count, uses an LRU cache keyed by (path, mtime) to
-    avoid re-scanning the full file when listing conversations. When the
-    file's mtime changes (new messages appended), the cache auto-invalidates
-    on the next miss. Small files (<= _TAIL_BYTES) skip the cache since the
+    For the message count, uses an LRU cache keyed by (path, mtime_ns, size,
+    inode) to avoid re-scanning the full file when listing conversations. When
+    the file changes (appended to or replaced), the cache auto-invalidates on
+    the next miss. Small files (<= _TAIL_BYTES) skip the cache since the
     full scan is already cheap.
 
     Returns (message_count, model, last_user_or_assistant_line).
     """
     # Count messages — use LRU cache when file is large enough to benefit
     if file_size > _TAIL_BYTES:
-        len_msgs = _count_messages(str(conv_fn), conv_fn.stat().st_mtime)
+        st = conv_fn.stat()
+        len_msgs = _count_messages(str(conv_fn), st.st_mtime_ns, st.st_size, st.st_ino)
     else:
         len_msgs = 0
         with open(conv_fn, "rb") as f:
@@ -212,28 +354,18 @@ def _fast_scan_tail(
     last_msg_line: bytes | None = None
     conv_model: str | None = None
     with open(conv_fn, "rb") as f:
-        if file_size > _TAIL_BYTES:
-            f.seek(file_size - _TAIL_BYTES)
-            f.readline()  # skip partial first line
-        tail_lines = f.readlines()
-
-    # Scan tail lines in reverse for last user/assistant message + model
-    for line in reversed(tail_lines):
-        line = line.strip()
-        if not line:
-            continue
-        if last_msg_line is None and (b'"user"' in line or b'"assistant"' in line):
-            last_msg_line = line
-        if conv_model is None and b'"metadata"' in line:
-            try:
-                msg = json.loads(line)
-                meta = msg.get("metadata")
+        for line in _read_tail_lines(f, file_size):
+            line = line.strip()
+            if not line:
+                continue
+            if last_msg_line is None and _is_candidate_line(line):
+                last_msg_line = line
+            if conv_model is None and b'"metadata"' in line:
+                meta = _row_metadata(line)
                 if meta and meta.get("model"):
                     conv_model = meta["model"]
-            except (json.JSONDecodeError, TypeError):
-                pass
-        if last_msg_line is not None and conv_model is not None:
-            break
+            if last_msg_line is not None and conv_model is not None:
+                break
 
     return len_msgs, conv_model, last_msg_line
 
@@ -276,16 +408,17 @@ def _full_scan(
                 last_msg_line = line
             if b'"metadata"' in line:
                 try:
-                    msg = json.loads(line)
-                    meta = msg.get("metadata")
+                    meta = _row_metadata(line)
                     if meta:
                         msg_model = meta.get("model")
                         if msg_model:
                             conv_model = msg_model
                         cost = meta.get("cost", 0) or 0
                         conv_cost += cost
-                        usage = meta.get("usage", {})
-                        src = usage or meta
+                        # A malformed ``usage`` falls back to the metadata
+                        # fields themselves, like an absent one.
+                        usage = meta.get("usage")
+                        src = usage if isinstance(usage, dict) and usage else meta
                         cache_read = src.get("cache_read_tokens", 0) or 0
                         in_tok = (
                             (src.get("input_tokens", 0) or 0)
@@ -311,7 +444,9 @@ def _full_scan(
                         mu["input_tokens"] += in_tok
                         mu["output_tokens"] += out_tok
                         mu["cache_read_tokens"] += cache_read
-                except (json.JSONDecodeError, TypeError):
+                except TypeError:
+                    # Wrong-typed numbers in an otherwise valid row: skip its
+                    # accounting rather than failing the scan.
                     pass
     return (
         len_msgs,
@@ -325,20 +460,80 @@ def _full_scan(
     )
 
 
-def _meta_from_file(conv_fn: Path, *, detail: bool = True) -> ConversationMeta:
-    """Build ConversationMeta from a single conversation file path.
+def _stat_key(path: Path) -> tuple[int, int, int, int] | None:
+    """Return (mtime_ns, size, inode, mode) for cache invalidation, or None if absent."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_mode)
 
-    Reads only that one file — no glob scan over other conversations.
-    Used by get_conversations() and get_conversation_meta_direct().
+
+def _workspace_link_key(conv_dir: Path) -> str | None:
+    """Return the resolved target of a linked ``workspace``, or None if not a link.
+
+    A manually linked ``<conv>/workspace`` is what ``@log`` resolves to, and
+    retargeting it changes neither config.toml nor the conversation file, so the
+    link target has to be part of the cache key.
     """
-    conv_id = conv_fn.parent.name
+    link = conv_dir / "workspace"
+    try:
+        return os.path.realpath(link) if link.is_symlink() else None
+    except (OSError, ValueError):
+        return None
+
+
+class _UncacheableMeta(Exception):
+    """Carries a result built from a failed read so lru_cache does not store it."""
+
+    def __init__(self, value: Any):
+        super().__init__()
+        self.value = value
+
+
+# Cache detail=False metadata derived from a conversation's on-disk files
+# (conversation.jsonl, config.toml, metadata.toml). Keyed on each file's
+# (mtime_ns, size, inode, mode) so appends, atomic rewrites, and chmods
+# invalidate even within a coarse filesystem mtime tick.
+# Agent project config (gptme.toml) is resolved outside this cache via
+# get_project_config's own stat-keyed cache.
+@functools.lru_cache(maxsize=8192)
+def _fast_meta_cached(
+    conv_path: str,
+    conv_key: tuple[int, int, int, int],
+    cfg_key: tuple[int, int, int, int] | None,
+    meta_key: tuple[int, int, int, int] | None,
+    workspace_key: str | None,
+) -> tuple[
+    float | None,
+    int,
+    str,
+    str,
+    Path | None,
+    str | None,
+    float,
+    int,
+    int,
+    int,
+    tuple[tuple[str, tuple[tuple[str, Any], ...]], ...],
+    str | None,
+    str | None,
+    bool,
+    str | None,
+    tuple[str, ...],
+    int | None,
+]:
+    conv_fn = Path(conv_path)
+    conv_dir = conv_fn.parent
+    conv_id = conv_dir.name
+    file_size = conv_key[1]
+    from .manager import Log  # deferred: manager pulls message/tools/rich (~80 ms)
+
     log = Log.read_jsonl(conv_fn, limit=1)
+    assert len(log) <= 1
+    first_timestamp = log[0].timestamp.timestamp() if log else None
 
-    conv_stat = conv_fn.stat()
-    file_size = conv_stat.st_size
-
-    if detail or file_size <= _TAIL_BYTES:
-        # Full scan: exact counts + cost/token aggregation
+    if file_size <= _TAIL_BYTES:
         (
             len_msgs,
             conv_model,
@@ -349,27 +544,165 @@ def _meta_from_file(conv_fn: Path, *, detail: bool = True) -> ConversationMeta:
             models_usage,
             last_msg_line,
         ) = _full_scan(conv_fn)
+        models_usage_frozen = tuple(
+            (k, tuple(v.items())) for k, v in models_usage.items()
+        )
     else:
-        # Fast scan: tail-only for preview + model, fast line count
         len_msgs, conv_model, last_msg_line = _fast_scan_tail(conv_fn, file_size)
         conv_cost = 0.0
         conv_input_tokens = 0
         conv_output_tokens = 0
         conv_cache_read_tokens = 0
-        models_usage = {}
+        models_usage_frozen = ()
 
     last_msg_role, last_msg_preview = (
         _parse_preview(last_msg_line) if last_msg_line else (None, None)
     )
 
-    assert len(log) <= 1
-    modified = conv_stat.st_mtime
-    first_timestamp = log[0].timestamp.timestamp() if log else modified
-    # Try to get display name from ChatConfig, fallback to folder name
-    chat_config = ChatConfig.from_logdir(conv_fn.parent)
-    display_name = chat_config.name or conv_id
+    try:
+        chat_config = ChatConfig.from_logdir(conv_dir, create_workspace=False)
+    except ValueError as e:
+        # One rejected config (e.g. a key from a newer gptme) must not hide
+        # every other conversation from listings.
+        logger.warning(f"Using default chat config for {conv_id}: {e}")
+        chat_config = ChatConfig(workspace=conv_dir.resolve())
+    display_name = chat_config.name or display_name_from_id(conv_id)
+    # Both readers swallow read errors and return defaults. A transient failure
+    # (e.g. a Windows sharing violation) must not be pinned under an unchanged
+    # stat key, so such results are returned without being cached.
+    # ChatConfig.from_logdir leaves _logdir unset when an existing config.toml
+    # could not be loaded.
+    read_failed = cfg_key is not None and chat_config._logdir is None
+    try:
+        user_meta = read_metadata(conv_dir, strict=True)
+    except METADATA_READ_ERRORS:
+        user_meta = ConversationMetadata()
+        read_failed = True
 
-    agent_path = chat_config.agent
+    result = (
+        first_timestamp,
+        len_msgs,
+        display_name,
+        str(chat_config.workspace),
+        chat_config.agent,
+        conv_model,
+        conv_cost,
+        conv_input_tokens,
+        conv_output_tokens,
+        conv_cache_read_tokens,
+        models_usage_frozen,
+        last_msg_role,
+        last_msg_preview,
+        user_meta.starred,
+        user_meta.description,
+        tuple(user_meta.tags),
+        user_meta.pinned_order,
+    )
+    if read_failed:
+        raise _UncacheableMeta(result)
+    return result
+
+
+def _fast_meta(
+    conv_path: str,
+    conv_key: tuple[int, int, int, int],
+    cfg_key: tuple[int, int, int, int] | None,
+    meta_key: tuple[int, int, int, int] | None,
+    workspace_key: str | None,
+) -> Any:
+    """Call _fast_meta_cached, returning uncacheable (failed-read) results uncached."""
+    try:
+        return _fast_meta_cached(conv_path, conv_key, cfg_key, meta_key, workspace_key)
+    except _UncacheableMeta as e:
+        return e.value
+
+
+def _meta_from_file(conv_fn: Path, *, detail: bool = True) -> ConversationMeta:
+    """Build ConversationMeta from a single conversation file path.
+
+    Reads only that one file — no glob scan over other conversations.
+    Used by get_conversations() and get_conversation_meta_direct().
+    """
+    conv_id = conv_fn.parent.name
+    conv_stat = conv_fn.stat()
+    modified = conv_stat.st_mtime
+
+    if not detail:
+        conv_dir = conv_fn.parent
+        conv_key = (
+            conv_stat.st_mtime_ns,
+            conv_stat.st_size,
+            conv_stat.st_ino,
+            conv_stat.st_mode,
+        )
+        (
+            first_timestamp_opt,
+            len_msgs,
+            display_name,
+            workspace,
+            agent_path,
+            conv_model,
+            conv_cost,
+            conv_input_tokens,
+            conv_output_tokens,
+            conv_cache_read_tokens,
+            models_usage_frozen,
+            last_msg_role,
+            last_msg_preview,
+            starred,
+            description,
+            tags_tuple,
+            pinned_order,
+        ) = _fast_meta(
+            str(conv_fn),
+            conv_key,
+            _stat_key(conv_dir / "config.toml"),
+            _stat_key(conv_dir / "metadata.toml"),
+            _workspace_link_key(conv_dir),
+        )
+        first_timestamp = (
+            first_timestamp_opt if first_timestamp_opt is not None else modified
+        )
+        models_usage = {k: dict(v) for k, v in models_usage_frozen}
+        tags = list(tags_tuple)
+        n_branches = 1
+    else:
+        from .manager import Log  # deferred: manager pulls message/tools/rich (~80 ms)
+
+        log = Log.read_jsonl(conv_fn, limit=1)
+        (
+            len_msgs,
+            conv_model,
+            conv_cost,
+            conv_input_tokens,
+            conv_output_tokens,
+            conv_cache_read_tokens,
+            models_usage,
+            last_msg_line,
+        ) = _full_scan(conv_fn)
+        last_msg_role, last_msg_preview = (
+            _parse_preview(last_msg_line) if last_msg_line else (None, None)
+        )
+        assert len(log) <= 1
+        first_timestamp = log[0].timestamp.timestamp() if log else modified
+        # Try to get display name from ChatConfig, fallback to folder name
+        try:
+            chat_config = ChatConfig.from_logdir(conv_fn.parent, create_workspace=False)
+        except ValueError as e:
+            # One rejected config (e.g. a key from a newer gptme) must not hide
+            # every other conversation from listings.
+            logger.warning(f"Using default chat config for {conv_id}: {e}")
+            chat_config = ChatConfig(workspace=conv_fn.parent.resolve())
+        display_name = chat_config.name or display_name_from_id(conv_id)
+        workspace = str(chat_config.workspace)
+        agent_path = chat_config.agent
+        n_branches = 1 + len(list(conv_fn.parent.glob("branches/*.jsonl")))
+        user_meta = read_metadata(conv_fn.parent)
+        starred = user_meta.starred
+        description = user_meta.description
+        tags = user_meta.tags
+        pinned_order = user_meta.pinned_order
+
     agent_project_config = (
         get_project_config(agent_path, quiet=True) if agent_path else None
     )
@@ -389,10 +722,6 @@ def _meta_from_file(conv_fn: Path, *, detail: bool = True) -> ConversationMeta:
         else None
     )
 
-    # Count branches only when doing a full detail scan — the fast-scan
-    # path (used by the list/search endpoint) skips this per-directory
-    # glob since the webui list view doesn't display branch counts.
-    n_branches = 1 + len(list(conv_fn.parent.glob("branches/*.jsonl"))) if detail else 1
     return ConversationMeta(
         id=conv_id,
         name=display_name,
@@ -401,7 +730,7 @@ def _meta_from_file(conv_fn: Path, *, detail: bool = True) -> ConversationMeta:
         modified=modified,
         messages=len_msgs,
         branches=n_branches,
-        workspace=str(chat_config.workspace),
+        workspace=workspace,
         agent_name=agent_name,
         agent_path=str(agent_path) if agent_path else None,
         agent_avatar=agent_avatar,
@@ -414,7 +743,33 @@ def _meta_from_file(conv_fn: Path, *, detail: bool = True) -> ConversationMeta:
         models_usage=models_usage,
         last_message_role=last_msg_role,
         last_message_preview=last_msg_preview,
+        starred=starred,
+        description=description,
+        tags=tags,
+        pinned_order=pinned_order,
     )
+
+
+def _conversation_dir(logs_dir: PurePath, conv_id: str) -> PurePath | None:
+    """Return ``logs_dir / conv_id`` only if it is the direct child named ``conv_id``.
+
+    Path-like ids ('x/', '../y') would resolve outside the single logs-dir
+    child they claim to name, e.g. letting /delete remove arbitrary dirs.
+    Joining also honours Windows drive prefixes ('D:x' replaces ``logs_dir``,
+    'C:x' collapses to ``logs_dir / 'x'``), so the joined result is checked
+    structurally as well.
+    """
+    from ..util.conversation_ids import is_valid_conversation_lookup
+
+    # Lookup, not naming: an existing directory may legitimately contain '..'
+    # in its name (e.g. 'draft..notes'), and the structural check below is what
+    # keeps the join inside logs_dir.
+    if not is_valid_conversation_lookup(conv_id):
+        return None
+    conv_dir = logs_dir / conv_id
+    if conv_dir.parent != logs_dir or conv_dir.name != conv_id:
+        return None
+    return conv_dir
 
 
 def get_conversation_meta_direct(
@@ -429,14 +784,48 @@ def get_conversation_meta_direct(
     access instead of O(N_conversations) — suitable for partial cache updates
     where only one conversation changed.
 
-    Returns None when the conversation directory or JSONL file does not exist.
+    Returns None when the conversation directory or JSONL file does not exist,
+    or when ``conv_id`` is not a valid conversation id.
     """
+    from ..util.conversation_ids import is_valid_conversation_lookup
+
+    # Reject ids that cannot name a direct child before get_logs_dir(), which
+    # may create directories (and raise) as a side effect; _conversation_dir()
+    # still checks the join structurally. Naming rules are deliberately not
+    # applied here: the TUI can create 'draft..notes', and a lookup must still
+    # find the conversation it created.
+    if not is_valid_conversation_lookup(conv_id):
+        return None
     if logs_dir is None:
         logs_dir = get_logs_dir()
-    conv_fn = logs_dir / conv_id / "conversation.jsonl"
+    conv_dir = _conversation_dir(logs_dir, conv_id)
+    if conv_dir is None:
+        return None
+    conv_fn = Path(conv_dir) / "conversation.jsonl"
     if not conv_fn.exists():
         return None
     return _meta_from_file(conv_fn, detail=detail)
+
+
+def iter_visible_rows_reversed(conv_id: str) -> Generator[dict[str, Any], None, None]:
+    """Yield a conversation's visible log rows, newest first, from the log's end.
+
+    System rows are included, unlike in ``ConversationMeta.last_message_role``.
+    """
+    conv_dir = _conversation_dir(get_logs_dir(), conv_id)
+    if conv_dir is None:
+        return
+    path = Path(conv_dir) / "conversation.jsonl"
+    if not path.is_file():
+        return
+    with open(path, "rb") as f:
+        for line in _read_tail_lines(f, path.stat().st_size):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and not row.get("hide"):
+                yield row
 
 
 def get_conversations(
@@ -455,9 +844,19 @@ def get_conversations(
     """
     for conv_fn in _conversation_files():
         conv_id = conv_fn.parent.name
-        if not include_test and _is_test_conversation_id(conv_id):
+        if not include_test and is_test_conversation_id(conv_id):
             continue
-        yield _meta_from_file(conv_fn, detail=detail)
+        try:
+            meta = _meta_from_file(conv_fn, detail=detail)
+        except FileNotFoundError:
+            # Deleted by another process after the directory scan.
+            continue
+        except OSError as e:
+            # One unreadable entry (mode 000, root-owned 0600, or a directory
+            # named conversation.jsonl) must not take the whole listing down.
+            logger.warning("Skipping unreadable conversation %s: %s", conv_fn, e)
+            continue
+        yield meta
 
 
 def get_user_conversations(
@@ -533,10 +932,15 @@ def rename_conversation(conv_id: str, new_name: str) -> bool:
     # workspace symlinks, which is unwanted for legacy conversations.
     with chat_config_lock(conv_dir):
         if config_path.exists():
-            with open(config_path) as f:
-                config_data = tomlkit.load(f)
+            # Same UTF-8-first reader as ChatConfig: the platform default codec
+            # would misread the UTF-8 this function writes on a legacy locale.
+            config_data = tomlkit.loads(_read_config_text(config_path))
         else:
             config_data = tomlkit.document()
+            # Without a config the workspace is <logdir>/workspace. A config
+            # lacking the key would fall back to the logdir itself (gptme#5993).
+            config_data.add("chat", tomlkit.table())
+            config_data["chat"]["workspace"] = "@log"
 
         if "chat" not in config_data:
             config_data.add("chat", tomlkit.table())
@@ -544,10 +948,70 @@ def rename_conversation(conv_id: str, new_name: str) -> bool:
         assert isinstance(chat_section, dict)
         chat_section["name"] = new_name
 
-        with open(config_path, "w") as f:
-            tomlkit.dump(config_data, f)
+        # Keep the original bytes if the read above had to guess the codec.
+        _back_up_before_reencoding(config_path)
+        # Replace atomically (like ChatConfig.save): a failure mid-dump must
+        # not truncate the workspace/model/agent settings already on disk.
+        # Write through a symlink to its target, and keep ownership and mode
+        # (mkstemp creates 0600).
+        target = config_path.resolve()
+        try:
+            info: os.stat_result | None = target.stat()
+        except FileNotFoundError:
+            info = None
+        fd, tmp_name = tempfile.mkstemp(
+            dir=target.parent, prefix=".config.", suffix=".toml.tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                if info is not None and os.name == "posix":
+                    staged = os.fstat(f.fileno())
+                    if (staged.st_uid, staged.st_gid) != (info.st_uid, info.st_gid):
+                        # Fail before writing private contents if ownership
+                        # cannot be retained on the replacement inode.
+                        os.fchown(f.fileno(), info.st_uid, info.st_gid)
+                tomlkit.dump(config_data, f)
+                f.flush()
+                os.fsync(f.fileno())
+            if info is not None:
+                # A new inode can inherit a directory's default ACL even though
+                # the original config has no ACL. Do not activate those grants
+                # when restoring its group mode. Propagate preservation errors
+                # rather than publish a more permissive replacement.
+                if sys.platform == "linux":
+                    try:
+                        acl = os.getxattr(target, "system.posix_acl_access")
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+                            raise
+                        acl = None
+                    if acl is not None:
+                        os.setxattr(tmp_name, "system.posix_acl_access", acl)
+                    else:
+                        try:
+                            os.removexattr(tmp_name, "system.posix_acl_access")
+                        except OSError as exc:
+                            if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+                                raise
+                os.chmod(tmp_name, stat.S_IMODE(info.st_mode))
+            os.replace(tmp_name, target)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(tmp_name)
 
     return True
+
+
+def remove_conversation_dir(conv_dir: Path) -> None:
+    """Remove a conversation directory; a symlinked one loses only the link.
+
+    ``shutil.rmtree`` refuses symlinks, and the link target may be shared
+    storage that is not ours to delete.
+    """
+    if conv_dir.is_symlink():
+        conv_dir.unlink()
+    else:
+        shutil.rmtree(conv_dir)
 
 
 def delete_conversation(conv_id: str) -> bool:
@@ -575,6 +1039,6 @@ def delete_conversation(conv_id: str) -> bool:
 
     cost_session_id = session_id_for_logdir(conv_dir)
     # Delete the entire conversation directory
-    shutil.rmtree(conv_dir)
+    remove_conversation_dir(conv_dir)
     CostTracker.end_session(cost_session_id)
     return True

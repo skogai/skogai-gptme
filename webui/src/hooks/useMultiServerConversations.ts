@@ -3,6 +3,7 @@ import { use$ } from '@legendapp/state/react';
 import { serverRegistry$ } from '@/stores/servers';
 import { getClientForServer } from '@/stores/serverClients';
 import type { ConversationSummary } from '@/types/conversation';
+import { isImplicitLocalServer } from '@/utils/localServer';
 import { useMemo } from 'react';
 
 /**
@@ -14,12 +15,18 @@ import { useMemo } from 'react';
 export function useSecondaryServerConversations() {
   const registry = use$(serverRegistry$);
 
-  // Determine which servers are secondary (connected but not the active/primary)
-  const secondaryServers = useMemo(() => {
+  // The implicit Local preset of a hosted build stays in connectedServerIds after
+  // another server becomes primary; it must not count as a server of the user's.
+  const connectedServers = useMemo(() => {
     return registry.servers.filter(
-      (s) => registry.connectedServerIds.includes(s.id) && s.id !== registry.activeServerId
+      (s) => registry.connectedServerIds.includes(s.id) && !isImplicitLocalServer(s)
     );
   }, [registry]);
+
+  // Determine which servers are secondary (connected but not the active/primary)
+  const secondaryServers = useMemo(() => {
+    return connectedServers.filter((s) => s.id !== registry.activeServerId);
+  }, [connectedServers, registry.activeServerId]);
 
   const { secondaryConversations, isAnyLoading } = useQueries({
     queries: secondaryServers.map((server) => ({
@@ -29,6 +36,19 @@ export function useSecondaryServerConversations() {
         if (!client) return [];
 
         try {
+          // connectedServerIds survives a reload but the pooled client's connected
+          // state does not, and nothing else probes secondaries on startup.
+          // Without this the list call throws "Not connected to API" and the
+          // server's conversations silently vanish until a manual reconnect.
+          // The probe stays inside the try: a throwing checkConnection must not
+          // turn into a query error, it is just another unreachable server.
+          if (!client.isConnected$.get() && !(await client.checkConnection())) {
+            console.warn(
+              `[MultiServer] "${server.name}" is unreachable; skipping its conversations`
+            );
+            return [];
+          }
+
           const result = await client.getConversationsPaginated(undefined, 50);
           return result.conversations.map((conv) => ({
             ...conv,
@@ -55,6 +75,6 @@ export function useSecondaryServerConversations() {
   return {
     secondaryConversations,
     isLoading: isAnyLoading,
-    connectedServerCount: registry.connectedServerIds.length,
+    connectedServerCount: connectedServers.length,
   };
 }

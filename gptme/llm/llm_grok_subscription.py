@@ -27,12 +27,24 @@ Endpoint: https://cli-chat-proxy.grok.com/v1 (subscription proxy, OpenAI-compati
 import json
 import logging
 import os
+import stat
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import requests
+
+from ..credentials import get_credentials_dir
+from ..util.file_write import fsync_directory, write_private_text
+from .oauth_signin import (
+    CANCEL_POLL_S,
+    CANCEL_READ_TIMEOUT_S,
+    DeferSave,
+    raise_if_cancelled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +62,7 @@ OAUTH_SCOPES = "openid profile email offline_access grok-cli:access api:access"
 GROK_PROXY_URL = "https://cli-chat-proxy.grok.com/v1"
 
 # Minimum grok CLI version accepted by the proxy; passed via x-grok-client-version header
-GROK_CLIENT_VERSION = "0.1.202"
+GROK_CLIENT_VERSION = "1.0.13"
 
 # grok CLI auth storage key format: "{issuer}::{client_id}"
 GROK_AUTH_KEY = f"{OAUTH_ISSUER}::{OAUTH_CLIENT_ID}"
@@ -63,9 +75,7 @@ def _get_grok_cli_auth_path() -> Path:
 
 def _get_token_storage_path() -> Path:
     """Get path to store gptme-managed grok subscription tokens."""
-    config_dir = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    token_dir = config_dir / "gptme" / "oauth"
-    token_dir.mkdir(parents=True, exist_ok=True)
+    token_dir = get_credentials_dir() / "oauth"
     return token_dir / "grok_subscription.json"
 
 
@@ -97,38 +107,43 @@ def _parse_expires_at(expires_at_str: str) -> float:
         return 0.0  # treat unparseable expiry as already-expired to force refresh
 
 
-def _load_grok_cli_tokens() -> SubscriptionAuth | None:
-    """Load tokens from grok CLI auth file (~/.grok/auth.json).
+def _find_grok_cli_key(data: dict) -> str | None:
+    """Return the grok CLI auth.json key holding our OAuth client's entry.
 
-    The grok CLI stores tokens as a dict keyed by "{issuer}::{client_id}".
-    Each entry has: key (access token), refresh_token, expires_at (ISO 8601).
+    Prefers the exact ``GROK_AUTH_KEY``, then falls back to any key that embeds
+    our exact client ID. We check the client ID (not the issuer URL) so we only
+    accept tokens issued for this application, never tokens from unrelated
+    OAuth clients that happen to share the same issuer domain.
 
-    Falls back to any key that contains our exact client ID, so variant issuer
-    URL formats are handled while ensuring we never use a token belonging to a
-    different OAuth client or account.
+    Loading and write-back must use the same lookup: otherwise a refresh spends
+    the refresh token from a variant key but never writes the new one back.
+    """
+    if isinstance(data.get(GROK_AUTH_KEY), dict):
+        return GROK_AUTH_KEY
+    for key, value in data.items():
+        if OAUTH_CLIENT_ID in key and isinstance(value, dict):
+            logger.debug("Using alternate grok auth key %r", key)
+            return key
+    return None
+
+
+def _load_grok_cli_tokens_with_key() -> tuple[str, SubscriptionAuth] | None:
+    """Load grok CLI tokens together with the auth.json key they came from.
+
+    The key is needed by the write-back path so a refresh only ever updates the
+    entry it was loaded from — never a newer login stored under another key.
     """
     grok_path = _get_grok_cli_auth_path()
     if not grok_path.exists():
         return None
 
     try:
-        data = json.loads(grok_path.read_text())
+        data = json.loads(grok_path.read_text(encoding="utf-8"))
 
-        # First try to find the entry for our exact OAuth client ID.
-        entry = data.get(GROK_AUTH_KEY)
+        key = _find_grok_cli_key(data)
+        entry = data.get(key) if key is not None else None
 
-        # Fall back to any key that embeds our exact client ID.
-        # We check the client ID (not the issuer URL) so we only accept tokens
-        # issued for this application, preventing use of tokens from unrelated
-        # OAuth clients that happen to share the same issuer domain.
-        if entry is None:
-            for key, value in data.items():
-                if OAUTH_CLIENT_ID in key:
-                    entry = value
-                    logger.debug("Using alternate grok auth key %r", key)
-                    break
-
-        if entry is None:
+        if key is None or entry is None:
             logger.warning(
                 "Expected grok auth key %r not found; "
                 "run 'grok login' or 'gptme auth grok-subscription' to authenticate",
@@ -140,7 +155,7 @@ def _load_grok_cli_tokens() -> SubscriptionAuth | None:
         if not access_token:
             return None
 
-        return SubscriptionAuth(
+        return key, SubscriptionAuth(
             access_token=access_token,
             refresh_token=entry.get("refresh_token"),
             expires_at=_parse_expires_at(entry.get("expires_at", "")),
@@ -150,14 +165,25 @@ def _load_grok_cli_tokens() -> SubscriptionAuth | None:
         return None
 
 
+def _load_grok_cli_tokens() -> SubscriptionAuth | None:
+    """Load tokens from grok CLI auth file (~/.grok/auth.json).
+
+    The grok CLI stores tokens as a dict keyed by "{issuer}::{client_id}".
+    Each entry has: key (access token), refresh_token, expires_at (ISO 8601).
+
+    Falls back to any key that contains our exact client ID, so variant issuer
+    URL formats are handled while ensuring we never use a token belonging to a
+    different OAuth client or account.
+    """
+    loaded = _load_grok_cli_tokens_with_key()
+    return loaded[1] if loaded is not None else None
+
+
 def _load_stored_tokens() -> SubscriptionAuth | None:
     """Load tokens stored by gptme (from a previous ``gptme auth grok-subscription``)."""
-    token_path = _get_token_storage_path()
-    if not token_path.exists():
-        return None
-
     try:
-        data = json.loads(token_path.read_text())
+        token_path = _get_token_storage_path()
+        data = json.loads(token_path.read_text(encoding="utf-8"))
         return SubscriptionAuth(
             access_token=data["access_token"],
             refresh_token=data.get("refresh_token"),
@@ -171,62 +197,112 @@ def _load_stored_tokens() -> SubscriptionAuth | None:
 def _save_tokens(auth: SubscriptionAuth) -> None:
     """Save tokens to gptme's token storage."""
     token_path = _get_token_storage_path()
+    token_path.parent.mkdir(parents=True, exist_ok=True)
     data = {
         "access_token": auth.access_token,
         "refresh_token": auth.refresh_token,
         "expires_at": auth.expires_at,
     }
-    token_path.write_text(json.dumps(data, indent=2))
-    token_path.chmod(0o600)
+    write_private_text(token_path, json.dumps(data, indent=2))
     logger.debug(f"Saved grok subscription tokens to {token_path}")
 
 
-def _update_grok_cli_tokens(auth: SubscriptionAuth) -> None:
+def _update_grok_cli_tokens(
+    auth: SubscriptionAuth,
+    *,
+    source_key: str | None = None,
+    expected_refresh_token: str | None = None,
+) -> None:
     """Write refreshed tokens back to grok CLI auth file to keep them in sync.
+
+    ``source_key`` is the auth.json key the refreshed session was loaded from.
+    When given, the write is confined to that entry and skipped if the entry no
+    longer holds ``expected_refresh_token`` — otherwise a ``grok login`` that
+    lands a fresh session while we refresh would be overwritten with our older
+    tokens. Without it we fall back to the loader's key lookup.
 
     Uses a separate .lock file as the flock target so the lock inode stays
     constant across os.replace() calls (locking auth.json directly is unsafe
     because os.replace() swaps the inode, releasing concurrent flocks).
     """
     import fcntl
+    import tempfile
 
     grok_path = _get_grok_cli_auth_path()
     if not grok_path.exists():
         return
 
     lock_path = grok_path.parent / (grok_path.name + ".lock")
-    tmp_path = grok_path.parent / f"{grok_path.name}.tmp.{os.getpid()}"
+    tmp_path: Path | None = None
     try:
-        lock_fd = open(lock_path, "a")
+        lock_fd = open(lock_path, "a", encoding="utf-8")
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             if not grok_path.exists():
                 return
-            data = json.loads(grok_path.read_text())
-            if GROK_AUTH_KEY not in data:
+            data = json.loads(grok_path.read_text(encoding="utf-8"))
+            key = source_key if source_key is not None else _find_grok_cli_key(data)
+            if key is None or key not in data:
+                return
+            entry = data[key]
+            if (
+                expected_refresh_token is not None
+                and entry.get("refresh_token") != expected_refresh_token
+            ):
+                logger.debug(
+                    "grok auth entry %r changed since load; not overwriting", key
+                )
                 return
 
             from datetime import datetime, timezone
 
             dt = datetime.fromtimestamp(auth.expires_at, tz=timezone.utc)
-            entry = data[GROK_AUTH_KEY]
             entry["key"] = auth.access_token
             entry["expires_at"] = dt.strftime("%Y-%m-%dT%H:%M:%S.%f000Z")
             if auth.refresh_token:
                 entry["refresh_token"] = auth.refresh_token
 
-            tmp_path.write_text(json.dumps(data, indent=2))
+            # Stage privately: a plain ``write_text`` creates the temp file at
+            # 0666 & ~umask (0644 under the usual 022), and ``os.replace`` then
+            # installs that inode, permanently widening ~/.grok/auth.json and
+            # exposing the live refresh token to other local users. Keep the
+            # destination's owner bits, drop any group/other read access.
+            existing_mode = stat.S_IMODE(grok_path.stat().st_mode) & 0o600
+            # ``mkstemp`` picks a fresh name on every save (0600, O_EXCL), so a
+            # temp file left by a crashed run with a reused PID cannot make
+            # this write-back fail after the old refresh token was spent.
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f"{grok_path.name}.tmp.", dir=grok_path.parent
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                stream = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream:
+                stream.write(json.dumps(data, indent=2))
+                # Flush to disk before the rename publishes it: the provider
+                # may already have spent the old refresh token, so a crash
+                # leaving an empty auth.json would force ``grok login``.
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(tmp_path, existing_mode)
             os.replace(tmp_path, grok_path)
+            # Power loss could otherwise drop the new directory entry and
+            # restore the spent refresh token (gptme/gptme#6084).
+            fsync_directory(grok_path.parent)
             logger.debug("Updated grok CLI auth file with refreshed tokens")
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             lock_fd.close()
     except Exception as e:
         logger.debug(f"Failed to update grok CLI auth file: {e}")
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 def _refresh_access_token(
@@ -267,19 +343,32 @@ def _refresh_access_token(
     return auth
 
 
-def oauth_authenticate() -> SubscriptionAuth:
+def oauth_authenticate(
+    timeout: float = 300.0,
+    on_url_ready: Callable[[str], object] | None = None,
+    cancel: threading.Event | None = None,
+    defer_save: DeferSave | None = None,
+) -> SubscriptionAuth:
     """Authenticate via xAI OAuth PKCE flow and return tokens.
 
     If valid grok CLI tokens already exist (~/.grok/auth.json), they are
     returned immediately without opening a browser.  Otherwise, the xAI
     PKCE flow opens the user's browser and waits for the OAuth callback on
     localhost:{OAUTH_CALLBACK_PORT}.
+
+    Args:
+        timeout: Maximum seconds to wait for the browser callback.
+        on_url_ready: Optional callback invoked with the auth URL before the
+            browser is opened.  Return ``False`` to skip opening a browser
+            while leaving the PKCE flow running.  Raise to abort the flow.
+        cancel: Optional event that ends the flow with ``SignInCancelled``.
+        defer_save: Optional callback that receives the function storing the
+            tokens, instead of the tokens being stored here.
     """
     import base64
     import hashlib
     import http.server
     import secrets
-    import threading
     import time
     import webbrowser
     from urllib.parse import parse_qs, urlencode, urlparse
@@ -304,6 +393,14 @@ def oauth_authenticate() -> SubscriptionAuth:
         "code_challenge_method": "S256",
     }
     auth_url = f"{OAUTH_AUTH_URL}?{urlencode(auth_params)}"
+
+    should_open_browser = True
+    if on_url_ready is not None:
+        should_open_browser = on_url_ready(auth_url) is not False
+    else:
+        from ..util.headless import is_headless
+
+        should_open_browser = not is_headless()
 
     result: dict = {}
 
@@ -337,25 +434,60 @@ def oauth_authenticate() -> SubscriptionAuth:
 
     try:
         server = http.server.HTTPServer(("127.0.0.1", OAUTH_CALLBACK_PORT), _Handler)
-        server.timeout = 120
     except OSError as e:
         raise RuntimeError(
             f"Could not start callback server on port {OAUTH_CALLBACK_PORT}: {e}"
         ) from e
 
-    logger.info("Opening browser for xAI authentication (url: %s)", auth_url)
+    if should_open_browser:
+        logger.info("Opening browser for xAI authentication (url: %s)", auth_url)
 
-    def _open() -> None:
-        time.sleep(0.5)
-        webbrowser.open(auth_url)
+        def _open() -> None:
+            time.sleep(0.5)
+            if cancel is not None and cancel.is_set():
+                return
+            if not webbrowser.open(auth_url):
+                logger.warning(
+                    "webbrowser.open() returned False for xAI OAuth; URL: %s",
+                    auth_url,
+                )
 
-    threading.Thread(target=_open, daemon=True).start()
+        threading.Thread(target=_open, daemon=True).start()
+    else:
+        if on_url_ready is not None:
+            logger.info(
+                "Headless host: skipping browser open for xAI authentication (url: %s)",
+                auth_url,
+            )
+        else:
+            from ..util.headless import headless_oauth_hint
 
-    deadline = time.time() + 300
+            print(
+                f"\n🔐 Headless host — open this URL to authenticate:\n   {auth_url}",
+                flush=True,
+            )
+            print(f"   {headless_oauth_hint(OAUTH_CALLBACK_PORT)}", flush=True)
+            print(
+                f"   Waiting for authentication callback on port {OAUTH_CALLBACK_PORT}...",
+                flush=True,
+            )
+
+    # Monotonic deadline + accepted-socket timeout: HTTPServer.timeout only
+    # bounds accept(), not a stalled client on an already-accepted connection.
+    deadline = time.monotonic() + timeout
     try:
         while "code" not in result and "error" not in result:
-            if time.time() > deadline:
-                raise TimeoutError("xAI authentication timed out after 5 minutes.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"xAI authentication timed out after {timeout:.0f} seconds."
+                )
+            raise_if_cancelled(cancel)
+            poll = max(0.05, min(30.0, remaining))
+            server.timeout = poll if cancel is None else min(poll, CANCEL_POLL_S)
+            _Handler.timeout = (
+                poll if cancel is None else min(poll, CANCEL_READ_TIMEOUT_S)
+            )
             server.handle_request()
     finally:
         server.server_close()
@@ -363,6 +495,7 @@ def oauth_authenticate() -> SubscriptionAuth:
     if "error" in result:
         raise RuntimeError(f"xAI authentication failed: {result['error']}")
 
+    raise_if_cancelled(cancel)
     token_resp = requests.post(
         OAUTH_TOKEN_URL,
         data={
@@ -391,7 +524,10 @@ def oauth_authenticate() -> SubscriptionAuth:
         refresh_token=refresh_token,
         expires_at=time.time() + expires_in,
     )
-    _save_tokens(auth)
+    if defer_save is None:
+        _save_tokens(auth)
+    else:
+        defer_save(lambda: _save_tokens(auth))
     return auth
 
 
@@ -411,7 +547,8 @@ def get_auth(timeout: float | tuple[float, float] = 30) -> SubscriptionAuth:
 
     # Gather candidates: grok CLI tokens take priority (managed by the CLI)
     sources = []
-    cli_auth = _load_grok_cli_tokens()
+    cli_loaded = _load_grok_cli_tokens_with_key()
+    cli_key, cli_auth = cli_loaded if cli_loaded is not None else (None, None)
     if cli_auth is not None:
         sources.append(("grok CLI", cli_auth, True))
 
@@ -432,7 +569,11 @@ def get_auth(timeout: float | tuple[float, float] = 30) -> SubscriptionAuth:
             try:
                 new_auth = _refresh_access_token(source_auth.refresh_token, timeout)
                 if is_cli:
-                    _update_grok_cli_tokens(new_auth)
+                    _update_grok_cli_tokens(
+                        new_auth,
+                        source_key=cli_key,
+                        expected_refresh_token=source_auth.refresh_token,
+                    )
                 _auth = new_auth
                 # Re-initialize the cached OpenAI client so it uses the new token
                 try:
@@ -478,7 +619,8 @@ def init(config: Any) -> bool:
     global _auth
 
     # Collect all token sources
-    cli_auth = _load_grok_cli_tokens()
+    cli_loaded = _load_grok_cli_tokens_with_key()
+    cli_key, cli_auth = cli_loaded if cli_loaded is not None else (None, None)
     stored_auth = _load_stored_tokens()
 
     initial_auth: SubscriptionAuth | None = None
@@ -499,7 +641,11 @@ def init(config: Any) -> bool:
                 try:
                     initial_auth = _refresh_access_token(source_auth.refresh_token)
                     if is_cli:
-                        _update_grok_cli_tokens(initial_auth)
+                        _update_grok_cli_tokens(
+                            initial_auth,
+                            source_key=cli_key,
+                            expected_refresh_token=source_auth.refresh_token,
+                        )
                     break
                 except Exception as e:
                     logger.debug(

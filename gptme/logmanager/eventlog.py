@@ -116,6 +116,17 @@ def _event_log_lock(logdir: Path) -> Iterator[None]:
 
 def _append_event_unlocked(logdir: Path, event: dict[str, Any]) -> None:
     path = _event_log_path(logdir)
+    # Guard against a damaged tail with no terminating newline: a missing
+    # newline would concatenate the next event with the malformed record,
+    # making both unparseable.
+    if path.exists():
+        size = path.stat().st_size
+        if size > 0:
+            with open(path, "rb") as fb:
+                fb.seek(size - 1)
+                if fb.read(1) != b"\n":
+                    with open(path, "ab") as fa:
+                        fa.write(b"\n")
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(event, default=str) + "\n")
 
@@ -141,7 +152,8 @@ def sync_events(logdir: Path) -> None:
     with _event_log_lock(logdir):
         path = _event_log_path(logdir)
         if path.exists():
-            with path.open("rb") as file:
+            # Windows requires a writable handle for fsync.
+            with path.open("r+b" if os.name == "nt" else "rb") as file:
                 os.fsync(file.fileno())
 
 
@@ -191,24 +203,89 @@ def compact_events(logdir: Path) -> None:
         _compact_events_unlocked(logdir)
 
 
+def _iter_event_lines(path: Path) -> Iterator[str]:
+    """Yield non-empty lines, skipping records with undecodable UTF-8 bytes.
+
+    Decoding is per line and strict: a tail truncated inside a multi-byte
+    sequence is skipped like a malformed record rather than substituted with
+    U+FFFD, which could turn damaged bytes into syntactically valid JSON that
+    ``read_events()`` would then replay as real conversation content.
+    """
+    with open(path, "rb") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                yield line.decode("utf-8")
+            except UnicodeDecodeError:
+                logger.warning("Skipping undecodable event line in %s", path)
+
+
+def _parse_event(line: str) -> dict[str, Any] | None:
+    """Parse one event line, or return *None* if it is not a usable event.
+
+    Well-formed JSON of the wrong shape (a list, a scalar, or an object without
+    an integer ``seq``) is rejected like malformed JSON: every consumer indexes
+    ``event["seq"]`` and calls ``event.get``.
+    """
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(event, dict):
+        return None
+    seq = event.get("seq")
+    if not isinstance(seq, int) or isinstance(seq, bool):
+        return None
+    if not _payload_shape_ok(event.get("type"), event.get("payload", _MISSING)):
+        return None
+    return event
+
+
+_MISSING = object()
+
+
+def _payload_shape_ok(event_type: Any, payload: Any) -> bool:
+    """Check the payload fields recovery and compaction index, per event type.
+
+    *payload* is ``_MISSING`` when the row has no ``payload`` key, which differs
+    from an explicit ``null``: consumers default a missing payload but call
+    ``.get`` on a present one.
+    """
+    if event_type == EVENT_MESSAGE_APPEND:
+        return isinstance(payload, dict) and isinstance(payload.get("message"), dict)
+    if event_type in (EVENT_CHECKPOINT, EVENT_MESSAGE_EDIT):
+        if not isinstance(payload, dict):
+            return False
+        messages = payload.get("messages")
+        return isinstance(messages, list) and all(isinstance(m, dict) for m in messages)
+    if event_type == EVENT_UNDO:
+        if payload is _MISSING:
+            return True
+        if not isinstance(payload, dict):
+            return False
+        n = payload.get("n", 1)
+        return isinstance(n, int) and not isinstance(n, bool)
+    return True
+
+
 def read_events(logdir: Path) -> list[dict[str, Any]]:
     """Read all events from the event log, oldest first.
 
-    Returns an empty list if no event log exists.
+    Returns an empty list if no event log exists.  Malformed lines and rows
+    that are not objects with an integer ``seq`` are skipped.
     """
     path = _event_log_path(logdir)
     if not path.exists():
         return []
     events: list[dict[str, Any]] = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                logger.warning("Skipping malformed event line in %s", path)
+    for line in _iter_event_lines(path):
+        event = _parse_event(line)
+        if event is None:
+            logger.warning("Skipping malformed event line in %s", path)
+            continue
+        events.append(event)
     return events
 
 
@@ -217,19 +294,23 @@ def sequence_number(logdir: Path) -> int:
     path = _event_log_path(logdir)
     if not path.exists():
         return 1
-    # Read only the last non-empty line to avoid O(n) full-file parse
+    # Read only the last decodable non-empty line to avoid O(n) full-file parse
     last_line = ""
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                last_line = line
+    for line in _iter_event_lines(path):
+        last_line = line
     if not last_line:
         return 1
-    try:
-        return json.loads(last_line)["seq"] + 1
-    except (json.JSONDecodeError, KeyError):
-        return len(read_events(logdir)) + 1
+    last_event = _parse_event(last_line)
+    if last_event is not None:
+        return last_event["seq"] + 1
+    # Last line is damaged, or a valid JSON record without an integer seq —
+    # scan the remaining valid events for the maximum seq so the next
+    # sequence is never below the checkpoint's seq (which would cause
+    # recover_messages() to discard the new event as pre-checkpoint).
+    seqs = [e["seq"] for e in read_events(logdir)]
+    if seqs:
+        return max(seqs) + 1
+    return 1
 
 
 def write_checkpoint(

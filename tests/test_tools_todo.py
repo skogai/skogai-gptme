@@ -2,15 +2,28 @@
 
 import pytest
 
-from gptme.tools.todo import TodoItem, _current_todos, _todoread, _todowrite
+from gptme.tools.todo import TodoItem, _get_todos, _todoread, _todowrite
 
 
 @pytest.fixture(autouse=True)
-def clear_todos():
-    """Clear todos before each test."""
-    _current_todos.clear()
+def clear_todos(tmp_path):
+    """Bind an isolated conversation and release its state after each test."""
+    from gptme.logmanager import LogManager
+    from gptme.tools.todo import clear_todo_state
+
+    manager = LogManager(logdir=tmp_path / "conversation", lock=False)
     yield
-    _current_todos.clear()
+    list(clear_todo_state(manager))
+
+
+def replay_todos(messages):
+    from gptme.logmanager import LogManager
+
+    manager = LogManager.get_current_log()
+    assert manager is not None
+    from gptme.tools.todo import replay_todo_on_session_start
+
+    return replay_todo_on_session_start(manager.logdir, None, messages)
 
 
 def test_todo_item():
@@ -46,21 +59,43 @@ def test_todowrite_add():
     # Add a todo
     result = _todowrite("add", "Test", "todo")
     assert "Added todo 1: Test todo" in result
-    assert "1" in _current_todos
-    assert _current_todos["1"]["text"] == "Test todo"
-    assert _current_todos["1"]["state"] == "pending"
+    assert "1" in _get_todos()
+    assert _get_todos()["1"]["text"] == "Test todo"
+    assert _get_todos()["1"]["state"] == "pending"
 
     # Add another todo
     result = _todowrite("add", "Second", "task")
     assert "Added todo 2: Second task" in result
-    assert "2" in _current_todos
+    assert "2" in _get_todos()
 
 
 def test_todowrite_add_with_quotes():
-    """Test adding todos with quoted text."""
-    result = _todowrite("add", '"Complete the project"')
-    assert "Added todo 1: Complete the project" in result
-    assert _current_todos["1"]["text"] == "Complete the project"
+    """Syntax quotes are removed once, by tokenization in the real handler."""
+    from gptme.tools.todo import execute_todo
+
+    list(execute_todo('add "Complete the project"', ["write"], None))
+    assert _get_todos()["1"]["text"] == "Complete the project"
+
+
+def test_todowrite_add_keeps_literal_boundary_quotes():
+    """Quote characters that are data (not syntax) are stored verbatim."""
+    from gptme.tools.todo import execute_todo
+
+    list(execute_todo('add "check users\'"', ["write"], None))
+    list(execute_todo("add 'say \"quoted label\"'", ["write"], None))
+    list(execute_todo('add "check user\'s account"', ["write"], None))
+    todos = _get_todos()
+    assert todos["1"]["text"] == "check users'"
+    assert todos["2"]["text"] == 'say "quoted label"'
+    assert todos["3"]["text"] == "check user's account"
+
+
+def test_todowrite_update_text_keeps_literal_boundary_quotes():
+    from gptme.tools.todo import execute_todo
+
+    list(execute_todo("add original", ["write"], None))
+    list(execute_todo('update 1 "check users\'"', ["write"], None))
+    assert _get_todos()["1"]["text"] == "check users'"
 
 
 def test_todowrite_update_state():
@@ -71,12 +106,12 @@ def test_todowrite_update_state():
     # Update state to in_progress
     result = _todowrite("update", "1", "in_progress")
     assert "Updated todo 1 state to: in_progress" in result
-    assert _current_todos["1"]["state"] == "in_progress"
+    assert _get_todos()["1"]["state"] == "in_progress"
 
     # Update state to completed
     result = _todowrite("update", "1", "completed")
     assert "Updated todo 1 state to: completed" in result
-    assert _current_todos["1"]["state"] == "completed"
+    assert _get_todos()["1"]["state"] == "completed"
 
 
 def test_todowrite_update_paused():
@@ -86,7 +121,7 @@ def test_todowrite_update_paused():
     # Update state to paused
     result = _todowrite("update", "1", "paused")
     assert "Updated todo 1 state to: paused" in result
-    assert _current_todos["1"]["state"] == "paused"
+    assert _get_todos()["1"]["state"] == "paused"
 
     # Verify paused shows correct emoji in list
     result = _todoread()
@@ -108,7 +143,7 @@ def test_todowrite_update_text():
     # Update text
     result = _todowrite("update", "1", "New", "text")
     assert "Updated todo 1 text to: New text" in result
-    assert _current_todos["1"]["text"] == "New text"
+    assert _get_todos()["1"]["text"] == "New text"
 
 
 def test_todowrite_remove():
@@ -120,8 +155,8 @@ def test_todowrite_remove():
     # Remove first todo
     result = _todowrite("remove", "1")
     assert "Removed todo 1: First todo" in result
-    assert "1" not in _current_todos
-    assert "2" in _current_todos
+    assert "1" not in _get_todos()
+    assert "2" in _get_todos()
 
 
 def test_todowrite_clear_all():
@@ -133,7 +168,7 @@ def test_todowrite_clear_all():
     # Clear all
     result = _todowrite("clear")
     assert "Cleared 2 todos" in result
-    assert len(_current_todos) == 0
+    assert len(_get_todos()) == 0
 
 
 def test_todowrite_clear_completed():
@@ -150,9 +185,9 @@ def test_todowrite_clear_completed():
     # Clear completed
     result = _todowrite("clear", "completed")
     assert "Cleared 1 completed todos" in result
-    assert "1" not in _current_todos
-    assert "2" in _current_todos
-    assert "3" in _current_todos
+    assert "1" not in _get_todos()
+    assert "2" in _get_todos()
+    assert "3" in _get_todos()
 
 
 def test_todoread_with_todos():
@@ -210,27 +245,27 @@ def test_todo_id_generation():
     """Test that todo IDs are generated correctly."""
     # Add todos and check IDs
     _todowrite("add", "First")
-    assert "1" in _current_todos
+    assert "1" in _get_todos()
 
     _todowrite("add", "Second")
-    assert "2" in _current_todos
+    assert "2" in _get_todos()
 
     # Remove middle todo
     _todowrite("remove", "1")
 
     # Next todo should get next available ID
     _todowrite("add", "Third")
-    assert "3" in _current_todos
+    assert "3" in _get_todos()
 
 
 def test_conversation_scoped_storage():
     """Test that todos are stored in conversation scope."""
     # Add a todo
     _todowrite("add", "Test", "todo")
-    assert len(_current_todos) == 1
+    assert len(_get_todos()) == 1
 
     # Clear the global storage (simulating new conversation)
-    _current_todos.clear()
+    _get_todos().clear()
 
     # Should be empty
     result = _todoread()
@@ -270,13 +305,13 @@ def test_execute_todo_write():
     assert "Added todo 2" in msgs[0].content
 
     # Verify todos were added
-    assert "1" in _current_todos
-    assert "2" in _current_todos
+    assert "1" in _get_todos()
+    assert "2" in _get_todos()
 
     # Test write with update
     msgs = list(execute_todo("update 1 in_progress", ["write"], None))
     assert "Updated todo 1 state to: in_progress" in msgs[0].content
-    assert _current_todos["1"]["state"] == "in_progress"
+    assert _get_todos()["1"]["state"] == "in_progress"
 
 
 def test_execute_todo_default_read():
@@ -317,3 +352,191 @@ def test_todo_helper_for_replay():
 
     result = _todo("clear")
     assert "Cleared" in result
+
+
+@pytest.fixture
+def xml_format():
+    from gptme.tools.base import get_tool_format, set_tool_format
+
+    prev = get_tool_format()
+    set_tool_format("xml")
+    yield
+    set_tool_format(prev)
+
+
+def test_replay_ignores_system_prompt_examples(xml_format):
+    """Tool examples rendered in the (xml) system prompt must not restore phantom todos.
+
+    Build the example with the real ToolUse XML serializer so the test pins the
+    exact format the code parses: if system-message filtering were removed, the
+    example would parse as a genuine todo write and this assertion would fail.
+    """
+    from gptme.message import Message
+    from gptme.tools.base import ToolUse
+
+    example = ToolUse(
+        "todo", ["write"], 'add "Implement core functionality"'
+    ).to_output("xml")
+    msgs = [Message("system", example), Message("user", "hi")]
+    assert list(replay_todos(msgs)) == []
+    assert not _get_todos()
+
+
+def test_replay_restores_assistant_todos(xml_format):
+    from gptme.message import Message
+
+    call = '<tool-use>\n<todo args="write">\nadd "Real task"\n</todo>\n</tool-use>'
+    out = list(replay_todos([Message("user", "hi"), Message("assistant", call)]))
+    assert out and "Restored todo state" in out[0].content
+    assert _get_todos()["1"]["text"] == "Real task"
+
+
+def _execute(code=None, args=None, kwargs=None):
+    """Run execute_todo and return the message contents."""
+    from gptme.tools.todo import execute_todo
+
+    return [msg.content for msg in execute_todo(code, args, kwargs)]
+
+
+def test_execute_todo_command_kwarg_add():
+    """Native tool calls pass the whole command as a single 'command' kwarg."""
+    result = _execute(kwargs={"command": 'write add "Implement core functionality"'})
+    assert result == ["Added todo 1: Implement core functionality"]
+    assert _get_todos()["1"]["text"] == "Implement core functionality"
+
+
+def test_execute_todo_command_kwarg_read():
+    """A 'read' command lists the todos instead of silently doing nothing."""
+    _todowrite("add", "Existing", "task")
+    result = _execute(kwargs={"command": "read"})
+    assert "Existing" in result[0]
+
+
+def test_execute_todo_command_kwarg_multiple_operations():
+    """Multiple write operations can be separated by newlines."""
+    result = _execute(kwargs={"command": 'write\nadd "First"\nadd "Second"'})
+    assert result == ["Added todo 1: First\nAdded todo 2: Second"]
+    assert _get_todos()["1"]["text"] == "First"
+    assert _get_todos()["2"]["text"] == "Second"
+
+
+def test_execute_todo_command_kwarg_write_operation_without_subcommand():
+    """A write operation sent without the 'write' subcommand still works."""
+    result = _execute(kwargs={"command": 'add "Bare operation"'})
+    assert result == ["Added todo 1: Bare operation"]
+
+
+def test_execute_todo_markdown_block_without_subcommand_writes():
+    """A ```todo block holding write operations adds them instead of reading."""
+    result = _execute(code='add "write report"\nadd "open PR"', args=[])
+    assert result == ["Added todo 1: write report\nAdded todo 2: open PR"]
+
+
+@pytest.mark.parametrize(
+    ("body", "restored"),
+    [('add "write report"\nadd "open PR"', ["write report", "open PR"]), ("read", [])],
+)
+def test_replay_matches_a_markdown_block_without_subcommand(body, restored):
+    """Resuming a conversation restores what the bare ```todo block did."""
+    from gptme.message import Message
+
+    call = Message("assistant", f"```todo\n{body}\n```")
+    list(replay_todos([Message("user", "hi"), call]))
+    assert [todo["text"] for todo in _get_todos().values()] == restored
+
+
+def test_execute_todo_positional_args_still_work():
+    """Markdown-style calls set args positionally and keep working."""
+    result = _execute(code='add "Legacy call"', args=["write"])
+    assert result == ["Added todo 1: Legacy call"]
+
+
+def test_execute_todo_no_args_reads():
+    """Without a subcommand the list is read (not silently written)."""
+    result = _execute()
+    assert "📝 Todo list is empty" in result[0]
+    assert not _get_todos()
+
+
+@pytest.fixture
+def native_tool_format():
+    """Use the native ("tool") format, where calls carry a JSON argument object."""
+    from gptme.tools.base import get_tool_format, set_tool_format
+
+    prev = get_tool_format()
+    set_tool_format("tool")
+    yield
+    set_tool_format(prev)
+
+
+def test_replay_restores_native_todo_writes(native_tool_format):
+    """Native tool calls carry the command in a kwarg; they must replay too."""
+    from gptme.message import Message
+
+    call = '@todo(call_1): {"command": "write add \\"Native task\\""}'
+    out = list(replay_todos([Message("user", "hi"), Message("assistant", call)]))
+    assert out and "Restored todo state" in out[0].content
+    assert _get_todos()["1"]["text"] == "Native task"
+
+
+def test_replay_restores_native_bare_write_operation(native_tool_format):
+    """A native write operation without the 'write' subcommand replays too."""
+    from gptme.message import Message
+
+    call = '@todo(call_1): {"command": "add \\"Bare task\\""}'
+    out = list(replay_todos([Message("user", "hi"), Message("assistant", call)]))
+    assert out and "Restored todo state" in out[0].content
+    assert _get_todos()["1"]["text"] == "Bare task"
+
+
+def test_replay_skips_malformed_native_call(native_tool_format):
+    """A malformed native call is skipped, not fatal to the replay."""
+    from gptme.message import Message
+
+    bad = '@todo(call_1): {"command": null}'
+    good = '@todo(call_2): {"command": "write add \\"Survived\\""}'
+    out = list(
+        replay_todos(
+            [
+                Message("user", "hi"),
+                Message("assistant", bad),
+                Message("assistant", good),
+            ],
+        )
+    )
+    assert out and "Restored todo state" in out[0].content
+    assert _get_todos()["1"]["text"] == "Survived"
+
+
+def test_replay_tool_does_not_raise_for_other_tools(tmp_path):
+    """Replaying a tool whose module differs from its name must not raise."""
+    from gptme.commands.export import _replay_tool
+    from gptme.logmanager import Log
+    from gptme.message import Message
+
+    log = Log(
+        messages=[
+            Message("user", "hi"),
+            Message("assistant", '@append(call_1): {"path": "x.txt"}'),
+        ]
+    )
+    # append lives in save.py; the replay must not blow up on the import.
+    _replay_tool(log, "append")
+
+
+def test_replay_tool_ignores_system_prompt_examples(capsys):
+    """/replay todo must not restore the tool examples shipped in the system prompt (#5179)."""
+    from gptme.commands.export import _replay_tool
+    from gptme.logmanager import Log
+    from gptme.message import Message
+    from gptme.tools import init_tools
+
+    init_tools(["todo"])
+    example = Message("system", '```todo write\nadd "Set up project structure"\n```')
+    _replay_tool(Log(messages=[example, Message("user", "hi")]), "todo")
+    assert _get_todos() == {}
+    assert "No 'todo' operations found" in capsys.readouterr().out
+
+    real = Message("assistant", '```todo write\nadd "Real task"\n```')
+    _replay_tool(Log(messages=[example, Message("user", "hi"), real]), "todo")
+    assert [t["text"] for t in _get_todos().values()] == ["Real task"]

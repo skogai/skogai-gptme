@@ -10,7 +10,7 @@ from gptme.lessons.auto_include import (
     _get_token_budget,
     auto_include_lessons,
 )
-from gptme.lessons.index import LessonIndex, clear_cache
+from gptme.lessons.index import LessonIndex, active_matches, clear_cache
 from gptme.lessons.parser import Lesson, LessonMetadata
 from gptme.message import Message
 
@@ -251,6 +251,31 @@ Execute Python code interactively.
     assert "Execute Python code interactively." in lesson_msg.content
 
 
+def test_auto_include_skips_slash_invoked_skill(tmp_path: Path, monkeypatch):
+    """A /skill:<name> prompt carries the body already; its header must not re-match it."""
+    skill_dir = tmp_path / "skills" / "python-repl"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: python-repl\ndescription: Use the python-repl\n---\n\n"
+        "# Python REPL Skill\n\nUse the python-repl for computations.\n"
+    )
+    monkeypatch.setattr(
+        LessonIndex, "_default_dirs", staticmethod(lambda: [tmp_path / "skills"])
+    )
+    clear_cache()
+    from gptme.lessons.skill_commands import build_skill_prompt
+
+    index = LessonIndex()
+    (skill,) = index.lessons
+    prompt = build_skill_prompt(skill, index, "", [])
+    invoked = Message("user", prompt, metadata={"skill_invocation_id": "inv-1"})
+    typed = Message("user", prompt)
+
+    assert len(auto_include_lessons([Message("system", "S"), invoked])) == 2
+    # Without invocation metadata the same text is ordinary user prose.
+    assert len(auto_include_lessons([Message("system", "S"), typed])) == 3
+
+
 # --- Randomized lesson dropout (causal LOO measurement) ---
 
 from gptme.lessons.auto_include import (
@@ -428,7 +453,7 @@ from gptme.lessons.auto_include import (
 
 
 def _write_manifest(path: Path, content: str) -> None:
-    path.write_text(content)
+    path.write_text(content, encoding="utf-8")
 
 
 def _reset_manifest_cache(monkeypatch) -> None:
@@ -1407,3 +1432,152 @@ def test_dropout_kept_validated_core_records_override_epsilon(monkeypatch, tmp_p
         "kept validated_core must record the class-specific epsilon "
         f"(got {entry.get('effective_epsilon')!r}, global was 0.25)"
     )
+
+
+def test_dropout_loads_one_policy_snapshot_per_batch(monkeypatch, tmp_path):
+    _reset_manifest_cache(monkeypatch)
+    manifest_file = _make_manifest_file(tmp_path, exempt=["code/lesson-0"])
+    monkeypatch.setenv("LESSON_POLICY_MANIFEST_PATH", str(manifest_file))
+    monkeypatch.setenv("LESSON_DROPOUT_EPSILON", "1")
+    monkeypatch.setenv("LESSON_DROPOUT_LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("GPTME_SESSION_ID", "batch-snapshot")
+    monkeypatch.delenv("CC_SESSION_ID", raising=False)
+    matches = [
+        _MockMatch(_make_lesson(f"Lesson {i}", "body", f"lessons/code/lesson-{i}.md"))
+        for i in range(3)
+    ]
+    original = _auto_include_mod._load_policy_manifest
+    calls = []
+
+    def load_snapshot():
+        calls.append(True)
+        return original()
+
+    monkeypatch.setattr(_auto_include_mod, "_load_policy_manifest", load_snapshot)
+    _apply_lesson_dropout(matches)
+    assert len(calls) == 1
+    # A new batch must still check for content changes, even at the same path.
+    manifest_file.write_text("version: 2\nexempt: []\n")
+    _apply_lesson_dropout(matches)
+    assert len(calls) == 2
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "logs" / "batch-snapshot.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert all(entry["policy_version"] == 2 for entry in records[-1]["withheld"])
+
+
+def test_auto_include_skips_archived_manifest_backed_skill(tmp_path: Path, monkeypatch):
+    """An index.json stub without status must not inject an archived SKILL.md (#5998)."""
+    skill_dir = tmp_path / "skills" / "old-repl"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: old-repl
+description: Retired REPL helper
+status: archived
+keywords:
+  - python repl
+---
+
+# Archived REPL Skill
+
+Do not inject me.
+"""
+    )
+    (tmp_path / "skills" / "index.json").write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "skills": [
+                    {
+                        "name": "old-repl",
+                        "description": "Retired REPL helper",
+                        "path": "old-repl",
+                        "keywords": ["python repl"],
+                    }
+                ],
+            }
+        )
+    )
+    monkeypatch.setattr(
+        LessonIndex,
+        "_default_dirs",
+        staticmethod(lambda: [tmp_path / "skills"]),
+    )
+    clear_cache()
+
+    messages = [
+        Message("system", "System prompt"),
+        Message("user", "Use the python repl for a quick computation"),
+    ]
+    updated = auto_include_lessons(messages)
+
+    assert "Archived REPL Skill" not in "".join(m.content for m in updated)
+    assert len(updated) == 2
+
+
+def _write_manifest_skills(root: Path, skills: dict[str, str]) -> None:
+    """Write SKILL.md files plus a status-less index.json (name -> status)."""
+    entries = []
+    for name, status in skills.items():
+        (root / name).mkdir(parents=True)
+        (root / name / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {name}\nstatus: {status}\n"
+            f"keywords:\n  - python repl\n---\n\n# Skill {name}\n\nBody {name}.\n"
+        )
+        entries.append(
+            {
+                "name": name,
+                "description": name,
+                "path": name,
+                "keywords": ["python repl"],
+            }
+        )
+    (root / "index.json").write_text(json.dumps({"version": "1.0", "skills": entries}))
+
+
+def test_archived_stubs_take_no_slot_from_active_skills(tmp_path: Path, monkeypatch):
+    """Archived stubs are dropped before the max_lessons cut, not after (#5998)."""
+    root = tmp_path / "skills"
+    root.mkdir()
+    _write_manifest_skills(
+        root,
+        {
+            "a-old": "archived",
+            "b-old": "deprecated",
+            "c-old": "archived",
+            "z-live": "active",
+        },
+    )
+    monkeypatch.setattr(LessonIndex, "_default_dirs", staticmethod(lambda: [root]))
+    clear_cache()
+
+    messages = [
+        Message("system", "System prompt"),
+        Message("user", "Use the python repl for a quick computation"),
+    ]
+    text = "".join(m.content for m in auto_include_lessons(messages, max_lessons=1))
+
+    assert "Skill z-live" in text
+    assert "-old" not in text
+
+
+def test_active_matches_materializes_and_filters(tmp_path: Path, monkeypatch):
+    root = tmp_path / "skills"
+    root.mkdir()
+    _write_manifest_skills(root, {"old": "archived", "live": "active"})
+    monkeypatch.setattr(LessonIndex, "_default_dirs", staticmethod(lambda: [root]))
+    clear_cache()
+    index = LessonIndex()
+    from gptme.lessons.matcher import LessonMatcher, MatchContext
+
+    matches = LessonMatcher().match(index.lessons, MatchContext(message="python repl"))
+    assert {m.lesson.path.parent.name for m in matches} == {"old", "live"}
+
+    kept = active_matches(index, matches)
+
+    assert [m.lesson.path.parent.name for m in kept] == ["live"]
+    assert not kept[0].lesson.is_stub

@@ -1,11 +1,17 @@
 import {
   findOrCreateServerByUrl,
+  findServerByUrl,
   connectServer,
   getActiveServer,
   setActiveServer,
   updateServer,
+  sameOriginServer$,
+  serverRegistry$,
+  getBundledServerUrl,
 } from '@/stores/servers';
+import { clearCloudSignInStarted, takeCloudSignInStarted } from '@/utils/cloudSignIn';
 import { isViteDev } from '@/utils/viteEnv';
+import { isTauriEnvironment } from '@/utils/tauri';
 
 const DEFAULT_API_URL = 'http://127.0.0.1:5700';
 const DEFAULT_CLOUD_APP_BASE_URL = 'https://gptme.ai';
@@ -109,7 +115,7 @@ function getEnvVar(name: string): string | undefined {
 // The browser auth UI lives on gptme.ai, but the auth-code exchange POST is
 // handled by the fleet operator. For custom single-origin deployments, keep the
 // previous "same origin" behavior unless an explicit fleet base URL is set.
-function getCloudAppBaseUrl(): string {
+export function getCloudAppBaseUrl(): string {
   return trimTrailingSlash(getEnvVar('VITE_GPTME_CLOUD_BASE_URL') || DEFAULT_CLOUD_APP_BASE_URL);
 }
 
@@ -130,16 +136,56 @@ function getCloudExchangeBaseUrl(): string {
   return resolveCloudExchangeBaseUrl(getCloudAppBaseUrl(), getEnvVar('VITE_GPTME_FLEET_BASE_URL'));
 }
 
+/**
+ * True when the URL points at the managed gptme cloud — either the auth app
+ * origin (gptme.ai) or a host under the fleet operator that serves the
+ * instances (fleet.gptme.ai by default, or whatever VITE_GPTME_* configures).
+ *
+ * The setup wizard uses this to recognise a connection that already *is* the
+ * cloud server, so re-entering the cloud step does not demand a fresh sign-in
+ * while a pre-existing LAN/remote connection still does not count as cloud.
+ *
+ * Cloud instances live on subdomains of the fleet host
+ * (`https://<instance>.fleet.gptme.ai`), so an exact-host comparison would miss
+ * the connection a signed-in user actually has. Match the host itself or any
+ * subdomain of it; a lookalike host such as `fleet.gptme.ai.evil.example` is
+ * not a subdomain and stays rejected.
+ */
+export function isCloudApiBaseUrl(
+  baseUrl: string,
+  cloudAppBaseUrl: string = getCloudAppBaseUrl(),
+  fleetBaseUrl: string = getCloudExchangeBaseUrl()
+): boolean {
+  let host: string;
+  try {
+    host = new URL(baseUrl).hostname;
+  } catch {
+    return false;
+  }
+  return [cloudAppBaseUrl, fleetBaseUrl].some((base) => {
+    try {
+      const baseHost = new URL(base).hostname;
+      return host === baseHost || host.endsWith(`.${baseHost}`);
+    } catch {
+      return false;
+    }
+  });
+}
+
 export interface ConnectionConfig {
   baseUrl: string;
   authToken: string | null;
   useAuthToken: boolean;
+  /** Instance-scoped SSE token (gptme-cloud#1076); null when the server has none. */
+  sseToken?: string | null;
 }
 
 export interface AuthCodeExchangeResult {
   userToken: string;
   instanceUrl: string;
   instanceId: string;
+  /** Short-lived instance-scoped SSE token (gptme-cloud#1076). Present when INSTANCE_TOKEN_SECRET is configured server-side. */
+  sseToken?: string;
 }
 
 /**
@@ -206,18 +252,103 @@ function getExchangeUrl(): string {
   return `${getCloudExchangeBaseUrl()}/api/v1/operator/auth/exchange`;
 }
 
+/**
+ * Ask the user to trust a server named by a link. The raw decoded value may
+ * hold newlines that forge extra lines under the real host, and a non-http(s)
+ * scheme could never be a gptme server, so only a parsed http(s) URL is shown
+ * (normalized, with control characters percent-encoded or stripped).
+ */
+function confirmUnregisteredBaseUrl(baseUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  return window.confirm(
+    `This link wants to connect gptme to a server you have not added:\n\n${parsed.href}\n\nOnly continue if you trust it.`
+  )
+    ? parsed.href
+    : null;
+}
+
+/** Drop the fragment of a declined link and stay on the current server. */
+function keepCurrentServer(): ConnectionConfig {
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  const active = getActiveServer();
+  if (active) {
+    return {
+      baseUrl: active.baseUrl,
+      authToken: active.authToken,
+      useAuthToken: active.useAuthToken,
+      sseToken: active.sseToken,
+    };
+  }
+  return {
+    baseUrl: getEnvVar('VITE_GPTME_API_URL') || DEFAULT_API_URL,
+    authToken: null,
+    useAuthToken: false,
+  };
+}
+
+/**
+ * Whether an exchanged auth code would move an existing user to a server they
+ * have not added. The code only proves that somebody signed in, so ask unless
+ * this app started the sign-in. A first visit to the hosted app has no other
+ * server to be moved from and continues without a prompt.
+ */
+function authCodeNeedsConfirmation(instanceUrl: string, startedHere: boolean): boolean {
+  if (startedHere || typeof window === 'undefined' || findServerByUrl(instanceUrl)) {
+    return false;
+  }
+  return (
+    isTauriEnvironment() ||
+    Boolean(sameOriginServer$.peek() ?? getBundledServerUrl()) ||
+    serverRegistry$.peek().servers.some((server) => !server.isPreset)
+  );
+}
+
 export function getConnectionConfigFromSources(hash?: string): ConnectionConfig {
   const params = new URLSearchParams(hash || '');
 
   // Get values from fragment (legacy direct token flow)
-  const fragmentBaseUrl = params.get('baseUrl');
   const fragmentUserToken = params.get('userToken');
+  // Only a discovered API (or the existing bundled-loopback contract) makes
+  // token-only links origin-bound. Failed discovery cannot distinguish a LAN
+  // server from a custom static frontend; retain selected-server routing there.
+  const pageServer = !isTauriEnvironment() ? getBundledServerUrl() : null;
+  let fragmentBaseUrl =
+    params.get('baseUrl') || (fragmentUserToken ? (sameOriginServer$.peek() ?? pageServer) : null);
+
+  // A link naming a server the user has never added could point the UI (and any
+  // prompts typed into it) at someone else's server. Ask first; the page's own
+  // server and already-registered servers keep switching silently (#5223).
+  const explicitBaseUrl = params.get('baseUrl');
+  const needsConfirmation =
+    explicitBaseUrl &&
+    !findServerByUrl(explicitBaseUrl) &&
+    explicitBaseUrl !== sameOriginServer$.peek() &&
+    explicitBaseUrl !== pageServer &&
+    typeof window !== 'undefined';
+  const approvedBaseUrl = needsConfirmation ? confirmUnregisteredBaseUrl(explicitBaseUrl) : null;
+  if (approvedBaseUrl) {
+    // Persist exactly the parsed URL the user approved, not its raw link spelling.
+    fragmentBaseUrl = approvedBaseUrl;
+  }
+  if (needsConfirmation && !approvedBaseUrl) {
+    return keepCurrentServer();
+  }
 
   // Register fragment values as a server in the registry
   if (fragmentBaseUrl) {
+    // A link without a userToken means "no change": passing null would clear the
+    // stored token of a server that is already registered (#5223).
     const server = findOrCreateServerByUrl(fragmentBaseUrl, {
-      authToken: fragmentUserToken || null,
-      useAuthToken: Boolean(fragmentUserToken),
+      authToken: fragmentUserToken || undefined,
+      useAuthToken: fragmentUserToken ? true : undefined,
     });
     connectServer(server.id);
     setActiveServer(server.id);
@@ -302,10 +433,22 @@ export async function processConnectionFromHash(hash?: string): Promise<Connecti
       const exchangeUrl = getExchangeUrl();
       const result = await exchangeAuthCode(authCodeParams.code, exchangeUrl);
 
-      // Register the exchanged server in the registry
+      // Read after the exchange, so backing out while it runs still counts.
+      const startedHere = takeCloudSignInStarted();
+      if (
+        authCodeNeedsConfirmation(result.instanceUrl, startedHere) &&
+        !confirmUnregisteredBaseUrl(result.instanceUrl)
+      ) {
+        return keepCurrentServer();
+      }
+
+      // Register the exchanged server in the registry.
+      // sseToken (if present) is stored separately so the webui can use it for
+      // EventSource ?token= instead of the Supabase JWT (gptme-cloud#1076).
       const server = findOrCreateServerByUrl(result.instanceUrl, {
         authToken: result.userToken,
         useAuthToken: true,
+        sseToken: result.sseToken ?? null,
       });
       connectServer(server.id);
       setActiveServer(server.id);
@@ -321,8 +464,14 @@ export async function processConnectionFromHash(hash?: string): Promise<Connecti
         baseUrl: result.instanceUrl,
         authToken: result.userToken,
         useAuthToken: true,
+        // Thread the fresh sseToken through the returned config so connect() can
+        // apply it even if the registry update has not propagated to the render
+        // snapshot it reads from (same reason baseUrl/authToken are returned).
+        sseToken: result.sseToken ?? null,
       };
     } catch (error) {
+      // A code that failed counts as used, or the next one would not be asked about.
+      clearCloudSignInStarted();
       console.error(`[ConnectionConfig] Auth code exchange failed: ${describeError(error)}`, error);
       throw error;
     }

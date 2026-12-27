@@ -21,6 +21,15 @@ describe('processNestedCodeBlocks', () => {
     expect(result.langtags).toEqual(['gh', 'python']);
   });
 
+  it.each(['```', '````'])('is idempotent for nested %s fences', (marker) => {
+    const content = `${marker}markdown\n# Report\n\`\`\`python\nprint("inner")\n\`\`\`\n${marker}`;
+    const once = processNestedCodeBlocks(content);
+    // Tags describe each scan; preview reparsing uses only processedContent.
+    expect(processNestedCodeBlocks(once.processedContent).processedContent).toBe(
+      once.processedContent
+    );
+  });
+
   it('should not modify single code blocks', () => {
     const input = '```python\nprint("hello")\n```';
 
@@ -83,6 +92,13 @@ describe('processNestedCodeBlocks', () => {
     expect(lines[6]).toBe('```');
   });
 
+  it('widens the opener of a still-open block that already has a nested child', () => {
+    // A streaming (or never closed) outer block must not be closed by its child.
+    const input = '```markdown\n# Title\n```python\nprint(1)\n```\nmore';
+    const result = processNestedCodeBlocks(input);
+    expect(result.processedContent).toBe('````markdown\n# Title\n```python\nprint(1)\n```\nmore');
+  });
+
   it('handles already-widened 4-backtick fences from system prompts', () => {
     const input = '````\n> content\n```ipython\nopen_page("url")\n```\n````';
 
@@ -143,6 +159,15 @@ describe('parseMarkdownContent', () => {
     expect(result).toContain('<span class="hljs-string">&#x27;hello&#x27;</span>');
   });
 
+  it.each(['~~~', '```'])('renders hostile %s fence info as text, not active HTML', (fence) => {
+    const tag = '<img src=x onerror=alert(1)> & <svg onload=alert(2)>';
+    const result = parseMarkdownContent(`${fence}${tag}\nx\n${fence}`);
+    const container = document.createElement('div');
+    container.innerHTML = result;
+    expect(container.querySelector('summary')?.textContent).toContain(tag);
+    expect(container.querySelector('summary img, summary svg')).toBeNull();
+  });
+
   it('detects file paths in code blocks', () => {
     const input = "```src/test.py\nprint('hello')\n```";
     const result = parseMarkdownContent(input);
@@ -181,6 +206,30 @@ describe('parseMarkdownContent', () => {
     expect(result).toContain('<span class="hljs-code">```python');
     expect(result).toContain('print(&#x27;hello&#x27;)');
   });
+
+  it.each(['```', '````'])(
+    'keeps a longer nested closer inside the %s outer block',
+    (outerMarker) => {
+      const input = [
+        `${outerMarker}save test.md`,
+        '````python',
+        'x',
+        '`````',
+        'tail',
+        outerMarker,
+        'Public answer.',
+      ].join('\n');
+      const container = document.createElement('div');
+      container.innerHTML = parseMarkdownContent(input);
+
+      expect(container.querySelectorAll('details')).toHaveLength(1);
+      expect(container.querySelector('details code')?.textContent).toBe(
+        '````python\nx\n`````\ntail\n'
+      );
+      expect(container.querySelector('details')?.textContent).not.toContain('Public answer.');
+      expect(container.querySelector('p')?.textContent).toBe('Public answer.');
+    }
+  );
 
   it('handles complex message with multiple content types', () => {
     const input = `The gptme web UI offers several advantages over the CLI interface:

@@ -6,34 +6,68 @@ from optional config.runtime.toml defaults, config.toml, and config.local.toml.
 
 import codecs
 import copy
+import dataclasses
+import errno
 import locale
 import logging
 import os
-from collections.abc import MutableMapping
+import re
+import stat
+import tempfile
+import threading
+import time
+import uuid
+from collections.abc import Iterator, MutableMapping
+from contextlib import contextmanager
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import IO, TYPE_CHECKING, Any, cast
 
 import tomlkit
 from tomlkit import TOMLDocument
+from tomlkit.items import AoT, InlineTable
 
 if TYPE_CHECKING:
     from tomlkit.container import Container
-    from tomlkit.items import AoT
 
-from ..util import path_with_tilde
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+
+from .._providers import PROVIDERS
+from ..context.config import parse_context_budget as _parse_context_budget
+from ..util import path_with_tilde, resolve_path
+from ._plugins_migration import note_generated_empty_enabled
+from .mcp_flags import InvalidConfigError, _validate_mcp_server_flags
 from .models import (
+    ContextConfig,
     HooksConfig,
     LessonsConfig,
-    MCPConfig,
+    ModelConfig,
     ModelsConfig,
     PluginsConfig,
     ProviderConfig,
     ScriptHookConfig,
     SettingsConfig,
+    TuiConfig,
     UserConfig,
     UserIdentityConfig,
     UserPromptConfig,
+    _build_section,
+    _drop_malformed_env_entries,
+    _mcp_server_entry_constructs,
+    _parse_mcp_config,
+    _pop_object_section,
+    _pop_table_or_default,
+    _require_bool,
+    _require_str_list,
+    _stringify_env,
 )
 
 logger = logging.getLogger(__name__)
@@ -87,7 +121,20 @@ _encoding_unverified: set[str] = set()
 
 def _mark_encoding_unverified(path: str | Path) -> None:
     """Record that this file's text came from a codec that was guessed, not declared."""
-    _encoding_unverified.add(str(Path(path).resolve()))
+    _encoding_unverified.add(str(resolve_path(path)))
+
+
+def _group_grants_more_than_other(mode: int) -> bool:
+    """Whether preserving ``mode``'s group ownership protects any access.
+
+    A 0644 config grants its group exactly the read access 'other' already has,
+    so an ``fchown`` to a foreign gid buys nothing -- and fails for a user who
+    is not in that group, which is the common case for a config restored with
+    ``rsync -a`` or a bind mount with an unmapped gid. Only a group bit that
+    'other' lacks justifies moving the group, and only then can failing to move
+    it expose something.
+    """
+    return bool((mode & 0o070) & ~((mode & 0o007) << 3))
 
 
 def _back_up_before_reencoding(path: str | Path) -> None:
@@ -109,18 +156,40 @@ def _back_up_before_reencoding(path: str | Path) -> None:
     way through leaves no `.orig` at all. A truncated one would be as destructive
     as none while reading as success to the next call.
     """
-    resolved = str(Path(path).resolve())
+    resolved = str(resolve_path(path))
     if resolved not in _encoding_unverified:
         return
     backup = Path(f"{path}.orig")
-    if backup.exists():
+    if backup.is_file():
         # Already preserved by an earlier save; this file is safe to rewrite.
         _encoding_unverified.discard(resolved)
         return
-    staged = Path(f"{path}.orig.tmp")
+    # Per-save staging name: overlapping saves of the same legacy file must not
+    # delete each other's in-progress copy.
+    staged = Path(f"{path}.orig.{os.getpid()}.{os.urandom(4).hex()}.tmp")
     try:
-        staged.write_bytes(Path(path).read_bytes())
-        staged.replace(backup)
+        original = Path(path).read_bytes()
+        # Keep backups owner-only, including after publication. Copying mode
+        # bits onto a new inode can grant a different group or inherited ACL
+        # access to [env] secrets. Backups need not retain shared readability.
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(original)
+        try:
+            # No-clobber publish: the first completed backup wins, since every
+            # concurrent save copied the same original bytes.
+            os.link(staged, backup)
+        except FileExistsError:
+            # A concurrent save published it first. Anything else at that path
+            # (a broken symlink, a directory) holds no copy of the bytes.
+            if not backup.is_file():
+                raise
+        except OSError:
+            # Filesystem without hard links: fall back to rename unless a
+            # concurrent save has already published the backup.
+            if not backup.is_file():
+                staged.replace(backup)
+        staged.unlink(missing_ok=True)
     except OSError as e:
         staged.unlink(missing_ok=True)
         # The marker is deliberately left in place: this file still holds
@@ -168,6 +237,8 @@ def _read_config_text(path: str | Path) -> str:
     only the backup can undo it.
     """
     data = Path(path).read_bytes()
+    # Windows editors may prepend a UTF-8 BOM; tomlkit rejects it as an empty key.
+    data = data.removeprefix(b"\xef\xbb\xbf")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
@@ -198,8 +269,62 @@ def _read_config_text(path: str | Path) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def _private_temp_config_dir() -> Path:
+    """A per-user 0700 directory under the temp dir, reused across processes.
+
+    A fresh ``mkdtemp`` per start would leak one directory per process. The
+    stable name is only trusted when it is a real directory (not a symlink)
+    owned by this user and private; anything else (another user squatting the
+    name, or no ``getuid`` as on Windows) gets a private fresh directory.
+    """
+    getuid = getattr(os, "getuid", None)
+    if getuid is not None:
+        uid = getuid()
+        path = Path(tempfile.gettempdir()) / f"gptme-config-{uid}"
+        try:
+            path.mkdir(mode=0o700, exist_ok=True)
+            st = path.lstat()
+        except OSError:
+            pass
+        else:
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == uid and not st.st_mode & 0o077:
+                return path.resolve()
+    return Path(tempfile.mkdtemp(prefix="gptme-config-")).resolve()
+
+
+def _default_config_path() -> str:
+    """``$XDG_CONFIG_HOME/gptme/config.toml``, defaulting to ``~/.config``.
+
+    Honors ``XDG_CONFIG_HOME`` (on every platform, so macOS keeps its
+    documented ``~/.config/gptme`` location when it is unset), which lets a
+    process run with its own config directory, e.g. a dev server that must not
+    load the user's personal prompt files.
+    """
+    # An empty, padded or relative XDG_CONFIG_HOME is invalid per the XDG spec;
+    # using it as-is would put the user config under the current directory.
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    try:
+        base = Path(xdg).expanduser() if xdg else None
+    except RuntimeError:  # ~user that does not resolve
+        base = None
+    if base is None or not base.is_absolute():
+        try:
+            base = Path.home() / ".config"
+        except RuntimeError:
+            # No HOME and no passwd entry (e.g. an arbitrary container UID).
+            # A private temporary directory avoids CWD writes. Set
+            # XDG_CONFIG_HOME for persistent config.
+            base = _private_temp_config_dir()
+            logger.warning(
+                "No home directory; using temporary config at %s. "
+                "Set XDG_CONFIG_HOME to an absolute path for persistent config.",
+                base,
+            )
+    return str(base / "gptme" / "config.toml")
+
+
 # Define the path to the config file
-config_path = os.path.expanduser("~/.config/gptme/config.toml")
+config_path = _default_config_path()
 
 
 def _filter_known_fields(
@@ -225,26 +350,41 @@ def _strip_unknown_config_keys(path: str, keys: set[str]) -> None:
     Called after detecting unknown keys in load_user_config() so that the
     warning fires only once instead of on every future invocation.
     """
-    if not os.path.exists(path):
+    if not os.path.exists(path) or _doc_without_keys(path, keys) is None:
         return
-    doc = _load_config_doc(path)
-    changed = False
-    for key in keys:
-        if key in doc:
-            del doc[key]
-            changed = True
-    if changed:
-        try:
-            # May raise if the file's decoding was a guess and its original bytes
-            # cannot be preserved. Swallowing it is right *here* -- this write is
-            # only a cosmetic cleanup, so not doing it costs a repeated warning
-            # and nothing else -- but the reason is worth naming, because the same
-            # exception aborting a real save is deliberate.
+    try:
+        with _config_write_lock(path):
+            # Re-read under the lock so a concurrent save is not overwritten
+            # with the stale document from the unlocked check above.
+            doc = _doc_without_keys(path, keys)
+            if doc is None:
+                return
+            # May raise if the file's decoding was a guess and its original
+            # bytes cannot be preserved. Swallowing it is right *here* -- this
+            # write is only a cosmetic cleanup, so not doing it costs a repeated
+            # warning and nothing else -- but the reason is worth naming,
+            # because the same exception aborting a real save is deliberate.
             _back_up_before_reencoding(path)
-            with open(path, "w", encoding="utf-8", newline="") as f:
-                tomlkit.dump(doc, f)
-        except OSError as e:
-            logger.warning(f"Could not strip unknown config keys from {path}: {e}")
+            _write_config_doc(path, doc)
+    except OSError as e:
+        logger.warning(f"Could not strip unknown config keys from {path}: {e}")
+
+
+def _doc_without_keys(path: str, keys: set[str]) -> TOMLDocument | None:
+    """Return the config at ``path`` minus ``keys``, or None if nothing to write."""
+    doc = _load_config_doc(path)
+    if str(resolve_path(path)) in _encoding_unverified or getattr(
+        doc, "_providers_recovered", False
+    ):
+        # Cosmetic startup cleanup must not persist a guessed decoding or an
+        # in-memory provider repair. Only an explicit save may rewrite it.
+        return None
+    present = [key for key in keys if key in doc]
+    if not present:
+        return None
+    for key in present:
+        del doc[key]
+    return doc
 
 
 ABOUT_ACTIVITYWATCH = """ActivityWatch is a free and open-source automated time-tracker that helps you track how you spend your time on your devices."""
@@ -295,11 +435,13 @@ def _load_runtime_config_doc(path: str | None = None) -> TOMLDocument | None:
     """Read runtime defaults without creating, repairing, or rewriting the file."""
     runtime_path = get_user_config_runtime_path(path)
     try:
-        text = runtime_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
+        # utf-8-sig: accept a BOM, as _read_config_text does for the other layers.
+        text = runtime_path.read_text(encoding="utf-8-sig")
+    except (FileNotFoundError, NotADirectoryError):
+        # NotADirectoryError: a parent component is a file, so no runtime file exists.
         return None
     except (OSError, UnicodeError) as exc:
-        raise ValueError(
+        raise InvalidConfigError(
             f"Could not read runtime config {runtime_path}: {exc}"
         ) from exc
     try:
@@ -311,7 +453,9 @@ def _load_runtime_config_doc(path: str | None = None) -> TOMLDocument | None:
             UserPromptConfig(fragments=prompt["fragments"])
         return doc
     except (tomlkit.exceptions.TOMLKitError, ValueError) as exc:
-        raise ValueError(f"Invalid runtime config {runtime_path}: {exc}") from exc
+        raise InvalidConfigError(
+            f"Invalid runtime config {runtime_path}: {exc}"
+        ) from exc
 
 
 def _get_nested_config_value(doc: TOMLDocument, *keys: str) -> Any | None:
@@ -324,6 +468,16 @@ def _get_nested_config_value(doc: TOMLDocument, *keys: str) -> Any | None:
     return current
 
 
+def _is_effective_env_value(value: Any | None) -> bool:
+    """Whether a raw ``[env]`` value can be the source of a resolved setting.
+
+    Compound values are dropped before the merge (``_drop_malformed_config_env``),
+    so they never shadow a lower-priority layer and must not be reported as the
+    source. Empty strings do shadow (the merge keeps them), so they still count.
+    """
+    return value is not None and not isinstance(value, (dict, list))
+
+
 def get_user_config_env_source(key: str, path: str | None = None) -> str | None:
     """Return where an env-backed user setting currently comes from.
 
@@ -334,23 +488,23 @@ def get_user_config_env_source(key: str, path: str | None = None) -> str | None:
     prefixed = f"GPTME_{key}" if not key.startswith("GPTME_") else key
     bare = key.removeprefix("GPTME_") if key.startswith("GPTME_") else key
 
-    if prefixed in os.environ or bare in os.environ:
+    # Empty values are skipped by Config.get_env, so they are not the source.
+    if os.environ.get(prefixed) or os.environ.get(bare):
         return USER_CONFIG_SOURCE_ENV
 
     config_file, local_path = get_user_config_paths(path)
     if local_path.exists():
-        local_doc = tomlkit.loads(_read_config_text(local_path))
-        if _get_nested_config_value(local_doc, "env", bare) is not None:
+        local_doc = _load_config_doc(str(local_path))
+        if _is_effective_env_value(_get_nested_config_value(local_doc, "env", bare)):
             return USER_CONFIG_SOURCE_LOCAL
 
     main_doc = _load_config_doc(str(config_file))
-    if _get_nested_config_value(main_doc, "env", bare) is not None:
+    if _is_effective_env_value(_get_nested_config_value(main_doc, "env", bare)):
         return USER_CONFIG_SOURCE_MAIN
 
     runtime_doc = _load_runtime_config_doc(path)
-    if (
-        runtime_doc is not None
-        and _get_nested_config_value(runtime_doc, "env", bare) is not None
+    if runtime_doc is not None and _is_effective_env_value(
+        _get_nested_config_value(runtime_doc, "env", bare)
     ):
         return USER_CONFIG_SOURCE_RUNTIME
 
@@ -358,14 +512,14 @@ def get_user_config_env_source(key: str, path: str | None = None) -> str | None:
 
 
 def get_default_model_source(path: str | None = None) -> str | None:
-    """Return where the default model comes from.
+    """Return where the effective default model comes from.
 
     Precedence mirrors model resolution: ``[models].default`` (local, main,
     then runtime defaults) takes priority, then ``MODEL`` env var / ``[env]``.
     """
     config_file, local_path = get_user_config_paths(path)
     if local_path.exists():
-        local_doc = tomlkit.loads(_read_config_text(local_path))
+        local_doc = _load_config_doc(str(local_path))
         if _get_nested_config_value(local_doc, "models", "default") is not None:
             return USER_CONFIG_SOURCE_LOCAL
     main_doc = _load_config_doc(str(config_file))
@@ -378,6 +532,16 @@ def get_default_model_source(path: str | None = None) -> str | None:
     ):
         return USER_CONFIG_SOURCE_RUNTIME
     return get_user_config_env_source("MODEL", path)
+
+
+def get_model_source_origin(source_kind: str, path: str | None = None) -> str | None:
+    """Resolve a structural model source to its concrete user-config layer."""
+    if source_kind == "MODEL":
+        return get_user_config_env_source("MODEL", path)
+    if source_kind == "models.default":
+        source = get_default_model_source(path)
+        return source if source != USER_CONFIG_SOURCE_ENV else None
+    return None
 
 
 def get_user_config_runtime_info(path: str | None = None) -> dict[str, str | bool]:
@@ -410,17 +574,30 @@ def load_user_config(path: str | None = None) -> UserConfig:
     try:
         return _load_user_config(path, runtime_doc)
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
-        if runtime_doc is None:
+        # An InvalidConfigError already names its file; re-wrapping it would
+        # blame the runtime defaults for a broken config.toml.
+        if runtime_doc is None or isinstance(exc, InvalidConfigError):
             raise
-        raise ValueError(
+        raise InvalidConfigError(
             "Invalid merged user configuration with runtime defaults from "
             f"{get_user_config_runtime_path(path)}: {exc}"
         ) from exc
 
 
+def _serialize_user_config(config: UserConfig) -> dict[str, Any]:
+    """Serialize model overrides using their public TOML table shape."""
+    data = asdict(config)
+    if config.mcp is not None:
+        data["mcp"] = config.mcp.to_dict()
+    model_data = data["models"]
+    overrides = model_data.pop("overrides", {})
+    model_data.update(overrides)
+    return _strip_none(data)
+
+
 def _with_builtin_defaults(config: dict[str, Any]) -> dict[str, Any]:
     """Apply built-in defaults beneath the explicit runtime/main/local layers."""
-    defaults = _strip_none(asdict(default_config))
+    defaults = _serialize_user_config(default_config)
     prompt = config.get("prompt", {})
     if isinstance(prompt, dict):
         # Legacy prompt preferences must still beat built-in user defaults.
@@ -434,10 +611,80 @@ def _with_builtin_defaults(config: dict[str, Any]) -> dict[str, Any]:
     return _merge_config_data(defaults, config)
 
 
+def _provider_entry_constructs(provider: dict[str, Any]) -> bool:
+    """Return True if ``provider`` can construct a ``ProviderConfig``."""
+    try:
+        ProviderConfig(**provider)
+    except TypeError:
+        return False
+    return True
+
+
+def _parse_providers(providers_config: Any, *, strict: bool) -> list[ProviderConfig]:
+    """Parse ``[[providers]]`` entries.
+
+    ``strict=True`` is for admin-managed ``config.runtime.toml``: schema errors
+    must fail loudly so ``load_user_config`` can attribute them to the runtime
+    path. ``strict=False`` is for user/local config: a typo must not crash
+    every gptme invocation (including ``--help``).
+    """
+    if not isinstance(providers_config, list):
+        msg = f"[[providers]] should be a list, got {type(providers_config).__name__}"
+        if strict:
+            raise ValueError(msg)
+        logger.warning(msg)
+        return []
+    providers: list[ProviderConfig] = []
+    for provider in providers_config:
+        if not isinstance(provider, dict):
+            msg = f"providers entry should be a table, got {type(provider).__name__}"
+            if strict:
+                raise ValueError(msg)
+            logger.warning(f"{msg} (skipped)")
+            continue
+        try:
+            parsed = ProviderConfig(**provider)
+            if parsed.name in PROVIDERS:
+                logger.warning(
+                    f"[[providers]] entry {parsed.name!r} has the name of a built-in "
+                    "provider; the built-in takes precedence and this entry's "
+                    "base_url is not used. Use a different name for the custom provider."
+                )
+            providers.append(parsed)
+        except TypeError as e:
+            name = provider.get("name", "<unnamed>")
+            if strict:
+                raise ValueError(f"Invalid provider config {name!r}: {e}") from e
+            logger.warning(f"Skipping invalid provider config {name!r}: {e}")
+    return providers
+
+
+def _drop_malformed_config_env(config: dict, source: str | Path) -> None:
+    """Drop non-scalar ``[env]`` values from a user/local config before merging.
+
+    Dropping it only after the merge would let it replace and then delete a valid
+    lower-priority value such as ``TOOL_ALLOWLIST``, silently re-enabling default
+    tools. Runtime defaults stay strict: ``_stringify_env`` raises on them.
+    """
+    env = config.get("env")
+    if isinstance(env, dict):
+        _drop_malformed_env_entries(env, source)
+
+
 def _load_user_config(path: str | None, runtime_doc: TOMLDocument | None) -> UserConfig:
     config_file_path = path or config_path
     config_file, local_path = get_user_config_paths(config_file_path)
     main_config = _load_config_doc(path).unwrap()
+    _drop_malformed_config_env(main_config, path_with_tilde(config_file))
+    _validate_mcp_server_flags(main_config, path_with_tilde(config_file))
+    # Validate operator-managed providers before merging: a user/local overlay
+    # must not repair or hide an invalid runtime default.
+    if runtime_doc is not None:
+        runtime_raw = runtime_doc.unwrap()
+        if "providers" in runtime_raw:
+            _parse_providers(runtime_raw["providers"], strict=True)
+        if "env" in runtime_raw:
+            _stringify_env(_pop_object_section(runtime_raw, "env"))
     writable_keys = set(main_config)
     config = (
         _merge_config_data(runtime_doc.unwrap(), main_config)
@@ -448,9 +695,92 @@ def _load_user_config(path: str | None, runtime_doc: TOMLDocument | None) -> Use
     # Look for local config file in the same directory
     has_local = local_path.exists()
     if has_local:
-        local_config = tomlkit.loads(_read_config_text(local_path)).unwrap()
+        local_config = _load_config_doc(str(local_path)).unwrap()
+        _drop_malformed_config_env(local_config, path_with_tilde(local_path))
+        _validate_mcp_server_flags(local_config, path_with_tilde(local_path))
         writable_keys.update(local_config)
         config = _merge_config_data(config, local_config)
+
+    # Record which layer supplied each section. Validation below runs on the
+    # merged config, where the runtime overlay hides the user file that
+    # actually introduced a bad section; naming the layer keeps the error
+    # attributable (lowest precedence first, so local overrides main overrides
+    # runtime).
+    layers: list[tuple[str, dict[str, Any]]] = []
+    if runtime_doc is not None:
+        # Label the layer: operators need to know the operator-owned runtime
+        # defaults are at fault, not just which file path that is.
+        runtime_path = path_with_tilde(get_user_config_runtime_path(config_file_path))
+        layers.append((f"{runtime_path} (runtime defaults)", runtime_doc.unwrap()))
+    layers.append((str(path_with_tilde(config_file)), main_config))
+    if has_local:
+        layers.append((str(path_with_tilde(local_path)), local_config))
+    section_origin: dict[str, str] = {}
+    for layer_path, layer_doc in layers:
+        for section in layer_doc:
+            section_origin[str(section)] = layer_path
+
+    def _blame(section: str, *keys: str) -> str:
+        """Name the layer that supplies ``section`` (or ``section.key...``)."""
+        if keys:
+            for layer_path, layer_doc in reversed(layers):
+                node: Any = layer_doc.get(section)
+                for k in keys:
+                    node = node.get(k) if isinstance(node, dict) else None
+                if node is not None:
+                    return layer_path
+        return section_origin.get(section, str(path_with_tilde(config_file)))
+
+    def _str_list(section: str, key: str, data: dict[str, Any]) -> list[str]:
+        """Read a list-of-strings value, naming the layer that got it wrong.
+
+        Strict: a plain string would be iterated character by character.
+        """
+        try:
+            return _require_str_list(f"{section}.{key}", data.get(key, []))
+        except ValueError as exc:
+            raise InvalidConfigError(
+                f"Invalid config {_blame(section, key)}: {exc}"
+            ) from exc
+
+    def _check(value: Any, kind: str, section: str, *keys: str) -> None:
+        """Reject a wrong-typed scalar/table value, naming the layer that set it."""
+        if value is not None and not isinstance(
+            value, str if kind == "string" else dict
+        ):
+            raise InvalidConfigError(
+                f"Invalid config {_blame(section, *keys)}: {'.'.join((section, *keys))}"
+                f" must be a {kind}, got {type(value).__name__}"
+            )
+
+    def _bools(section: str, data: object, keys: tuple[str, ...]) -> None:
+        """Reject a non-boolean flag, naming the layer that set it."""
+        if not isinstance(data, dict):
+            return
+        for key in keys:
+            try:
+                _require_bool(f"{section}.{key}", data.get(key))
+            except ValueError as exc:
+                raise InvalidConfigError(
+                    f"Invalid config {_blame(section, key)}: {exc}"
+                ) from exc
+
+    def _blame_model_key(model_id: str, key: str) -> str:
+        """Name the layer that supplies ``models.<id>.<key>``.
+
+        ``_blame('models')`` only finds the topmost layer with any
+        ``[models]`` table, which can blame a file that does not define the
+        failing override at all. The merged value must originate in exactly
+        one layer, so search for the layer that sets this key.
+        """
+        for layer_path, layer_doc in reversed(layers):
+            table = layer_doc.get("models")
+            if not isinstance(table, dict):
+                continue
+            model = table.get(model_id)
+            if isinstance(model, dict) and key in model:
+                return layer_path
+        return _blame("models", model_id)
 
     if runtime_doc is not None:
         config = _with_builtin_defaults(config)
@@ -470,18 +800,32 @@ def _load_user_config(path: str | None, runtime_doc: TOMLDocument | None) -> Use
     # Note: prompt and env are optional - defaults are used if missing
 
     prompt_data = config.pop("prompt", {})
-    prompt = UserPromptConfig(
-        **_filter_known_fields(UserPromptConfig, prompt_data, "prompt")
-    )
+    if not isinstance(prompt_data, dict):
+        # A scalar ``prompt = 1`` parses as TOML but reaches
+        # ``_filter_known_fields`` as an int, where ``set(data)`` raises
+        # TypeError and crashes config loading (and onboarding). Treat it like
+        # the other section-type mismatches: warn and fall back to defaults.
+        logger.warning(f"[prompt] should be a table, got {type(prompt_data).__name__}")
+        prompt_data = {}
+    prompt_fields = _filter_known_fields(UserPromptConfig, prompt_data, "prompt")
+    prompt_fields["files"] = _str_list("prompt", "files", prompt_fields)
+    for key in ("about_user", "response_preference"):
+        _check(prompt_fields.get(key), "string", "prompt", key)
+    project_prompts = prompt_fields.get("project")
+    _check(project_prompts, "table", "prompt", "project")
+    for name, text in (project_prompts or {}).items():
+        _check(text, "string", "prompt", "project", name)
+    prompt = UserPromptConfig(**prompt_fields)
 
     # Parse [user] section (validate it's a dict in case of e.g. user = "Erik")
     user_data = config.pop("user", {})
     if not isinstance(user_data, dict):
         logger.warning(f"[user] should be a table, got {type(user_data).__name__}")
         user_data = {}
-    user_identity = UserIdentityConfig(
-        **_filter_known_fields(UserIdentityConfig, user_data, "user")
-    )
+    user_fields = _filter_known_fields(UserIdentityConfig, user_data, "user")
+    for key in ("name", "about", "response_preference", "avatar"):
+        _check(user_fields.get(key), "string", "user", key)
+    user_identity = UserIdentityConfig(**user_fields)
 
     # Backward compat: if about/response_preference not set in [user],
     # fall back to [prompt].about_user / [prompt].response_preference
@@ -492,19 +836,38 @@ def _load_user_config(path: str | None, runtime_doc: TOMLDocument | None) -> Use
     if resp_pref is None and prompt.response_preference is not None:
         resp_pref = prompt.response_preference
     if about != user_identity.about or resp_pref != user_identity.response_preference:
-        user_identity = UserIdentityConfig(
-            name=user_identity.name,
-            about=about,
-            response_preference=resp_pref,
-            avatar=user_identity.avatar,
+        user_identity = dataclasses.replace(
+            user_identity, about=about, response_preference=resp_pref
         )
 
-    env = config.pop("env", {})
-    mcp = MCPConfig.from_dict(config.pop("mcp", {}))
+    try:
+        env = _stringify_env(_pop_object_section(config, "env"))
+    except ValueError as exc:
+        raise InvalidConfigError(f"Invalid config {_blame('env')}: {exc}") from exc
 
-    # Parse custom providers
-    providers_config = config.pop("providers", [])
-    providers = [ProviderConfig(**provider) for provider in providers_config]
+    # Parse [mcp] and [[providers]]. Runtime overlays are admin-managed: if
+    # config.runtime.toml itself defines mcp/providers, those entries fail
+    # loud (load_user_config wraps with the runtime path). Other malformed
+    # user/local mcp/provider entries are skipped; activation flags are an
+    # exception: non-booleans fail loud rather than enabling a server by mistake.
+    if runtime_doc is not None:
+        runtime_raw = runtime_doc.unwrap()
+        if "mcp" in runtime_raw:
+            _parse_mcp_config(runtime_raw["mcp"], strict=True)
+        # The user-layer warn-and-default below must not hide a broken
+        # operator file: load_user_config names the runtime path on this error.
+        for section in ("hooks", "context", "plugins", "plugin", "lessons"):
+            value = runtime_raw.get(section)
+            if value is not None and not isinstance(value, dict):
+                raise ValueError(
+                    f"[{section}] should be a table, got {type(value).__name__}"
+                )
+            if section == "context" and value is not None:
+                _require_bool("context.enabled", value.get("enabled"))
+    mcp_raw = config.pop("mcp", {})
+    _bools("mcp", mcp_raw, ("enabled", "auto_start"))
+    mcp = _parse_mcp_config(mcp_raw, strict=False)
+    providers = _parse_providers(config.pop("providers", []), strict=False)
 
     settings_data = config.pop("settings", {})
     if not isinstance(settings_data, dict):
@@ -521,79 +884,134 @@ def _load_user_config(path: str | None, runtime_doc: TOMLDocument | None) -> Use
     settings = SettingsConfig(
         **{k: v for k, v in settings_data.items() if k in settings_known}
     )
-    if settings.gear is not None:
-        from ..gears import parse_gear
-
-        try:
-            settings.gear = parse_gear(settings.gear)
-        except ValueError:
-            logger.warning("[settings].gear should be an integer from 0 to 4")
-            settings.gear = None
-
-    hooks_data = config.pop("hooks", {})
-    if not isinstance(hooks_data, dict):
-        raise ValueError("hooks must be an object")
+    tui = _parse_tui_config(config.pop("tui", {}))
+    hooks_data = _pop_table_or_default(config, "hooks")
     scripts_data = hooks_data.pop("scripts", [])
     if not isinstance(scripts_data, list):
-        raise ValueError("hooks.scripts must be a list")
+        raise InvalidConfigError(
+            f"Invalid config {_blame('hooks', 'scripts')}: hooks.scripts must be a list"
+        )
     if hooks_data:
         logger.warning(
             f"Unknown keys in [hooks] config: {sorted(hooks_data)} (ignored)"
         )
     if not all(isinstance(item, dict) for item in scripts_data):
-        raise ValueError("each hooks.scripts entry must be an object")
-    hooks = HooksConfig(
-        scripts=[
-            ScriptHookConfig(
-                **_filter_known_fields(ScriptHookConfig, item, "hooks.scripts")
+        raise InvalidConfigError(
+            f"Invalid config {_blame('hooks', 'scripts')}: each hooks.scripts entry must be an object"
+        )
+    try:
+        hooks = HooksConfig()
+        for item in scripts_data:
+            item = _filter_known_fields(ScriptHookConfig, item, "hooks.scripts")
+            hooks.scripts.append(
+                _build_section("hooks.scripts", ScriptHookConfig, item)
             )
-            for item in scripts_data
-        ]
-    )
+    except ValueError as exc:
+        raise InvalidConfigError(
+            f"Invalid config {_blame('hooks', 'scripts')}: {exc}"
+        ) from exc
 
     # Parse [models] section (model-related preferences like favorites)
     models_data = config.pop("models", {})
     if not isinstance(models_data, dict):
         logger.warning(f"[models] should be a table, got {type(models_data).__name__}")
         models_data = {}
-    favorites_data = models_data.get("favorites", [])
+    favorites_data = models_data.pop("favorites", [])
     if not isinstance(favorites_data, list):
         logger.warning(
             f"[models].favorites should be a list, got {type(favorites_data).__name__}"
         )
         favorites_data = []
-    default_model = models_data.get("default")
+    default_model = models_data.pop("default", None)
     if default_model is not None and not isinstance(default_model, str):
         logger.warning("[models].default should be a string")
         default_model = None
+
+    summary_model = models_data.pop("summary", None)
+    if summary_model is not None and (
+        not isinstance(summary_model, str)
+        or "/" not in summary_model
+        or not all(summary_model.split("/", 1))
+    ):
+        logger.warning(
+            "[models].summary should be a fully qualified provider/model string"
+        )
+        summary_model = None
+
+    overrides: dict[str, ModelConfig] = {}
+    for model_id, model_data in models_data.items():
+        if not isinstance(model_data, dict):
+            logger.warning(
+                f"[models.{model_id!r}] should be a table, got "
+                f"{type(model_data).__name__}"
+            )
+            continue
+        unknown = set(model_data) - {"context_budget"}
+        if unknown:
+            logger.warning(
+                f"Unknown keys in [models.{model_id!r}]: {sorted(unknown)} (ignored)"
+            )
+        budget = model_data.get("context_budget")
+        if budget is None:
+            if not unknown:
+                logger.warning(
+                    f"[models.{model_id!r}] has no recognized overrides (ignored)"
+                )
+            continue
+        try:
+            context_budget = _parse_context_budget(
+                budget, f'models."{model_id}".context_budget'
+            )
+        except ValueError as exc:
+            raise InvalidConfigError(
+                f"Invalid config {_blame_model_key(model_id, 'context_budget')}: {exc}"
+            ) from exc
+        overrides[model_id] = ModelConfig(context_budget=context_budget)
+
     models_config = ModelsConfig(
         default=default_model,
+        summary=summary_model,
         favorites=[str(m) for m in favorites_data if isinstance(m, str)],
+        overrides=overrides,
     )
 
     # Parse lessons config
-    lessons_data = config.pop("lessons", None)
+    lessons_data = _pop_table_or_default(config, "lessons")
     lessons = (
-        LessonsConfig(dirs=lessons_data.get("dirs", []))
-        if lessons_data and isinstance(lessons_data, dict)
+        LessonsConfig(dirs=_str_list("lessons", "dirs", lessons_data))
+        if lessons_data
         else None
     )
 
-    # Parse [plugins] section (search paths + enabled allowlist)
+    context_data = config.pop("context", {})
+    if not isinstance(context_data, dict):
+        logger.warning(
+            f"[context] should be a table, got {type(context_data).__name__}"
+        )
+        context_data = {}
+    _bools("context", context_data, ("enabled",))
+    context = ContextConfig.from_dict(context_data)
+
+    # Parse [plugins] (search paths + enabled allowlist). pop() may change `layers`.
+    note_generated_empty_enabled(None, layers, has_runtime=runtime_doc is not None)
     plugins_data = config.pop("plugins", {})
     if not isinstance(plugins_data, dict):
-        raise ValueError("plugins must be an object")
+        # Strict, unlike hooks/context: defaulting drops the allowlist.
+        raise InvalidConfigError(
+            f"Invalid config {_blame('plugins')}: [plugins] should be a table, "
+            f"got {type(plugins_data).__name__}"
+        )
     plugins = PluginsConfig(
-        paths=plugins_data.get("paths", []),
-        enabled=plugins_data.get("enabled", []),
+        paths=_str_list("plugins", "paths", plugins_data),
+        # Omitted `enabled` stays None (load all); an explicit [] loads none.
+        enabled=_str_list("plugins", "enabled", {"enabled": None, **plugins_data}),
     )
 
     # Extract plugin-prefixed keys (e.g., [plugin.retrieval] -> plugin["retrieval"])
     # This allows plugins to have their own config sections without triggering warnings
-    plugin_config: dict[str, dict] = {}
-    if plugin_data := config.pop("plugin", None):
-        if isinstance(plugin_data, dict):
-            plugin_config = plugin_data
+    plugin_config = _pop_table_or_default(config, "plugin")
+    for name, section in plugin_config.items():
+        _check(section, "table", "plugin", name)
 
     unknown = set(config)
     runtime_unknown = unknown - writable_keys
@@ -622,12 +1040,29 @@ def _load_user_config(path: str | None, runtime_doc: TOMLDocument | None) -> Use
         mcp=mcp,
         providers=providers,
         lessons=lessons,
+        context=context,
         models=models_config,
         plugins=plugins,
         settings=settings,
         hooks=hooks,
+        tui=tui,
         plugin=plugin_config,
     )
+
+
+def _parse_tui_config(data: object) -> TuiConfig:
+    """Parse [tui]; invalid values warn and fall back to defaults."""
+    if not isinstance(data, dict):
+        logger.warning(f"[tui] should be a table, got {type(data).__name__}")
+        return TuiConfig()
+    known = {f.name for f in fields(TuiConfig)}
+    if unknown := set(data) - known:
+        logger.warning(f"Unknown keys in [tui] config: {sorted(unknown)} (ignored)")
+    statusline = data.get("statusline")
+    if statusline is not None and not (isinstance(statusline, str) and statusline):
+        logger.warning("[tui].statusline should be a command string (ignored)")
+        statusline = None
+    return TuiConfig(statusline=statusline)
 
 
 def _strip_none(d: dict) -> dict:
@@ -639,27 +1074,524 @@ def _strip_none(d: dict) -> dict:
     }
 
 
+def _split_outside_quotes(text: str) -> list[str]:
+    """Split provider entries at commas that fall outside quoted strings.
+
+    A URL value like ``base_url = "http://host/v1?a=1,b=2"`` must not be
+    split at the inner comma.  Walk the text, track double-quote depth
+    (TOML only uses double quotes for basic strings here), and emit a split
+    only when the comma is followed by ``word =`` outside any string or comment.
+    """
+    entries: list[str] = []
+    current: list[str] = []
+    in_string = False
+    in_comment = False
+    backslashes = 0
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if in_comment:
+            current.append(c)
+            if c == "\n":
+                in_comment = False
+        elif in_string:
+            current.append(c)
+            # Only an odd run of backslashes escapes the following quote.
+            if c == '"' and backslashes % 2 == 0:
+                in_string = False
+            backslashes = backslashes + 1 if c == "\\" else 0
+        elif c == '"':
+            in_string = True
+            current.append(c)
+        elif c == "#":
+            in_comment = True
+            current.append(c)
+        elif c == ",":
+            rest = text[i + 1 :].lstrip()
+            if re.match(r"\w+\s*=", rest):
+                entries.append("".join(current))
+                current = []
+            else:
+                current.append(c)
+        else:
+            current.append(c)
+        i += 1
+    if any(ch.strip() for ch in current):
+        entries.append("".join(current))
+    return entries
+
+
+def _repair_providers_corruption(raw: str, path: str) -> "tomlkit.TOMLDocument | None":
+    """Detect and auto-repair the ``providers = [...]`` inline-table corruption.
+
+    When gptme appended a tomlkit ``Table`` to a generated ``providers = []``
+    ``Array``, the resulting TOML was invalid (table key=value syntax inside
+    square brackets).  Detect that exact pattern and rewrite the providers block
+    as proper ``[[providers]]`` array-of-tables so the file parses again.
+
+    On success, returns the repaired ``TOMLDocument`` in memory only. Loading
+    must not overwrite a concurrent save or risk credentials during startup.
+    An explicit config save will persist the recovered document.
+    Returns ``None`` when the pattern is not recognised so
+    the caller can re-raise the original ``TOMLKitError``.
+    """
+    # Match the corrupted block: providers = [<multi-line table entries>]
+    # Valid empty arrays ("providers = []") and simple-value arrays won't match
+    # because they don't contain "key =" inside the brackets. Consume complete
+    # basic strings (including escapes) before looking for the closing bracket:
+    # a value such as "token]#suffix" is not an array boundary. Comments also
+    # consume to end-of-line, so their quotes and brackets cannot be syntax.
+    match = re.search(
+        r'^(providers\s*=\s*\[)((?:"(?:[^"\\]|\\.)*"|#[^\r\n]*|[^"\]#])*)(\])[ \t]*(?=#|\r?\n|$)',
+        raw,
+        re.DOTALL | re.MULTILINE,
+    )
+    if not match:
+        return None
+
+    # Ask TOML to determine the assignment's scope. A nested setting named
+    # providers is not the root-level provider array written by the old saver.
+    try:
+        prefix = tomlkit.loads(raw[: match.start()] + "providers = []\n")
+    except tomlkit.exceptions.TOMLKitError:
+        return None
+    if prefix.get("providers") != []:
+        return None
+
+    content = match.group(2)
+
+    # Require at least one key = "value" pair inside the brackets.
+    if not re.search(r'\w+\s*=\s*"', content):
+        return None
+
+    # Split into individual provider entries, respecting quoted strings.
+    # A base_url like "http://host/v1?a=1,b=2" must not split at the inner comma.
+    provider_texts = _split_outside_quotes(content)
+
+    aot = tomlkit.aot()
+    for ptext in provider_texts:
+        ptext = ptext.strip().strip(",").strip()
+        if not ptext:
+            continue
+        try:
+            parsed = tomlkit.loads(f"[__p__]\n{ptext}\n")
+        except tomlkit.exceptions.TOMLKitError:
+            return None  # Unrecognised structure — don't attempt a lossy repair
+        t = tomlkit.table()
+        for k, v in parsed["__p__"].items():
+            t.add(k, v)
+        aot.append(t)
+
+    if not aot:
+        return None
+
+    # Rebuild: remove the corrupted block and append the AoT at the end.
+    # Putting [[providers]] at the end avoids absorbing any root-level settings
+    # that follow the providers block into the last provider table.
+    aot_doc = tomlkit.document()
+    aot_doc.add("providers", aot)
+    replacement = tomlkit.dumps(aot_doc).strip()
+
+    pre = raw[: match.start()]
+    post = raw[match.end() :]
+    repaired = (pre + post).rstrip("\n") + "\n" + replacement + "\n"
+
+    try:
+        doc = tomlkit.loads(repaired)
+    except tomlkit.exceptions.TOMLKitError:
+        return None
+
+    # Keep this on the document, not a path registry: a later explicit save or
+    # external repair must not leave a stale cleanup prohibition for that path.
+    doc._providers_recovered = True  # type: ignore[attr-defined]
+    logger.warning(
+        "Using repaired providers in memory only for %s. "
+        "This was caused by a bug in an older version of gptme. "
+        "Save your config explicitly to persist the repair; "
+        "the original file has not been changed.",
+        path,
+    )
+    return doc
+
+
+def _is_private_config(path: Path) -> bool:
+    """``config.local.toml`` is where secrets (API keys) go, so keep it owner-only."""
+    return path.name == USER_CONFIG_SOURCE_LOCAL
+
+
+# Config locks the current thread already holds, so a nested acquisition (a
+# first-run create inside set_config_value) does not deadlock on its own flock.
+_held_config_locks = threading.local()
+
+# flock(2) errors that mean the filesystem cannot lock at all (some FUSE and
+# network mounts), not that another writer holds the lock. Saving unlocked
+# with a warning beats making every config write fail there.
+_UNSUPPORTED_LOCK_ERRNOS = frozenset(
+    {errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS}
+)
+
+
+@contextmanager
+def _config_write_lock(path: str | Path) -> Iterator[None]:
+    """Serialize read-modify-write cycles on one config file across processes.
+
+    The lock is a sidecar next to the resolved file, so every name for the same
+    config (e.g. a dotfiles symlink) shares it. Re-entrant within one thread;
+    other threads and processes wait.
+    """
+    target = resolve_path(path)
+    held: set[str] = _held_config_locks.__dict__.setdefault("paths", set())
+    if str(target) in held:
+        yield
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(f".{target.name}.lock")
+    lock_file: IO[bytes]
+    read_only_fallback = False
+    try:
+        lock_file = lock_path.open("a+b")
+    except PermissionError:
+        # A lock created by another user follows their umask, so a group-writable
+        # config can come with a lock we may only read. flock(2) needs no write
+        # access to take LOCK_EX, so fall back to a read-only descriptor instead
+        # of failing the save on the lock; msvcrt does need write access.
+        if fcntl is None:
+            raise
+        try:
+            lock_file = lock_path.open("rb")
+        except FileNotFoundError:
+            # The parent directory is not writable and there is no sidecar to
+            # read, so no lock can exist. Save unlocked rather than surfacing a
+            # FileNotFoundError that names the lock file, not the config.
+            logger.warning(
+                f"Cannot create lock file {lock_path}; using {target.name} "
+                "without cross-process serialization"
+            )
+            yield
+            return
+        read_only_fallback = True
+    locked = False
+    with lock_file:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                locked = True
+            except OSError as e:
+                # Linux emulates flock over NFS with fcntl byte-range locks,
+                # where LOCK_EX needs a descriptor opened for writing. The
+                # read-only fallback above then fails with EBADF on exactly the
+                # shared NFS home it targets. Degrade to an unlocked save with
+                # a warning instead of aborting every config write there. The
+                # same holds on either descriptor for a filesystem that does
+                # not support locking.
+                if not read_only_fallback and e.errno not in _UNSUPPORTED_LOCK_ERRNOS:
+                    raise
+                logger.warning(
+                    f"Could not take an exclusive lock on {lock_path} ({e}); "
+                    f"using {target.name} without it"
+                )
+        elif msvcrt is not None:
+            lock_file.seek(0)
+            # LK_LOCK gives up with an error after about ten seconds, unlike
+            # flock; poll the non-blocking lock so writers really wait.
+            while True:
+                try:
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as e:
+                    if e.errno not in (errno.EACCES, errno.EDEADLK):
+                        raise
+                time.sleep(0.05)
+        if locked or msvcrt is not None:
+            held.add(str(target))
+        try:
+            yield
+        finally:
+            held.discard(str(target))
+            if fcntl is not None:
+                # Nothing to release when the fallback degraded to unlocked.
+                if locked:
+                    fcntl.flock(lock_file, fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+# A ``PermissionError`` from ``os.replace`` is transient only on Windows, where
+# CPython opens files without ``FILE_SHARE_DELETE``. On POSIX ``rename`` returns
+# EPERM/EACCES deterministically (a sticky-bit directory, an immutable file), so
+# retrying there would only delay a real error and then relabel it as a lock.
+_replace_retries_transient_errors = os.name == "nt"
+
+
+def _replace_with_retry(
+    src: str | Path, dst: str | Path, *, attempts: int = 5, delay: float = 0.05
+) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying transient Windows locks.
+
+    On Windows, ``os.replace`` (``MoveFileEx``) fails with ``PermissionError``
+    while another process has the destination open -- a reader, antivirus, or
+    the search indexer. The previous in-place write succeeded in that window.
+    Retry a few times before surfacing a clear error. Elsewhere the error is
+    deterministic and is re-raised unchanged, keeping its type and ``errno`` so
+    callers that handle permission failures still recognise it.
+    """
+    for attempt in range(attempts if _replace_retries_transient_errors else 1):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            if not _replace_retries_transient_errors:
+                raise
+            if attempt == attempts - 1:
+                raise PermissionError(
+                    f"Could not replace {dst}: it remained locked by another "
+                    f"process after {attempts} attempts"
+                ) from exc
+            # Back off a little so a short-lived reader can finish.
+            time.sleep(delay * (2**attempt))
+
+
+def _publish_over_placeholder(staged: Path, target: Path) -> None:
+    """Exclusively create ``target`` from ``staged`` without hard links.
+
+    Call with the target's write lock held. Raises `FileExistsError` if the
+    target exists. If publishing fails, the empty placeholder is removed: the
+    next launch would otherwise take it as an existing config and skip writing
+    the defaults.
+    """
+    os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    placeholder = os.stat(target)
+    try:
+        _replace_with_retry(staged, target)
+    except BaseException:
+        try:
+            current = os.stat(target)
+            if (current.st_dev, current.st_ino) == (
+                placeholder.st_dev,
+                placeholder.st_ino,
+            ):
+                os.unlink(target)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _write_config_text(path: str | Path, text: str, *, exclusive: bool = False) -> bool:
+    """Replace a config file with ``text`` without ever leaving it truncated.
+
+    The new contents are staged in a temporary file beside the resolved
+    destination (symlinks keep pointing at the same file) and renamed over it,
+    so a failed write leaves the previous file intact. Existing permission bits
+    and POSIX group ownership are kept. ``config.local.toml`` holds secrets: it
+    is created 0600 and an existing one loses its group/other bits.
+
+    This replaces the destination inode: hard links to it are not updated and
+    extended metadata (ACLs, xattrs) on it is not carried over. A single-file
+    bind mount cannot be replaced; mount the config directory instead. There
+    is no in-place fallback, which would reintroduce truncation on write failure.
+
+    With ``exclusive``, the file is only created if absent; returns False (and
+    writes nothing) when it already exists.
+    """
+    target = resolve_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # A symlinked config.local.toml is private whatever its target is called.
+    private = _is_private_config(Path(path)) or _is_private_config(target)
+    try:
+        destination_stat = target.stat()
+        mode: int | None = stat.S_IMODE(destination_stat.st_mode)
+    except FileNotFoundError:
+        destination_stat = None
+        mode = None
+    if exclusive and mode is not None:
+        return False
+    if mode is not None and (not mode & 0o222 or not os.access(target, os.W_OK)):
+        # Rename is authorized by the directory on POSIX, but a deliberately
+        # read-only config must still refuse saves. Check before staging so a
+        # Windows read-only staging file cannot mask the error during cleanup.
+        # The mode check alone is not enough: in a group-writable directory
+        # another user could replace a config they cannot write (the rename
+        # needs only directory permission), where the old in-place write
+        # raised PermissionError. Keep the mode test too so root still refuses
+        # an explicitly 0444 file, which os.access would allow.
+        raise PermissionError(errno.EACCES, "Config file is read-only", str(target))
+    if mode is not None and private:
+        mode &= 0o700
+    elif mode is None and private:
+        mode = 0o600
+
+    staged = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    # The contents never sit in a file more open than the destination. Another
+    # user who opens the staging file keeps that descriptor through a later
+    # chmod, so whenever the final mode is known the file is created 0600 and
+    # only gets its final mode once fully written. A new non-private file gets
+    # the umask-filtered 0666 default it ends up with anyway.
+    fd = os.open(
+        staged,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        0o600 if private or mode is not None else 0o666,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            if mode is not None:
+                # A replacement inherits the directory/process group, not the
+                # destination's. Restore it before granting group access, or a
+                # retained 0640 mode could expose secrets to a different group.
+                # Failure must leave the old file intact, not widen access.
+                # Only when the group has access 'other' does not: the move is
+                # pointless for 0600/0700, and for 0644 the group has no more
+                # than 'other' already has. An unprivileged user cannot chown
+                # to a group they are not in, so doing it anyway would fail an
+                # otherwise valid save (a config restored from another machine
+                # or a bind mount with a foreign gid).
+                if (
+                    _group_grants_more_than_other(mode)
+                    and destination_stat is not None
+                    and hasattr(os, "fchown")
+                    and os.fstat(f.fileno()).st_gid != destination_stat.st_gid
+                ):
+                    os.fchown(f.fileno(), -1, destination_stat.st_gid)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(f.fileno(), mode)
+                else:  # pragma: no cover - Windows before 3.13
+                    os.chmod(staged, mode)
+            os.fsync(f.fileno())
+        if exclusive:
+            # Publish only if still absent: never replace a file another
+            # process created after our existence check.
+            try:
+                if hasattr(os, "link"):
+                    try:
+                        os.link(staged, target)
+                        staged.unlink()
+                    except FileExistsError:
+                        raise
+                    except OSError:
+                        # No hard links here (exFAT, some network mounts).
+                        # Claim the name with an empty placeholder, which fails
+                        # if the file appeared meanwhile, then replace our own
+                        # placeholder. Readers only ever see empty or complete
+                        # TOML. The write lock keeps a concurrent save from
+                        # landing between the cleanup check and the unlink.
+                        with _config_write_lock(target):
+                            _publish_over_placeholder(staged, target)
+                else:  # pragma: no cover - rename refuses existing targets there
+                    os.rename(staged, target)
+            except FileExistsError:
+                staged.unlink()
+                return False
+        else:
+            _replace_with_retry(staged, target)
+        return True
+    except BaseException:
+        try:
+            staged.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _write_config_doc(path: str | Path, doc: "TOMLDocument | Container") -> None:
+    """Serialize ``doc`` and atomically replace ``path`` (see `_write_config_text`)."""
+    _write_config_text(path, tomlkit.dumps(doc))
+
+
+def _diff_non_default_config(
+    data: dict[str, Any], baseline: dict[str, Any]
+) -> dict[str, Any]:
+    """Return only keys whose values differ from dataclass defaults."""
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        base = baseline.get(key)
+        if isinstance(value, dict) and isinstance(base, dict):
+            sub = _diff_non_default_config(value, base)
+            if sub:
+                out[key] = sub
+        elif value != base:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def _initial_config_data(path: str) -> dict[str, Any]:
+    """The content a config layer starts with when it has no content yet.
+
+    The main config writes only the starter values that differ from
+    UserConfig() dataclass defaults (plus [user].name when [user] is
+    populated). Writing every dataclass default (empty lists like
+    [plugins].enabled = [] / [hooks].scripts = [] or [context] tuning)
+    would shadow an operator-supplied config.runtime.toml added later and
+    freeze users on old code defaults. The local override layer and a main
+    config beneath a pre-existing runtime layer always start empty.
+    """
+    if _is_private_config(Path(path)) or _is_private_config(resolve_path(path)):
+        return {}
+    if get_user_config_runtime_path(path).exists():
+        return {}
+    starter = _diff_non_default_config(
+        _serialize_user_config(default_config),
+        _serialize_user_config(UserConfig()),
+    )
+    if "user" in starter and "name" not in starter["user"] and default_config.user.name:
+        starter["user"] = {"name": default_config.user.name, **starter["user"]}
+    return starter
+
+
 def _load_config_doc(path: str | None = None) -> tomlkit.TOMLDocument:
     if path is None:
         path = config_path
-    # Check if the config file exists
-    if not os.path.exists(path):
+    # Do not mistake an inaccessible existing config for a missing one.
+    try:
+        try:
+            os.stat(path)
+            missing = False
+        except (FileNotFoundError, NotADirectoryError):
+            missing = not os.path.lexists(path)
+            # A dangling ancestor can hide a configured volume, not a first run.
+            for parent in Path(path).parents:
+                if parent.is_symlink():
+                    parent.stat()
+    except PermissionError as exc:  # unsearchable dir, e.g. root-owned by sudo
+        raise InvalidConfigError(
+            f"Invalid config {path}: cannot read it ({exc.strerror or exc})"
+        ) from exc
+    if missing:
         # If not, create it and write some default settings
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        # Built-in defaults written here would become explicit user overrides
-        # of runtime defaults (notably empty lists). Keep this layer sparse.
-        initial = (
-            {}
-            if get_user_config_runtime_path(path).exists()
-            else _strip_none(asdict(default_config))
-        )
-        toml = tomlkit.dumps(initial)
-        with open(path, "w", encoding="utf-8") as config_file:
-            config_file.write(toml)
-        logger.info(f"Created config file at {path}")
-        doc = tomlkit.loads(toml)
-        return doc
-    return tomlkit.loads(_read_config_text(path))
+        # A pre-existing runtime layer makes the built-in defaults its business,
+        # not this file's: writing them here would turn runtime defaults into
+        # explicit user overrides (notably empty lists).
+        toml = tomlkit.dumps(_initial_config_data(path))
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            created = _write_config_text(path, toml, exclusive=True)
+        except OSError as e:
+            # Read-only HOME / XDG_CONFIG_HOME that is a file: run with the
+            # built-in defaults instead of failing every command (even --help).
+            logger.warning(
+                f"Could not create default config at {path}: {e}; using built-in defaults"
+            )
+            return tomlkit.loads(toml)
+        if created:
+            logger.info(f"Created config file at {path}")
+            return tomlkit.loads(toml)
+        # Another process created it after our check; read theirs instead.
+    try:
+        text = _read_config_text(path)
+    except OSError as exc:  # a directory at the path, or a file sudo left root-owned
+        raise InvalidConfigError(
+            f"Invalid config {path}: cannot read it ({exc.strerror or exc})"
+        ) from exc
+    try:
+        return tomlkit.loads(text)
+    except tomlkit.exceptions.TOMLKitError as exc:
+        repaired = _repair_providers_corruption(text, path)
+        if repaired is not None:
+            return repaired
+        # Name the file: a bare "Empty key at line 1 col 0" does not say which
+        # of config.toml / config.local.toml / gptme.toml is broken.
+        raise InvalidConfigError(f"Invalid config {path}: {exc}") from exc
 
 
 def set_config_value(
@@ -685,33 +1617,40 @@ def set_config_value(
     if local:
         _, local_path = get_user_config_paths()
         write_path = str(local_path)
-        # Load existing local config or start empty (no defaults)
-        doc: TOMLDocument | Container = (
-            _load_config_doc(write_path) if local_path.exists() else tomlkit.document()
-        )
     else:
+        local_path = None
         write_path = config_path
-        doc = _load_config_doc()
 
-    # Set the value
-    keypath = key.split(".")
-    d: TOMLDocument | Container = doc
-    for k in keypath[:-1]:
-        if k not in d:
-            d[k] = tomlkit.table()
+    # Hold the lock across read-modify-write so concurrent writers cannot drop
+    # each other's updates. Reload only after releasing it (not re-entrant).
+    with _config_write_lock(write_path):
+        if local_path is not None:
+            # Load existing local config or start empty (no defaults)
+            doc: TOMLDocument | Container = (
+                _load_config_doc(write_path)
+                if local_path.exists()
+                else tomlkit.document()
+            )
         else:
-            existing = d[k]
-            if not isinstance(existing, MutableMapping):
-                raise ValueError(f"Cannot set '{key}': '{k}' exists but is not a table")
-        d = cast("Container", d[k])
-    d[keypath[-1]] = value
+            doc = _load_config_doc()
 
-    # Write the config
-    if local:
-        os.makedirs(os.path.dirname(write_path), exist_ok=True)
-    _back_up_before_reencoding(write_path)
-    with open(write_path, "w", encoding="utf-8", newline="") as config_file:
-        tomlkit.dump(doc, config_file)
+        # Set the value
+        keypath = key.split(".")
+        d: TOMLDocument | Container = doc
+        for k in keypath[:-1]:
+            if k not in d:
+                d[k] = tomlkit.table()
+            else:
+                existing = d[k]
+                if not isinstance(existing, MutableMapping):
+                    raise ValueError(
+                        f"Cannot set '{key}': '{k}' exists but is not a table"
+                    )
+            d = cast("Container", d[k])
+        d[keypath[-1]] = value
+
+        _back_up_before_reencoding(write_path)
+        _write_config_doc(write_path, doc)
 
     if reload:
         from .core import reload_config
@@ -737,13 +1676,33 @@ def save_provider_config(
     if local:
         _, local_path = get_user_config_paths()
         write_path = str(local_path)
-        doc: TOMLDocument | Container = (
-            _load_config_doc(write_path) if local_path.exists() else tomlkit.document()
-        )
     else:
+        local_path = None
         write_path = config_path
-        doc = _load_config_doc()
 
+    with _config_write_lock(write_path):
+        if local_path is not None:
+            doc: TOMLDocument | Container = (
+                _load_config_doc(write_path)
+                if local_path.exists()
+                else tomlkit.document()
+            )
+        else:
+            doc = _load_config_doc()
+        _add_provider_to_doc(doc, provider)
+        _back_up_before_reencoding(write_path)
+        _write_config_doc(write_path, doc)
+
+    if reload:
+        from .core import reload_config
+
+        reload_config()
+
+
+def _add_provider_to_doc(
+    doc: "TOMLDocument | Container", provider: "ProviderConfig"
+) -> None:
+    """Insert or replace the ``[[providers]]`` entry named ``provider.name``."""
     provider_table = tomlkit.table()
     provider_table.add("name", provider.name)
     provider_table.add("base_url", provider.base_url)
@@ -756,6 +1715,15 @@ def save_provider_config(
 
     if "providers" not in doc:
         doc.add("providers", tomlkit.aot())
+    elif not isinstance(doc["providers"], AoT):
+        # Defaults use providers = []; valid inline arrays need conversion too.
+        # Appending a regular table to a TOML Array would write invalid TOML.
+        normalized = tomlkit.aot()
+        for entry in doc["providers"]:
+            table = tomlkit.table()
+            table.update(entry)
+            normalized.append(table)
+        doc["providers"] = normalized
 
     providers = cast("AoT", doc["providers"])
     for idx, existing_provider in enumerate(providers):
@@ -765,19 +1733,122 @@ def save_provider_config(
     else:
         providers.append(provider_table)
 
-    if local:
-        os.makedirs(os.path.dirname(write_path), exist_ok=True)
-    _back_up_before_reencoding(write_path)
-    with open(write_path, "w", encoding="utf-8", newline="") as config_file:
-        tomlkit.dump(doc, config_file)
 
-    if reload:
+def mcp_explicitly_disabled() -> bool:
+    """Whether a user layer or operator runtime defaults explicitly disable MCP."""
+    runtime_doc = _load_runtime_config_doc()
+    docs = [runtime_doc] if runtime_doc is not None else []
+    docs.extend(
+        _load_config_doc(str(path)) for path in get_user_config_paths() if path.exists()
+    )
+    return any(
+        isinstance(mcp := doc.get("mcp"), MutableMapping)
+        and mcp.get("enabled") is False
+        for doc in docs
+    )
+
+
+def add_mcp_server(server: dict[str, Any], *, enable: bool) -> Path:
+    """Append an ``[[mcp.servers]]`` entry to the user config.toml.
+
+    With ``enable``, also set ``[mcp] enabled = true``. Secrets do not belong in
+    ``server``; see `gptme.credentials.set_stored_mcp_secrets`.
+    """
+    _, local_path = get_user_config_paths()
+    with _config_write_lock(config_path), _config_write_lock(local_path):
+        doc = _load_config_doc()
+        if "mcp" not in doc:
+            doc["mcp"] = tomlkit.table()
+        mcp = doc["mcp"]
+        if not isinstance(mcp, MutableMapping):
+            raise ValueError("Cannot add MCP server: 'mcp' is not a table")
+        if enable:
+            mcp["enabled"] = True
+        servers = mcp.get("servers")
+        if servers is not None and not isinstance(servers, list):
+            raise ValueError("Cannot add MCP server: 'mcp.servers' is not a list")
+        if servers and any(s.get("name") == server["name"] for s in servers):
+            raise ValueError(f"A server named {server['name']!r} already exists")
+        if isinstance(servers, AoT) or (
+            not servers and not isinstance(mcp, InlineTable)
+        ):
+            if not isinstance(servers, AoT):
+                # replaces a missing key or an empty inline `servers = []`
+                mcp.pop("servers", None)
+                mcp["servers"] = tomlkit.aot()
+            table = tomlkit.table()
+            table.update(server)
+            cast("AoT", mcp["servers"]).append(table)
+        else:
+            inline = tomlkit.inline_table()
+            inline.update(server)
+            if servers is None:
+                mcp["servers"] = [inline]
+            else:
+                cast("list", servers).append(inline)
+        _back_up_before_reencoding(config_path)
+        # Save the controlling override first. If that fails there is no server
+        # entry; if the main save fails, restore the override while still locked.
+        local_before = None
+        if enable and local_path.exists():
+            local_doc = _load_config_doc(str(local_path))
+            local_mcp = local_doc.get("mcp")
+            if isinstance(local_mcp, MutableMapping) and "enabled" in local_mcp:
+                local_before = _read_config_text(str(local_path))
+                local_mcp["enabled"] = True
+                _back_up_before_reencoding(local_path)
+                _write_config_doc(local_path, local_doc)
+        try:
+            _write_config_doc(config_path, doc)
+        except BaseException:
+            if local_before is not None:
+                _write_config_text(local_path, local_before)
+            raise
+
+    from .core import reload_config
+
+    reload_config()
+    return Path(config_path)
+
+
+def remove_mcp_server(name: str) -> list[Path]:
+    """Remove ``name`` from config.toml and config.local.toml.
+
+    Returns the files changed. The operator-owned runtime layer is not touched.
+    """
+    changed: list[Path] = []
+    for path in get_user_config_paths():
+        if not path.exists():
+            continue
+        with _config_write_lock(path):
+            doc = _load_config_doc(str(path))
+            mcp = doc.get("mcp")
+            servers = mcp.get("servers") if isinstance(mcp, MutableMapping) else None
+            if not isinstance(servers, list):
+                continue
+            matches = [
+                i
+                for i, entry in enumerate(servers)
+                if isinstance(entry, dict) and entry.get("name") == name
+            ]
+            if not matches:
+                continue
+            for i in reversed(matches):
+                del servers[i]
+            _back_up_before_reencoding(str(path))
+            _write_config_doc(path, doc)
+            changed.append(path)
+
+    if changed:
         from .core import reload_config
 
         reload_config()
+    return changed
 
 
-def _merge_config_data(main_config: dict, local_config: dict) -> dict:
+def _merge_config_data(
+    main_config: dict, local_config: dict, *, _root: bool = True
+) -> dict:
     """
     Merge local configuration into main configuration.
 
@@ -789,32 +1860,64 @@ def _merge_config_data(main_config: dict, local_config: dict) -> dict:
 
     for key, value in local_config.items():
         if key == "mcp" and isinstance(value, dict) and "servers" in value:
-            # Special handling for MCP servers - merge by name
-            if "mcp" not in merged:
+            # Special handling for MCP servers - merge by name. Existing mcp /
+            # servers values may be malformed (user typo); don't crash the
+            # merge before the later non-strict parse can skip them.
+            if not isinstance(merged.get("mcp"), dict):
                 merged["mcp"] = {}
-            if "servers" not in merged["mcp"]:
+            if not isinstance(merged["mcp"].get("servers"), list):
                 merged["mcp"]["servers"] = []
 
             local_servers = value.get("servers", [])
+            if not isinstance(local_servers, list):
+                local_servers = []
             main_servers = merged["mcp"]["servers"]
 
-            # Create a dict for quick lookup of main servers by name
-            main_servers_by_name = {server["name"]: server for server in main_servers}
+            # Create a dict for quick lookup of main servers by name. Entries
+            # missing a name (malformed config) can't be merged by name; leave
+            # them as-is so the later parse step can warn/skip them cleanly
+            # instead of this merge crashing on a raw KeyError.
+            main_servers_by_name: dict = {}
+            for server in main_servers:
+                if isinstance(server, dict) and "name" in server:
+                    main_servers_by_name[server["name"]] = server
 
             for local_server in local_servers:
-                server_name = local_server["name"]
-                if server_name in main_servers_by_name:
-                    # Merge env vars from local into main server
+                if not isinstance(local_server, dict):
+                    main_servers.append(local_server)
+                    continue
+                server_name = local_server.get("name")
+                if server_name and server_name in main_servers_by_name:
+                    # Merge local env into the main server. A malformed override
+                    # must not drop a valid entry, or undo `enabled = false`.
                     main_server = main_servers_by_name[server_name]
-                    if "env" not in main_server:
-                        main_server["env"] = {}
-                    if "env" in local_server:
-                        main_server["env"].update(local_server["env"])
-
-                    # Merge other server properties (command, args, enabled)
-                    for server_key, server_value in local_server.items():
-                        if server_key not in ["name", "env"]:
-                            main_server[server_key] = server_value
+                    candidate = dict(main_server)
+                    local_env = local_server.get("env")
+                    if isinstance(local_env, dict):
+                        base_env = (
+                            dict(main_server["env"])
+                            if isinstance(main_server.get("env"), dict)
+                            else {}
+                        )
+                        base_env.update(local_env)
+                        candidate["env"] = base_env
+                    candidate.update(
+                        {
+                            k: v
+                            for k, v in local_server.items()
+                            if k not in ["name", "env"]
+                        }
+                    )
+                    if not _mcp_server_entry_constructs(candidate):
+                        logger.warning(
+                            f"Skipping malformed override for MCP server "
+                            f"{server_name!r}; keeping the existing entry"
+                        )
+                        if local_server.get("enabled") is False:
+                            main_server["enabled"] = False
+                        continue
+                    main_server.clear()
+                    main_server.update(candidate)
                 else:
                     # Add new server from local config
                     main_servers.append(local_server)
@@ -824,12 +1927,21 @@ def _merge_config_data(main_config: dict, local_config: dict) -> dict:
                 if mcp_key != "servers":
                     merged["mcp"][mcp_key] = mcp_value
 
-        elif key == "providers" and isinstance(value, list):
-            # Merge providers by name - local provider entries update matching
-            # main providers (e.g. adding api_key to an otherwise-identical entry),
-            # and new providers are appended.
-            if key not in merged:
+        elif _root and key == "providers":
+            # Only root providers use the provider schema; plugin settings
+            # named providers retain ordinary recursive override semantics.
+            # Skip malformed containers before merge-by-name, just as the
+            # tolerant user parser does. Keep partial entries for name-based
+            # overrides; they need not construct a ProviderConfig on their own.
+            if not isinstance(value, list):
+                _parse_providers(value, strict=False)
+                continue
+            if key in merged and not isinstance(merged[key], list):
+                _parse_providers(merged[key], strict=False)
                 merged[key] = []
+            elif key not in merged:
+                merged[key] = []
+            # Local entries update matching main providers; new ones append.
             main_providers = merged[key]
             main_by_name: dict = {}
             for p in main_providers:
@@ -841,6 +1953,16 @@ def _merge_config_data(main_config: dict, local_config: dict) -> dict:
                     continue
                 name = local_provider.get("name")
                 if name and name in main_by_name:
+                    # A malformed same-name override must not poison (and then
+                    # drop) an otherwise valid existing provider — e.g. an
+                    # unexpected key in user config deleting a runtime entry.
+                    candidate = {**main_by_name[name], **local_provider}
+                    if not _provider_entry_constructs(candidate):
+                        logger.warning(
+                            f"Skipping malformed override for provider {name!r}; "
+                            "keeping the existing entry"
+                        )
+                        continue
                     main_by_name[name].update(local_provider)
                 else:
                     main_providers.append(local_provider)
@@ -848,7 +1970,7 @@ def _merge_config_data(main_config: dict, local_config: dict) -> dict:
             isinstance(value, dict) and key in merged and isinstance(merged[key], dict)
         ):
             # Recursive merge for nested dictionaries
-            merged[key] = _merge_config_data(merged[key], value)
+            merged[key] = _merge_config_data(merged[key], value, _root=False)
         else:
             # Direct override for other keys
             merged[key] = value

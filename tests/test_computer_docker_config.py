@@ -21,13 +21,17 @@ ENTRYPOINT = (
     Path(__file__).parent.parent / "scripts" / "computer_home" / "entrypoint.sh"
 )
 COMPUTER_HTML = (
-    Path(__file__).parent.parent / "gptme" / "server" / "static" / "computer.html"
+    Path(__file__).parent.parent
+    / "gptme"
+    / "server"
+    / "computer_view"
+    / "computer.html"
 )
 
 
 def _parse_server_tools(entrypoint_path: Path) -> list[str]:
     """Extract the --tools value from the entrypoint server start command."""
-    text = entrypoint_path.read_text()
+    text = entrypoint_path.read_text(encoding="utf-8")
     for line in text.splitlines():
         stripped = line.strip()
         if "gptme.server" in stripped and "--tools" in stripped:
@@ -148,11 +152,11 @@ def _parse_compose(path: Path) -> dict:
     try:
         import yaml
 
-        return yaml.safe_load(path.read_text())
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
     except ImportError:
         pass
     # Fallback: return raw text in a wrapper so callers can check containment
-    return {"_raw": path.read_text()}
+    return {"_raw": path.read_text(encoding="utf-8")}
 
 
 class TestDockerComposeComputerUseService:

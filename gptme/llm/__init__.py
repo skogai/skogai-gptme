@@ -1,14 +1,15 @@
 import logging
-import os
+import re
 import shutil
 import sys
 import time
 from collections.abc import Callable, Generator, Iterator
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from rich import print as rprint
+from rich.highlighter import ReprHighlighter
 from rich.text import Text
 
 from ..config import Config, get_config
@@ -25,7 +26,13 @@ from ..message import (
 from ..telemetry import trace_function
 from ..tools import ToolSpec, ToolUse, get_tool_format
 from ..util import console
+from ..util.terminal import reply_line_done, reply_wrote, strip_escape_sequences
 from ..util.tool_display import ToolCallDisplay, ToolCodeDisplay
+from ..util.unrun_results import (
+    REMOVED_MARKER,
+    cut_invented_result,
+    cut_while_streaming,
+)
 from .models import (
     MODELS,
     PROVIDERS_OPENAI,
@@ -41,6 +48,9 @@ from .provider_plugins import (
     get_provider_plugin,
     is_plugin_provider,
 )
+
+if TYPE_CHECKING:
+    from .recovery import EmptyStreamError as EmptyStreamError
 
 logger = logging.getLogger(__name__)
 _max_tokens_env_warned = False
@@ -58,6 +68,27 @@ def _tooluse_break_check_char(char: str) -> bool:
     return char == "\n"
 
 
+def _may_complete_tooluse(output: str, char: str) -> bool:
+    """Cheap pre-check before re-parsing the whole reply for a runnable tool use.
+
+    In markdown format a streamed tool call can only become complete when a
+    fence line has just been finished, or when a blank line follows a fence
+    line (a block may need that blank line to be confirmed). Re-parsing the
+    whole reply on every other newline (quadratic in line count) is wasted
+    work. Other formats are always checked.
+    """
+    if char != "\n" or get_tool_format() != "markdown":
+        return True
+    end = len(output) - 1  # index of the newline just appended
+    last = output[output.rfind("\n", 0, end) + 1 : end].rstrip()
+    if not last.strip():
+        # Blank line: it can only confirm a fence line, past any earlier blanks.
+        body = output.rstrip()
+        last = body[body.rfind("\n") + 1 :]
+    # The parser also ends a line at a lone "\r", so that line may hold a fence.
+    return "\r" in last or last.lstrip().startswith("```")
+
+
 def _drain_toolbreak_stream(stream: "_StreamWithMetadata") -> None:
     """Drain the generator after a break_on_tooluse to capture message_delta.
 
@@ -72,7 +103,7 @@ def _drain_toolbreak_stream(stream: "_StreamWithMetadata") -> None:
     discarded = 0
     try:
         while True:
-            next(stream.gen)
+            stream.next_provider_chunk()
             discarded += 1
     except StopIteration as e:
         # Capture the metadata that the provider generator set as its
@@ -92,15 +123,18 @@ def _drain_toolbreak_stream(stream: "_StreamWithMetadata") -> None:
 # Imported by gptme.cli.util and gptme.server.constants to avoid duplication.
 PROVIDER_DEFAULT_MODELS: dict[str, str] = {
     "anthropic": "anthropic/claude-haiku-4-5",
-    "openai": "openai/gpt-4o-mini",
-    "openrouter": "openrouter/anthropic/claude-haiku-4.5",
-    "requesty": "requesty/openai/gpt-4o-mini",
-    "gemini": "gemini/gemini-2.0-flash",
-    "groq": "groq/llama-3.3-70b-versatile",
-    "xai": "xai/grok-3-mini",
+    "openai": "openai/gpt-6-luna",
+    "openrouter": "openrouter/anthropic/claude-haiku-5.5",
+    # Not gpt-6-luna: we reach Requesty over Chat Completions, where OpenAI takes
+    # tool calls for that model only with reasoning off.
+    "requesty": "requesty/anthropic/claude-haiku-5-5",
+    "opencode-go": "opencode-go/deepseek-v4.1-flash",
+    "gemini": "gemini/gemini-4-hydrogen",
+    "groq": "groq/openai/gpt-oss-120b",
+    "xai": "xai/grok-4.3",
     "grok-subscription": "grok-subscription/grok-4.6",
-    "deepseek": "deepseek/deepseek-v4-flash",
-    "moonshot": "moonshot/kimi-k2.6",
+    "deepseek": "deepseek/deepseek-flash",
+    "moonshot": "moonshot/kimi-k3.1-pro",
 }
 
 # Mapping from provider name to the environment variable that holds its API key.
@@ -110,11 +144,13 @@ PROVIDER_API_KEYS: dict[str, str] = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
     "requesty": "REQUESTY_API_KEY",
+    "opencode-go": "OPENCODE_API_KEY",
     "gemini": "GEMINI_API_KEY",
     "groq": "GROQ_API_KEY",
     "xai": "XAI_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
     "moonshot": "MOONSHOT_API_KEY",
+    "nvidia": "NVIDIA_API_KEY",
     "azure": "AZURE_OPENAI_API_KEY",
 }
 
@@ -123,10 +159,11 @@ PROVIDER_API_KEYS: dict[str, str] = {
 _subscription_initialized = False
 
 
-# PEP 562 lazy attribute resolution for provider-specific functions.
-# Preserves `from gptme.llm import init_anthropic` (and similar) for external
-# callers without eagerly importing openai/anthropic at module load time.
+# PEP 562 lazy attribute resolution for provider-specific functions and error types.
+# Preserves `from gptme.llm import init_anthropic` / `EmptyStreamError` for external
+# callers without eagerly importing openai/anthropic/httpx at module load time.
 _LAZY_PROVIDER_ATTRS = {
+    "EmptyStreamError": (".recovery", "EmptyStreamError"),
     "chat_anthropic": (".llm_anthropic", "chat"),
     "stream_anthropic": (".llm_anthropic", "stream"),
     "init_anthropic": (".llm_anthropic", "init"),
@@ -212,31 +249,113 @@ def init_llm(provider: Provider):
         logger.debug(f"Provider {provider} already initialized or unknown")
 
 
+def rebuild_client(provider: Provider) -> None:
+    """Build the client of a provider with an API key anew, after its key changed.
+
+    ``init_llm`` keeps an existing client, and with it the old key.
+    """
+    if provider == "anthropic":
+        from .llm_anthropic import init as init_anthropic
+
+        init_anthropic(get_config())
+    else:
+        from .llm_openai import init as init_openai
+
+        init_openai(provider, get_config())
+
+
 def _get_agent_name(config: Config) -> str | None:
     agent_config = config.chat and config.chat.agent_config
     return agent_config.name if agent_config and agent_config.name else None
 
 
-# OpenRouter default: 16k is enough headroom for most coding/eval responses
-# while still reducing the credit reservation from model.max_output (up to
-# 64k) to a value that works with partially-spent daily-budget keys.
-# Override with GPTME_MAX_TOKENS for larger responses.
+# OpenRouter fallback when the model's output limit is unknown, and the floor
+# for the metadata-derived default. A partially-spent key that cannot afford
+# the reservation is retried once at the affordable size (see
+# ``llm_openai.affordable_max_tokens``). Override with GPTME_MAX_TOKENS.
 _OPENROUTER_DEFAULT_MAX_TOKENS = 16000
+
+# Ceiling for the metadata-derived default. Fixed, not a function of the
+# window: OpenRouter sizes the reasoning budget as a fraction of max_tokens
+# when GPTME_THINKING_EFFORT is set, and thinking tokens are billed, so a
+# default that grows with the context window would raise the cost of ordinary
+# calls. Raise it per user with GPTME_MAX_TOKENS.
+_OPENROUTER_MAX_TOKENS_CEILING = 32000
+
+
+def _openrouter_default_max_tokens(model: str) -> int:
+    """Output limit to request on OpenRouter: the model's own, bounded.
+
+    Some models advertise an output limit close to the whole context window
+    (DeepSeek V4.1: 384k of 1M; xai/moonshot: all of it). Requesting that
+    would leave little room for input, so cap at 1/8 of the window, the same
+    bound ``get_context_budget`` uses, without going below the 16k floor, and
+    never above ``_OPENROUTER_MAX_TOKENS_CEILING``.
+    """
+    from .models import get_model  # fmt: skip
+
+    try:
+        meta = get_model(model)
+    except Exception:
+        logger.debug("No metadata for %s; using the default output limit", model)
+        return _OPENROUTER_DEFAULT_MAX_TOKENS
+    if not meta.max_output:
+        return _OPENROUTER_DEFAULT_MAX_TOKENS
+    window_cap = max(_OPENROUTER_DEFAULT_MAX_TOKENS, (meta.context or 0) // 8)
+    return min(meta.max_output, window_cap, _OPENROUTER_MAX_TOKENS_CEILING)
+
+
+def _parse_env_max_tokens() -> int | None:
+    """Return GPTME_MAX_TOKENS when it is a positive integer."""
+    global _max_tokens_env_warned
+    raw = get_config().get_env("GPTME_MAX_TOKENS")
+    if raw is None or raw == "":
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        if not _max_tokens_env_warned:
+            logger.warning("Invalid GPTME_MAX_TOKENS value: %r, ignoring", raw)
+            _max_tokens_env_warned = True
+        return None
+    if parsed > 0:
+        return parsed
+    if not _max_tokens_env_warned:
+        logger.warning(
+            "GPTME_MAX_TOKENS must be a positive integer, got %r; ignoring",
+            raw,
+        )
+        _max_tokens_env_warned = True
+    return None
+
+
+def _max_tokens_is_explicit(model: str, max_tokens: int | None) -> bool:
+    """True when the caller or GPTME_MAX_TOKENS chose the size, not a default.
+
+    Call this on the unresolved ``max_tokens`` argument. After
+    ``_resolve_max_tokens`` a default and an explicit size are both ints.
+    """
+    if max_tokens is not None:
+        return True
+    provider = get_provider_from_model(model)
+    if provider not in ("openrouter", "gptme"):
+        return False
+    return _parse_env_max_tokens() is not None
 
 
 def _resolve_max_tokens(model: str, max_tokens: int | None) -> int | None:
     """Apply the GPTME_MAX_TOKENS env override or a sane default for providers that require it.
 
-    When max_tokens is omitted, OpenRouter reserves model.max_output +
-    reasoning_budget credits per request. For large models like Sonnet 4.6
-    that is ~65k tokens. A partially-spent daily-budget key rejects this
-    with HTTP 402 even when the actual response would fit comfortably.
+    OpenRouter gets the model's own output limit, bounded to leave room for
+    input (see ``_openrouter_default_max_tokens``). A fixed 16k cap used to
+    cut off long replies mid tool call (gptme/gptme#6382). A partially-spent
+    key that cannot afford the reservation answers HTTP 402 with the
+    affordable size, and the request is retried once at that size when the
+    size was a provider default. An explicit ``--max-tokens`` or
+    ``GPTME_MAX_TOKENS`` is not lowered (gptme/gptme#6423).
 
     The gptme cloud provider (Supabase messages function) requires max_tokens
     explicitly — omitting it returns HTTP 400 Field required.
-
-    Setting a default max_tokens reduces the reservation so partial-budget
-    keys still work.
     """
 
     if max_tokens is not None:
@@ -248,27 +367,12 @@ def _resolve_max_tokens(model: str, max_tokens: int | None) -> int | None:
     if provider not in ("openrouter", "gptme"):
         return None
 
-    raw = get_config().get_env("GPTME_MAX_TOKENS")
-    if raw is not None and raw != "":
-        global _max_tokens_env_warned
-        try:
-            parsed = int(raw)
-        except ValueError:
-            if not _max_tokens_env_warned:
-                logger.warning("Invalid GPTME_MAX_TOKENS value: %r, ignoring", raw)
-                _max_tokens_env_warned = True
-        else:
-            if parsed > 0:
-                return parsed
-            if not _max_tokens_env_warned:
-                logger.warning(
-                    "GPTME_MAX_TOKENS must be a positive integer, got %r; ignoring",
-                    raw,
-                )
-                _max_tokens_env_warned = True
+    env = _parse_env_max_tokens()
+    if env is not None:
+        return env
 
     if provider == "openrouter":
-        return _OPENROUTER_DEFAULT_MAX_TOKENS
+        return _openrouter_default_max_tokens(model)
 
     # provider == "gptme": use max_output from model metadata, with 4096 fallback
     from .models import get_model  # fmt: skip
@@ -281,17 +385,91 @@ def _resolve_max_tokens(model: str, max_tokens: int | None) -> int | None:
 # (browser, embeddings, context fetchers). Interactive recovery only kicks in
 # when the exception was tagged at the actual provider call inside `reply()`,
 # after those hooks have already run. See https://github.com/gptme/gptme/issues/3668
-_PROVIDER_ERROR_MODULES = frozenset({"openai", "anthropic", "httpx", "requests"})
+_PROVIDER_ERROR_MODULES = frozenset(
+    {"openai", "anthropic", "httpx", "httpx2", "requests"}
+)
 _LLM_REPLY_ORIGIN_ATTR = "_gptme_from_llm_reply"
+_LLM_REPLY_OUTPUT_EMITTED_ATTR = "_gptme_llm_reply_output_emitted"
+_LLM_REPLY_VISIBLE_OUTPUT_EMITTED_ATTR = "_gptme_llm_reply_visible_output_emitted"
+_LLM_CHUNK_HOOK_EMITTED_ATTR = "_gptme_generation_chunk_hook_emitted"
 
 
-def mark_llm_reply_origin(exc: BaseException) -> None:
+_CONTEXT_LENGTH_ERROR_CODES = frozenset(
+    {
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "request_too_large",
+        "exceed_context_size_error",  # llama.cpp
+    }
+)
+_CONTEXT_LENGTH_ERROR_PHRASES = (
+    "maximum context length",
+    "context length exceeded",
+    "context window exceeded",
+    "prompt is too long for the model",
+    "input is too long for the model",
+    "too many input tokens",
+    "exceeds the available context size",  # llama.cpp
+    "greater than the context length",  # LM Studio
+    "exceeded max context length",  # Ollama
+    "longer than the maximum model length",  # vLLM
+    "longer than the model's context length",  # Together AI
+    "exceeds the context window",  # OpenAI
+    "exceeds the maximum number of tokens allowed",  # Gemini
+    "maximum prompt length is",  # xAI
+    "reduce the length of the messages",  # Groq
+    "input is too long for requested model",  # Amazon Bedrock
+    "exceeded model token limit",  # Kimi
+    "context window exceeds limit",  # MiniMax
+    "prompt exceeds max length",  # Z.ai
+)
+# Anthropic's overflow message: "prompt is too long: 208310 tokens > 200000 maximum".
+# Matched on the token counts so "prompt is too long: maximum field length ..."
+# (a request-shape error) is not treated as context overflow.
+_ANTHROPIC_PROMPT_TOO_LONG_RE = re.compile(
+    r"prompt is too long: \d+ tokens > \d+ maximum"
+)
+
+
+def mark_llm_reply_origin(
+    exc: BaseException,
+    *,
+    output_emitted: bool = False,
+    visible_output_emitted: bool | None = None,
+) -> None:
     """Mark an exception as raised from the provider call inside `reply()`.
 
     Applied after GENERATION_PRE hooks so a hook/tool failure is not treated
-    as a recoverable LLM outage.
+    as a recoverable LLM outage. ``output_emitted`` distinguishes atomic
+    request failures from streaming failures that already reached a consumer.
     """
+    from .recovery import restore_provider_reason  # fmt: skip
+
+    restore_provider_reason(exc)
     setattr(exc, _LLM_REPLY_ORIGIN_ATTR, True)
+    setattr(exc, _LLM_REPLY_OUTPUT_EMITTED_ATTR, output_emitted)
+    setattr(
+        exc,
+        _LLM_REPLY_VISIBLE_OUTPUT_EMITTED_ATTR,
+        output_emitted if visible_output_emitted is None else visible_output_emitted,
+    )
+
+
+def did_llm_reply_emit_visible_output(exc: BaseException) -> bool:
+    """Whether a failing stream already emitted output to a user consumer."""
+    return bool(getattr(exc, _LLM_REPLY_VISIBLE_OUTPUT_EMITTED_ATTR, False))
+
+
+def is_llm_reply_error(e: BaseException) -> bool:
+    """Whether an exception deliberately represents a failed LLM reply."""
+    if not getattr(e, _LLM_REPLY_ORIGIN_ATTR, False):
+        return False
+    from .llm_openai import DegenerationDetected  # fmt: skip
+    from .recovery import RecoveryBudgetExceeded
+
+    return is_provider_error(e) or isinstance(
+        e, (DegenerationDetected, RecoveryBudgetExceeded)
+    )
 
 
 def is_provider_error(e: BaseException) -> bool:
@@ -308,6 +486,28 @@ def is_provider_error(e: BaseException) -> bool:
     return bool(modules & _PROVIDER_ERROR_MODULES)
 
 
+def is_context_length_error(e: BaseException) -> bool:
+    """Whether a provider call failed because its input exceeded context."""
+    if not is_provider_error(e):
+        return False
+
+    body = getattr(e, "body", None)
+    codes: set[str] = set()
+    if isinstance(body, dict):
+        candidates: list[object] = [body.get("code"), body.get("type")]
+        nested = body.get("error")
+        if isinstance(nested, dict):
+            candidates.extend((nested.get("code"), nested.get("type")))
+        codes = {str(value).lower() for value in candidates if value is not None}
+    if codes & _CONTEXT_LENGTH_ERROR_CODES:
+        return True
+
+    text = " ".join((str(e), str(body))).lower()
+    return any(phrase in text for phrase in _CONTEXT_LENGTH_ERROR_PHRASES) or bool(
+        _ANTHROPIC_PROMPT_TOO_LONG_RE.search(text)
+    )
+
+
 @trace_function(name="llm.reply", attributes={"component": "llm"})
 def reply(
     messages: list[Message],
@@ -321,6 +521,8 @@ def reply(
     max_tokens: int | None = None,
     temperature: float | None = None,
     top_p: float | None = None,
+    max_input_bytes: int | None = None,
+    max_provider_requests: int | None = None,
 ) -> Message:
     if max_tokens is not None and max_tokens <= 0:
         raise ValueError(f"max_tokens must be a positive integer, got {max_tokens}")
@@ -337,28 +539,51 @@ def reply(
         )
     )
 
+    from .credential_errors import tag_provider
+    from .recovery import check_generation_gate, recover_generation
+
+    # Hooks can be slow: let the caller abort (e.g. on Stop) before any request.
+    check_generation_gate()
+
     # Add context messages for generation (don't modify original messages)
     generation_msgs = list(messages)  # Create a copy
     if context_msgs:
         generation_msgs.extend(context_msgs)
 
-    # Tag only the provider call, not GENERATION_PRE hook failures above.
-    try:
-        return _reply_after_hooks(
-            generation_msgs,
-            model,
-            stream,
-            tools,
-            output_schema,
-            on_token,
-            on_thinking,
-            max_tokens,
-            temperature,
-            top_p,
-        )
-    except Exception as e:
-        mark_llm_reply_origin(e)
-        raise
+    from .request_limits import request_limits, validate_limits
+
+    validate_limits(
+        generation_msgs,
+        model,
+        max_input_bytes,
+        max_provider_requests,
+        max_tokens,
+        stream=stream,
+        tools=tools,
+        output_schema=output_schema,
+    )
+
+    # The strict request allowance surrounds all attempts, not each replay.
+    # Hooks above run once; only provider work below is replayed.
+    with request_limits(model, max_input_bytes, max_provider_requests):
+        try:
+            return recover_generation(
+                lambda: _reply_after_hooks(
+                    generation_msgs,
+                    model,
+                    stream,
+                    tools,
+                    output_schema,
+                    on_token,
+                    on_thinking,
+                    max_tokens,
+                    temperature,
+                    top_p,
+                )
+            )
+        except Exception as e:
+            tag_provider(e, model)
+            raise
 
 
 def _reply_after_hooks(
@@ -405,23 +630,44 @@ def _reply_after_hooks(
     json_mode = is_output_json()
     if not json_mode and not is_output_quiet():
         rprint(f"{prompt_assistant(agent_name)}: Thinking...", end="\r")
-    response, metadata = _chat_complete(
-        generation_msgs,
-        model,
-        tools,
-        output_schema=output_schema,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        top_p=top_p,
-    )
+    try:
+        response, metadata = _chat_complete(
+            generation_msgs,
+            model,
+            tools,
+            output_schema=output_schema,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+        )
+    except Exception as exc:
+        mark_llm_reply_origin(exc)
+        raise
+    if (cut := cut_invented_result(response, generation_msgs)) is not None:
+        response = cut
+        metadata = cast(
+            MessageMetadata, {**(metadata or {}), "invented_result_removed": True}
+        )
     if not json_mode and not is_output_quiet():
         rprint(" " * shutil.get_terminal_size().columns, end="\r")
         rprint(f"{prompt_assistant(agent_name)}: ", end="")
         display = ToolCallDisplay()
         for part in display.feed(response):
-            rprint(part.render() if isinstance(part, ToolCodeDisplay) else part, end="")
+            _print_reply_part(part)
         rprint(Text(display.finish()))
     return Message("assistant", response, metadata=metadata)
+
+
+def _print_reply_part(part: str | Text | ToolCodeDisplay) -> None:
+    """Print a piece of a model reply as it is.
+
+    Reply text is not Rich markup: ``list[int]`` would lose its brackets, ``:bug:``
+    would become an emoji, and ``[/x]`` would raise MarkupError and end the session.
+    """
+    rprint(
+        part.render() if isinstance(part, ToolCodeDisplay) else ReprHighlighter()(part),
+        end="",
+    )
 
 
 def get_provider_from_model(model: str) -> Provider:
@@ -495,6 +741,7 @@ def _chat_complete(
 ) -> tuple[str, MessageMetadata | None]:
     if max_tokens is not None and max_tokens <= 0:
         raise ValueError(f"max_tokens must be a positive integer, got {max_tokens}")
+    max_tokens_explicit = _max_tokens_is_explicit(model, max_tokens)
     max_tokens = _resolve_max_tokens(model, max_tokens)
     provider = get_provider_from_model(model)
 
@@ -517,22 +764,29 @@ def _chat_complete(
             via_gptme=True,
         )
 
-    # grok-subscription: refresh the cached OpenAI client if the token is
-    # about to expire before delegating to the shared OpenAI chat path.
-    # This mirrors the same guard in _stream() so non-streaming requests
-    # don't keep sending an expired token and receiving 401 responses.
+    # grok-subscription: refresh the cached OpenAI client only when the
+    # access token changed (expired + refreshed). Rebuilding unconditionally
+    # on every request opens a new httpx connection pool each turn and never
+    # closes the previous one.
     if provider == "grok-subscription":
         from .llm_grok_subscription import GROK_CLIENT_VERSION, GROK_PROXY_URL, get_auth
-        from .llm_openai import _init_openai_client
+        from .llm_openai import _init_openai_client, clients
 
         try:
             auth = get_auth()
-            _init_openai_client(
-                "grok-subscription",
-                api_key=auth.access_token,
-                base_url=GROK_PROXY_URL,
-                default_headers={"x-grok-client-version": GROK_CLIENT_VERSION},
+            existing = clients.get("grok-subscription")
+            cached_key = (
+                getattr(existing, "_kwargs", {}).get("api_key")
+                if existing is not None
+                else None
             )
+            if cached_key != auth.access_token:
+                _init_openai_client(
+                    "grok-subscription",
+                    api_key=auth.access_token,
+                    base_url=GROK_PROXY_URL,
+                    default_headers={"x-grok-client-version": GROK_CLIENT_VERSION},
+                )
         except Exception:
             pass  # let chat_openai surface the auth error naturally
 
@@ -552,6 +806,7 @@ def _chat_complete(
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
+            max_tokens_explicit=max_tokens_explicit,
         )
     if provider == "anthropic":
         from .llm_anthropic import chat as chat_anthropic
@@ -566,12 +821,14 @@ def _chat_complete(
             top_p=top_p,
         )
     if provider == "openai-subscription":
-        from .llm_openai_subscription import chat as chat_subscription
+        from .llm_openai_subscription import chat_with_metadata
 
-        content = chat_subscription(
+        content, sub_metadata = chat_with_metadata(
             messages, _get_base_model(model), tools, max_tokens=max_tokens
         )
-        return content, {"model": model}
+        # Keep what the stream recorded (usage, reasoning_effort, served_model)
+        # and stamp the full provider-prefixed requested model.
+        return content, cast(MessageMetadata, {**(sub_metadata or {}), "model": model})
     if provider == "mock":
         from .llm_mock import chat as chat_mock
 
@@ -613,10 +870,20 @@ class _StreamWithMetadata:
         # the stream is closed before the final usage event arrives.
         self._partial = partial
 
+    def next_provider_chunk(self) -> str:
+        """Tag only a provider read, never consumer callbacks or display code."""
+        try:
+            return next(self.gen)
+        except StopIteration:
+            raise
+        except Exception as exc:
+            mark_llm_reply_origin(exc)
+            raise
+
     def __iter__(self) -> Iterator[str]:
         try:
             while True:
-                yield next(self.gen)
+                yield self.next_provider_chunk()
         except StopIteration as e:
             if self.metadata is None:
                 # Only capture from StopIteration if the drain didn't already
@@ -649,6 +916,7 @@ def _stream(
 ) -> _StreamWithMetadata:
     if max_tokens is not None and max_tokens <= 0:
         raise ValueError(f"max_tokens must be a positive integer, got {max_tokens}")
+    max_tokens_explicit = _max_tokens_is_explicit(model, max_tokens)
     max_tokens = _resolve_max_tokens(model, max_tokens)
     provider = get_provider_from_model(model)
 
@@ -671,22 +939,29 @@ def _stream(
         )
         return _StreamWithMetadata(gen, model, partial=gptme_partial)
 
-    # grok-subscription: refresh the cached OpenAI client if the token is
-    # about to expire before delegating to the shared OpenAI stream path.
-    # Without this, a long-running CLI or server reuses a stale client and
-    # receives 401 responses until the process is restarted.
+    # grok-subscription: refresh the cached OpenAI client only when the
+    # access token changed (expired + refreshed). Rebuilding unconditionally
+    # on every request opens a new httpx connection pool each turn and never
+    # closes the previous one.
     if provider == "grok-subscription":
         from .llm_grok_subscription import GROK_CLIENT_VERSION, GROK_PROXY_URL, get_auth
-        from .llm_openai import _init_openai_client
+        from .llm_openai import _init_openai_client, clients
 
         try:
             auth = get_auth()
-            _init_openai_client(
-                "grok-subscription",
-                api_key=auth.access_token,
-                base_url=GROK_PROXY_URL,
-                default_headers={"x-grok-client-version": GROK_CLIENT_VERSION},
+            existing = clients.get("grok-subscription")
+            cached_key = (
+                getattr(existing, "_kwargs", {}).get("api_key")
+                if existing is not None
+                else None
             )
+            if cached_key != auth.access_token:
+                _init_openai_client(
+                    "grok-subscription",
+                    api_key=auth.access_token,
+                    base_url=GROK_PROXY_URL,
+                    default_headers={"x-grok-client-version": GROK_CLIENT_VERSION},
+                )
         except Exception:
             pass  # let stream_openai surface the auth error naturally
 
@@ -706,6 +981,7 @@ def _stream(
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
+            max_tokens_explicit=max_tokens_explicit,
         )
         return _StreamWithMetadata(gen, model)
     if provider == "anthropic":
@@ -789,8 +1065,15 @@ def _reply_stream(
     _chunk_hooks_active = bool(get_hooks(HookType.GENERATION_CHUNK))
     emit_active = on_token is not None or _chunk_hooks_active
 
+    chunk_hook_emitted = False
+    # Set when the reply was cut where the model wrote a tool result itself.
+    invented = False
+
     def _emit_chunk(text: str) -> None:
+        nonlocal chunk_hook_emitted
         if _chunk_hooks_active:
+            # TTS and similar hooks cannot roll back their external effects.
+            chunk_hook_emitted = True
             for _ in trigger_hook(HookType.GENERATION_CHUNK, chunk=text):
                 pass
         if on_token is not None:
@@ -827,18 +1110,53 @@ def _reply_stream(
 
     def _display_normal(text: str) -> None:
         for part in tool_display.feed(text):
-            rprint(part.render() if isinstance(part, ToolCodeDisplay) else part, end="")
+            _print_reply_part(part)
+            if isinstance(part, ToolCodeDisplay):
+                reply_line_done()  # renders whole lines
+            else:
+                reply_wrote(str(part))
 
-    # Create stream wrapper to capture metadata
-    stream = _stream(
-        messages,
-        model,
-        tools,
-        output_schema=output_schema,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        top_p=top_p,
-    )
+    def _flush_normal(keep_fence_prefix: bool = False) -> None:
+        """Show buffered normal chars, optionally holding back a fence prefix.
+
+        A line of backticks may still turn out to be the fence of a tool result
+        the model is writing itself. Showing it before the cut is decided would
+        leave it on screen, so a chunk boundary waits for the next char.
+        """
+        text = "".join(normal_display_buffer)
+        line = text[text.rfind("\n") + 1 :]
+        # All backticks, or a fence that has started: it may still be a result.
+        if (
+            keep_fence_prefix
+            and line
+            and (not line.strip("`") or line.startswith("```"))
+        ):
+            normal_display_buffer[:] = list(line)
+            text = text[: -len(line)]
+            if not text:
+                return
+        else:
+            normal_display_buffer.clear()
+        _display_normal(text)
+
+    def _display_thinking(text: str) -> None:
+        # Strip the whole line: a sequence spans several characters.
+        rprint(Text(strip_escape_sequences(text), style="dim"), end="")
+
+    # Creation can itself send a request (plugin/non-generator adapters).
+    try:
+        stream = _stream(
+            messages,
+            model,
+            tools,
+            output_schema=output_schema,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+        )
+    except Exception as exc:
+        mark_llm_reply_origin(exc)
+        raise
 
     def _chars_with_chunk_end(text_chunks):
         """Yield (char, is_last_in_chunk) — lets the loop flush once per chunk."""
@@ -855,13 +1173,28 @@ def _reply_stream(
                 if display_enabled:
                     rprint(f"{prompt_assistant(agent_name)}: \n", end="")
 
+            # The model may start writing a tool result itself: stop before the
+            # fence that opens it is shown or emitted (gptme/gptme#6520). A
+            # header line above it is out by then; holding every line back until
+            # the next one would delay all streaming.
+            if (
+                char == "\n"
+                and (cut := cut_while_streaming(output + char, messages)) is not None
+            ):
+                output, invented = cut, True
+                normal_display_buffer.clear()
+                line_buffer.clear()
+                think_display_buffer.clear()
+                _drain_toolbreak_stream(stream)
+                break
+
             # Capture thinking state before the tag-detection update below so
             # we can tell whether a transition happened at this newline.
             prev_thinking = are_thinking
 
             # Check for thinking tags before printing a newline
             if char == "\n" or not output:
-                last_line = output.rsplit("\n", 1)[-1]
+                last_line = output[output.rfind("\n") + 1 :]
                 if last_line.strip():
                     # print(f"(check line: {last_line})", end="")
                     pass
@@ -877,7 +1210,7 @@ def _reply_stream(
                     normal_display_buffer.clear()
                     # Print styled version
                     if display_enabled:
-                        rprint(f"[dim]{last_line}[/dim]", end="")
+                        rprint(Text(last_line, style="dim"), end="")
                     are_thinking = True
                     if on_thinking is not None:
                         on_thinking(True)
@@ -887,7 +1220,7 @@ def _reply_stream(
                     # no print_clear needed.
                     think_display_buffer.clear()
                     if display_enabled:
-                        rprint(f"[dim]{last_line}[/dim]", end="")
+                        rprint(Text(last_line, style="dim"), end="")
                     are_thinking = False
                     if on_thinking is not None:
                         on_thinking(False)
@@ -926,7 +1259,7 @@ def _reply_stream(
                         normal_display_buffer.clear()
                     if think_display_buffer:
                         # Emit the entire buffered line dimly in one shot.
-                        rprint(f"[dim]{''.join(think_display_buffer)}[/dim]", end="")
+                        _display_thinking("".join(think_display_buffer))
                         think_display_buffer.clear()
                     _display_normal(char)
             else:
@@ -989,15 +1322,18 @@ def _reply_stream(
             # of bursty terminal rendering (per-char syscall overhead).
             if _is_chunk_end and display_enabled:
                 if normal_display_buffer:
-                    _display_normal("".join(normal_display_buffer))
-                    normal_display_buffer.clear()
+                    _flush_normal(keep_fence_prefix=True)
                 sys.stdout.flush()
 
             # Trigger tool detection at cheap format-specific breakpoints.
             # Markdown tools need line completion; XML/tool formats can finish
             # before a trailing newline, so waiting only for "\n" can leak
             # extra assistant text past the breakpoint.
-            if break_on_tooluse and _tooluse_break_check_char(char):
+            if (
+                break_on_tooluse
+                and _tooluse_break_check_char(char)
+                and _may_complete_tooluse(output, char)
+            ):
                 # TODO: make this more robust/general, maybe with a callback that runs on each char/chunk
                 # pause inference on finished code-block, letting user run the command before continuing
                 # Use streaming=True to require blank line after code blocks during streaming
@@ -1021,13 +1357,41 @@ def _reply_stream(
             _display_normal("".join(normal_display_buffer))
             normal_display_buffer.clear()
         if display_enabled and think_display_buffer:
-            rprint(f"[dim]{''.join(think_display_buffer)}[/dim]", end="")
+            _display_thinking("".join(think_display_buffer))
             think_display_buffer.clear()
         if emit_active and line_buffer and not are_thinking:
             _emit_chunk("".join(line_buffer))
             line_buffer.clear()
+        if not invented and (cut := cut_invented_result(output, messages)) is not None:
+            output, invented = cut, True
+        if invented:
+            if display_enabled:
+                rprint(Text(f"\n{REMOVED_MARKER}"), end="")
+            if on_token is not None:
+                on_token(f"\n{REMOVED_MARKER}")
 
-    except KeyboardInterrupt:
+    except Exception as exc:
+        setattr(exc, _LLM_CHUNK_HOOK_EMITTED_ATTR, chunk_hook_emitted)
+        setattr(exc, _LLM_REPLY_OUTPUT_EMITTED_ATTR, bool(output))
+        setattr(
+            exc,
+            _LLM_REPLY_VISIBLE_OUTPUT_EMITTED_ATTR,
+            bool(output) and (display_enabled or emit_active),
+        )
+        raise
+    except KeyboardInterrupt as interrupt:
+        from .partial_reply import attach_partial_reply, partial_reply
+        from .recovery import recovery_active
+
+        # Shared replay is atomic: cancellation never returns a partial Message.
+        # The interrupt carries it instead, for the owner of the log to save.
+        # Preserve legacy interruption behavior for direct stream callers.
+        if recovery_active():
+            attach_partial_reply(
+                interrupt,
+                partial_reply(output, get_tool_format(), stream.metadata),
+            )
+            raise
         # Flush any chars buffered since the last chunk boundary so the terminal
         # shows everything received before the interrupt.
         if display_enabled and normal_display_buffer:
@@ -1068,6 +1432,7 @@ def _reply_stream(
             if pending := tool_display.finish():
                 rprint(Text(pending), end="")
         print_clear()
+        reply_line_done()
         if first_token_time:
             end_time = time.time()
             gen_time = max(
@@ -1093,7 +1458,31 @@ def _reply_stream(
                 meta["timings"] = timings
                 stream.metadata = cast(MessageMetadata, meta)
 
-    return Message("assistant", output, metadata=stream.metadata)
+    if not output.strip():
+        # Normal exhaustion with nothing usable: a zero-chunk stream (observed
+        # with positive output usage in metadata) must not become an empty
+        # assistant turn. Partial/interrupted output and reasoning-only text
+        # are non-empty here and are left alone.
+        from .recovery import EmptyStreamError
+
+        err = EmptyStreamError(model, stream.metadata, received_output=bool(output))
+        setattr(err, _LLM_CHUNK_HOOK_EMITTED_ATTR, chunk_hook_emitted)
+        # Tag here rather than relying on `reply()`'s outer handler: direct
+        # `_reply_stream` callers (e.g. the server session-step loop) bypass
+        # that handler and would otherwise miss the provider-recovery path.
+        mark_llm_reply_origin(
+            err,
+            output_emitted=bool(output),
+            visible_output_emitted=bool(output) and (display_enabled or emit_active),
+        )
+        raise err
+
+    metadata = stream.metadata
+    if invented:
+        metadata = cast(
+            MessageMetadata, {**(metadata or {}), "invented_result_removed": True}
+        )
+    return Message("assistant", output, metadata=metadata)
 
 
 @trace_function(name="llm.summarize", attributes={"component": "llm"})
@@ -1121,7 +1510,12 @@ def _summarize_str(content: str) -> str:
             f"Cannot summarize more than {model.context} tokens, got {len_tokens(messages, model.model)}"
         )
 
-    summary, _metadata = _chat_complete(messages, model.full, None)
+    summary, metadata = _chat_complete(messages, model.full, None)
+    if metadata and metadata.get("incomplete"):
+        raise RuntimeError(
+            "Summarization was cut off at the output token limit; retry with "
+            "less content or a larger max_tokens"
+        )
     if not summary:
         raise RuntimeError("Summarization produced no output")
     logger.debug(
@@ -1167,18 +1561,27 @@ def _summarize_helper(s: str, tok_max_start=400, tok_max_end=400) -> str:
     return summary
 
 
-def list_available_providers() -> list[tuple[Provider, str]]:
+def list_available_providers(
+    config: Config | None = None,
+) -> list[tuple[Provider, str]]:
     """
     List all available providers based on configured API keys or OAuth tokens.
+
+    Args:
+        config: Configuration to inspect. Defaults to the current context config.
 
     Returns:
         List of tuples (provider, auth_source) for configured providers.
         auth_source is an env var name for API key providers, or "oauth" for
         OAuth-based providers like openai-subscription.
     """
-    from ..credentials import STORED_CREDENTIALS_SOURCE, list_stored_credentials
+    from ..credentials import (
+        STORED_CREDENTIALS_SOURCE,
+        get_credentials_dir,
+        list_stored_credentials,
+    )
 
-    config = get_config()
+    config = config or get_config()
     available = []
     seen: set[str] = set()
 
@@ -1194,14 +1597,14 @@ def list_available_providers() -> list[tuple[Provider, str]]:
 
     # Check OAuth-based providers (no API key, use token file)
     # Note: compute path directly to avoid side-effecting mkdir in _get_token_storage_path()
-    _config_dir = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    _token_path = _config_dir / "gptme" / "oauth" / "openai_subscription.json"
+    _oauth_dir = get_credentials_dir() / "oauth"
+    _token_path = _oauth_dir / "openai_subscription.json"
     if _token_path.exists() and "openai-subscription" not in seen:
         available.append((cast(Provider, "openai-subscription"), "oauth"))
         seen.add("openai-subscription")
 
     # Grok subscription: check both gptme-stored tokens and grok CLI auth file
-    _grok_token_path = _config_dir / "gptme" / "oauth" / "grok_subscription.json"
+    _grok_token_path = _oauth_dir / "grok_subscription.json"
     _grok_cli_path = Path.home() / ".grok" / "auth.json"
     if (
         _grok_token_path.exists() or _grok_cli_path.exists()
@@ -1248,8 +1651,10 @@ def get_model_from_api_key(api_key: str) -> tuple[str, Provider, str] | None:
         return api_key, "openrouter", "OPENROUTER_API_KEY"
     if api_key.startswith("sk-"):
         return api_key, "openai", "OPENAI_API_KEY"
-    if api_key.startswith("AIza"):
+    if api_key.startswith(("AIza", "AQ.")):
         return api_key, "gemini", "GEMINI_API_KEY"
+    if api_key.startswith("gsk_"):
+        return api_key, "groq", "GROQ_API_KEY"
 
     return None
 

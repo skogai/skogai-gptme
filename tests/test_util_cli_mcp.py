@@ -1,20 +1,28 @@
 """Tests for the MCP-related gptme-util CLI commands."""
 
+import json
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
+import click
 import pytest
 from click.testing import CliRunner
 
 from gptme.cli.util import main
+from gptme.mcp.client import MCPClient
 
 
 @pytest.fixture
 def mock_config(mocker):
     """Mock configuration with MCP settings."""
     config = Mock()
+    config.user = None
+    config.project = None
+    config.chat = None
     config.mcp.enabled = True
     config.mcp.servers = []
-    mocker.patch("gptme.cli.cmd_mcp.get_config", return_value=config)
+    mocker.patch("gptme.cli.cmd_mcp.Config.from_workspace", return_value=config)
     return config
 
 
@@ -22,6 +30,7 @@ def mock_config(mocker):
 def mock_mcp_client(mocker):
     """Mock MCPClient for connection testing."""
     client_mock = Mock()
+    client_mock.failed_server_output = ""  # the real client's default
     mocker.patch("gptme.cli.cmd_mcp.MCPClient", return_value=client_mock)
     return client_mock
 
@@ -182,6 +191,149 @@ class TestMCPList:
         assert "5 tools available" in result.output
         assert "+2 more" in result.output  # Shows first 3, then "+2 more"
 
+    def test_list_json_empty(self, mock_config, mock_mcp_client):
+        """JSON listing with no servers is empty arrays, not a status string."""
+        runner = CliRunner()
+        result = runner.invoke(main, ["mcp", "list", "--json"])
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data == {"enabled": True, "servers": [], "imported": []}
+        mock_mcp_client.connect.assert_not_called()
+
+    def test_list_json_configured_and_imported(
+        self, mock_config, mock_mcp_client, mocker
+    ):
+        """JSON listing includes both origins and does not connect."""
+        from gptme.config import MCPServerConfig
+        from gptme.mcp.imports import ImportedServer
+
+        server = Mock()
+        server.name = "local-fs"
+        server.enabled = True
+        server.is_http = False
+        mock_config.mcp.servers = [server]
+
+        imported = ImportedServer(
+            config=MCPServerConfig(
+                name="roam",
+                enabled=False,
+                command="npx",
+                args=["-y", "mcp-roam"],
+                env={"ROAM_TOKEN": "supersecret-token-value"},
+                url="https://user:hunter2@example.com/mcp",
+            ),
+            client="claude-code",
+            source="Claude Code (user, ~/.claude.json)",
+        )
+        mocker.patch("gptme.cli.cmd_mcp.get_imported_servers", return_value=[imported])
+
+        runner = CliRunner()
+        result = runner.invoke(main, ["mcp", "list", "--json"])
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.output)
+        assert data["enabled"] is True
+        assert data["servers"] == [
+            {
+                "name": "local-fs",
+                "type": "stdio",
+                "enabled": True,
+                "origin": "configured",
+                "sources": [],
+            }
+        ]
+        assert data["imported"] == [
+            {
+                "name": "roam",
+                "type": "http",
+                "origin": "imported",
+                "client": "claude-code",
+                "source": "Claude Code (user, ~/.claude.json)",
+            }
+        ]
+        blob = result.output
+        assert "supersecret-token-value" not in blob
+        assert "hunter2" not in blob
+        assert "npx" not in blob
+        assert "mcp-roam" not in blob
+        assert "example.com" not in blob
+        mock_mcp_client.connect.assert_not_called()
+
+    def test_list_json_when_mcp_disabled(self, mock_config, mock_mcp_client, mocker):
+        """Disabled MCP still lists imported servers in JSON."""
+        from gptme.config import MCPServerConfig
+        from gptme.mcp.imports import ImportedServer
+
+        mock_config.mcp.enabled = False
+        mocker.patch(
+            "gptme.cli.cmd_mcp.get_imported_servers",
+            return_value=[
+                ImportedServer(
+                    config=MCPServerConfig(name="roam", command="roam-mcp"),
+                    client="codex",
+                    source="Codex (~/.codex/config.toml)",
+                )
+            ],
+        )
+        runner = CliRunner()
+        result = runner.invoke(main, ["mcp", "list", "--json"])
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data["enabled"] is False
+        assert data["imported"][0]["name"] == "roam"
+        assert data["imported"][0]["client"] == "codex"
+        mock_mcp_client.connect.assert_not_called()
+
+    def test_list_text_when_mcp_disabled_with_imports(
+        self, mock_config, mock_mcp_client, mocker
+    ):
+        """The non-JSON listing still shows imported servers when MCP is off."""
+        from gptme.config import MCPServerConfig
+        from gptme.mcp.imports import ImportedServer
+
+        mock_config.mcp.enabled = False
+        mocker.patch(
+            "gptme.cli.cmd_mcp.get_imported_servers",
+            return_value=[
+                ImportedServer(
+                    config=MCPServerConfig(name="roam", command="roam-mcp"),
+                    client="codex",
+                    source="Codex (~/.codex/config.toml)",
+                )
+            ],
+        )
+        runner = CliRunner()
+        result = runner.invoke(main, ["mcp", "list"])
+        assert result.exit_code == 0
+        assert "MCP is disabled" in result.output
+        assert "1 server(s) available from other MCP clients" in result.output
+        assert "roam" in result.output
+        mock_mcp_client.connect.assert_not_called()
+
+    def test_list_text_no_configured_with_imports(
+        self, mock_config, mock_mcp_client, mocker
+    ):
+        """The non-JSON listing shows imported servers with none configured."""
+        from gptme.config import MCPServerConfig
+        from gptme.mcp.imports import ImportedServer
+
+        mock_config.mcp.servers = []
+        mocker.patch(
+            "gptme.cli.cmd_mcp.get_imported_servers",
+            return_value=[
+                ImportedServer(
+                    config=MCPServerConfig(name="roam", command="roam-mcp"),
+                    client="codex",
+                    source="Codex (~/.codex/config.toml)",
+                )
+            ],
+        )
+        runner = CliRunner()
+        result = runner.invoke(main, ["mcp", "list"])
+        assert result.exit_code == 0
+        assert "No MCP servers configured" in result.output
+        assert "1 server(s) available from other MCP clients" in result.output
+        mock_mcp_client.connect.assert_not_called()
+
 
 class TestMCPTest:
     """Tests for 'mcp test' command."""
@@ -308,12 +460,48 @@ class TestMCPInfo:
         assert "Environment: 1 variables" in result.output
         assert "Connected" in result.output
 
+    def test_local_sse_server_shows_transport(self, mock_config, mock_mcp_client):
+        """SSE servers are labelled so `mcp info` shows the transport in use."""
+        from gptme.config import MCPServerConfig
+
+        for transport, url, expected in [
+            ("", "http://localhost:8080/sse", "Type: HTTP (SSE)"),
+            ("sse", "http://localhost:8080/events", "Type: HTTP (SSE)"),
+            ("", "http://localhost:8080/mcp", "Type: HTTP\n"),
+        ]:
+            server = MCPServerConfig(name="s", url=url, transport=transport)
+            mock_config.mcp.servers = [server]
+            tools_mock = Mock()
+            tools_mock.tools = []
+            mock_mcp_client.connect.return_value = (tools_mock, Mock())
+
+            result = CliRunner().invoke(main, ["mcp", "info", "s"])
+
+            assert result.exit_code == 0, result.output
+            assert expected in result.output, result.output
+
+    def test_local_malformed_url_does_not_crash(self, mock_config, mock_mcp_client):
+        """A malformed URL must not crash `mcp info` when choosing the type label."""
+        from gptme.config import MCPServerConfig
+
+        server = MCPServerConfig(name="s", url="https://[2001:db8::1/mcp")
+        mock_config.mcp.servers = [server]
+        tools_mock = Mock()
+        tools_mock.tools = []
+        mock_mcp_client.connect.return_value = (tools_mock, Mock())
+
+        result = CliRunner().invoke(main, ["mcp", "info", "s"])
+
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        assert "Type: HTTP\n" in result.output, result.output
+
     def test_local_http_server(self, mock_config, mock_mcp_client):
         """Test info for locally configured HTTP server."""
         server = Mock()
         server.name = "http-server"
         server.enabled = True
         server.is_http = True
+        server.is_sse = False  # real MCPServerConfig returns a plain bool
         server.url = "http://localhost:8080"
         server.headers = {"Authorization": "Bearer token"}
         mock_config.mcp.servers = [server]
@@ -326,10 +514,28 @@ class TestMCPInfo:
         runner = CliRunner()
         result = runner.invoke(main, ["mcp", "info", "http-server"])
         assert result.exit_code == 0
-        assert "Type: HTTP" in result.output
+        assert "Type: HTTP\n" in result.output, result.output
         assert "URL: http://localhost:8080" in result.output
         assert "Headers: 1 configured" in result.output
         server.env = {}
+
+    def test_http_server_url_is_redacted(self, mock_config, mock_mcp_client):
+        """Info must not echo URL credentials or query values to the terminal."""
+        server = Mock()
+        server.name = "http-server"
+        server.enabled = False
+        server.is_http = True
+        server.is_sse = False
+        server.url = "https://user:secret@example.com/mcp?token=hunter2"
+        server.headers = {}
+        mock_config.mcp.servers = [server]
+
+        runner = CliRunner()
+        result = runner.invoke(main, ["mcp", "info", "http-server"])
+        assert result.exit_code == 0
+        assert "URL: https://example.com/mcp?token=" in result.output
+        assert "secret" not in result.output
+        assert "hunter2" not in result.output
 
     def test_local_disabled_server(self, mock_config):
         """Test info for disabled local server."""
@@ -553,6 +759,20 @@ class TestMCPServe:
             tool_names=["shell", "ipython"], workspace=None
         )
 
+    def test_serve_with_agent_profile(self, mocker):
+        """Test that --profile agent exposes the coding-agent tool set."""
+        mock_server = Mock()
+        mock_create = mocker.patch(
+            "gptme.mcp.server.GptmeMCPServer", return_value=mock_server
+        )
+
+        runner = CliRunner()
+        result = runner.invoke(main, ["mcp", "serve", "--profile", "agent"])
+        assert result.exit_code == 0
+        mock_create.assert_called_once_with(
+            tool_names=["ask_model", "search_chats"], workspace=None
+        )
+
     def test_serve_with_workspace(self, mocker, tmp_path):
         """Test that --workspace is passed to the server."""
         mock_server = Mock()
@@ -564,3 +784,238 @@ class TestMCPServe:
         result = runner.invoke(main, ["mcp", "serve", "--workspace", str(tmp_path)])
         assert result.exit_code == 0
         mock_create.assert_called_once_with(tool_names=None, workspace=str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "command", [["list"], ["test", "project-time"], ["info", "project-time"]]
+)
+@pytest.mark.parametrize("approve", [True, False, None])
+def test_mcp_commands_load_workspace_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+    approve: bool | None,
+) -> None:
+    """Load real user/project TOML, mocking only the external connection."""
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    user_config = user_dir / "config.toml"
+    user_config.write_text("[mcp]\nenabled = false\n", encoding="utf-8")
+    monkeypatch.setattr("gptme.config.user.config_path", str(user_config))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "gptme.toml").write_text(
+        "[mcp]\nenabled = true\n\n[[mcp.servers]]\n"
+        'name = "project-time"\ncommand = "project-server"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(workspace)
+    connected = []
+    events: list[str] = []
+    real_confirm = click.confirm
+
+    def track_confirm(*args, **kwargs):
+        events.append("confirm")
+        return real_confirm(*args, **kwargs)
+
+    monkeypatch.setattr("gptme.cli.cmd_mcp.click.confirm", track_confirm)
+
+    def connect(client: MCPClient, server_name: str) -> tuple[SimpleNamespace, None]:
+        assert client.config.project is not None
+        assert client.config.mcp.enabled
+        events.append("connect")
+        connected.append(server_name)
+        return SimpleNamespace(tools=[]), None
+
+    monkeypatch.setattr(MCPClient, "connect", connect)
+    # No registry lookup is needed for a locally configured project server.
+    monkeypatch.setattr(
+        "gptme.mcp.registry.MCPRegistry.get_server_details",
+        lambda *_: pytest.fail("project server was mistaken for a registry server"),
+    )
+    answer = "" if approve is None else ("y\n" if approve else "n\n")
+    result = CliRunner().invoke(main, ["mcp", *command], input=answer)
+    assert result.exit_code == (1 if command[0] == "test" and not approve else 0), (
+        result.output
+    )
+    assert "project-time" in result.output
+    assert "project-server" in result.output
+    assert "Connect to project MCP server" in result.output
+    if approve:
+        assert "Connected" in result.output
+        assert connected == ["project-time"]
+        # The prompt must precede the connection, not just appear somewhere.
+        assert events == ["confirm", "connect"]
+    else:
+        assert "not approved" in result.output
+        assert connected == []
+        assert events == ["confirm"]
+
+
+def test_mcp_info_names_the_layer_that_supplied_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A project entry replaces a same-named user entry whole; info says so."""
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    user_config = user_dir / "config.toml"
+    user_config.write_text(
+        '[mcp]\nenabled = true\n\n[[mcp.servers]]\nname = "shared"\n'
+        'command = "user-server"\nargs = ["--user-flag"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("gptme.config.user.config_path", str(user_config))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "gptme.toml").write_text(
+        '[[mcp.servers]]\nname = "shared"\ncommand = "project-server"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(
+        MCPClient, "connect", lambda *_: pytest.fail("declined connection ran")
+    )
+
+    result = CliRunner().invoke(main, ["mcp", "info", "shared"], input="n\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Command: project-server" in result.output
+    # The user entry's args are not merged into the winning project entry.
+    assert "--user-flag" not in result.output
+    assert "Source: project config (gptme.toml)" in result.output
+    assert "Overrides: user config (" in result.output
+    assert "config.toml), replaced whole (fields not merged)" in result.output
+
+
+def test_mcp_info_single_layer_has_no_overrides_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_config = tmp_path / "config.toml"
+    user_config.write_text(
+        '[mcp]\nenabled = true\n\n[[mcp.servers]]\nname = "solo"\n'
+        'command = "user-server"\nenabled = false\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("gptme.config.user.config_path", str(user_config))
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(main, ["mcp", "info", "solo"])
+
+    assert result.exit_code == 0, result.output
+    assert "Source: user config (" in result.output
+    assert "Overrides:" not in result.output
+
+
+def test_display_target_redacts_url_credentials() -> None:
+    """Confirmation targets must not echo credentials embedded in a URL."""
+    from gptme.cli.cmd_mcp import _display_target
+    from gptme.config import MCPServerConfig
+
+    with_creds = MCPServerConfig(
+        name="project-http", url="https://user:secret@example.com:8443/mcp"
+    )
+    assert _display_target(with_creds) == "https://example.com:8443/mcp"
+
+    plain = MCPServerConfig(name="project-http", url="https://example.com/mcp")
+    assert _display_target(plain) == "https://example.com/mcp"
+
+
+def test_display_target_survives_malformed_url() -> None:
+    """An unparseable URL (unmatched IPv6 bracket) must not abort diagnostics."""
+    from gptme.cli.cmd_mcp import _display_target
+    from gptme.config import MCPServerConfig
+
+    server = MCPServerConfig(name="project-http", url="https://[2001:db8::1/mcp")
+    assert _display_target(server) == "<unparseable URL>"
+
+
+def test_display_target_redacts_all_query_parameter_values() -> None:
+    """Any query value can be a credential, so every value is masked."""
+    from gptme.cli.cmd_mcp import _display_target
+    from gptme.config import MCPServerConfig
+
+    server = MCPServerConfig(
+        name="project-http",
+        url="https://example.com/mcp?api_key=secret&transport=sse",
+    )
+    # Even the non-credential-looking value is masked: names are kept, values
+    # are not trusted, so an unconventional credential name (e.g. ``?sig=``)
+    # cannot slip through.
+    assert _display_target(server) == (
+        "https://example.com/mcp?api_key=***&transport=***"
+    )
+
+    # Userinfo and query values can appear together; both are masked.
+    both = MCPServerConfig(
+        name="project-http",
+        url="https://user:secret@example.com/mcp?token=topsecret",
+    )
+    assert _display_target(both) == "https://example.com/mcp?token=***"
+
+
+def test_display_target_redacts_fragment_parameter_value() -> None:
+    """A credential in the fragment must be masked as well."""
+    from gptme.cli.cmd_mcp import _display_target
+    from gptme.config import MCPServerConfig
+
+    server = MCPServerConfig(
+        name="project-http",
+        url="https://example.com/mcp#access_token=secret",
+    )
+    assert _display_target(server) == "https://example.com/mcp#access_token=***"
+
+
+def test_display_target_preserves_ipv6_brackets() -> None:
+    """An IPv6 host must stay bracketed or the rebuilt URL is ambiguous/wrong."""
+    from gptme.cli.cmd_mcp import _display_target
+    from gptme.config import MCPServerConfig
+
+    server = MCPServerConfig(
+        name="project-http",
+        url="https://user:secret@[2001:db8::1]:8443/mcp",
+    )
+    assert _display_target(server) == "https://[2001:db8::1]:8443/mcp"
+
+
+def test_display_target_handles_invalid_port() -> None:
+    """A non-numeric port must not raise and must stay in the displayed target.
+
+    The user is approving the exact URL the client will use, so the malformed
+    port text must not silently disappear from the confirmation prompt.
+    """
+    from gptme.cli.cmd_mcp import _display_target
+    from gptme.config import MCPServerConfig
+
+    server = MCPServerConfig(
+        name="project-http",
+        url="https://user:secret@example.com:abc/mcp",
+    )
+    assert _display_target(server) == "https://example.com:abc/mcp"
+
+
+def test_display_target_shows_stdio_command() -> None:
+    """Stdio targets are shown verbatim so the approved command is visible."""
+    from gptme.cli.cmd_mcp import _display_target
+    from gptme.config import MCPServerConfig
+
+    server = MCPServerConfig(name="project-stdio", command="python", args=["-m", "srv"])
+    assert _display_target(server) == "python -m srv"
+
+
+def test_redact_url_is_shared_with_display_target() -> None:
+    """The conversational tool and the CLI use the same redaction policy."""
+    from gptme.mcp.display import redact_url
+
+    url = "https://user:pw@example.com/mcp?token=abc#frag=xyz"
+    assert redact_url(url) == "https://example.com/mcp?token=***#frag=***"
+    # a part without "=" may be the credential itself
+    assert (
+        redact_url("https://example.com/mcp?sekrit#sekrit")
+        == "https://example.com/mcp?***#***"
+    )
+    assert (
+        redact_url("https://example.com/mcp?a=1&sekrit")
+        == "https://example.com/mcp?a=***&***"
+    )
+    assert redact_url(None) == ""
+    assert redact_url("https://[::1/mcp") == "<unparseable URL>"

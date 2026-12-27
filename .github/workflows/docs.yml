@@ -11,24 +11,64 @@ on:
   pull_request:
     branches:
       - master
+    # Drafts skip this workflow; ready_for_review starts it when one is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
+    # The web UI, desktop app, tests (except the two fixtures docs
+    # literalinclude) and other workflows aren't part of the docs build.
+    # Order matters: the last matching pattern wins.
+    paths:
+      - '**'
+      - '!webui/**'
+      - '!tauri/**'
+      - '!tests/**'
+      - 'tests/fixtures/**'
+      - '!.github/**'
+      - '.github/workflows/docs.yml'
+      - '.github/actions/apt-install/**'
+      - '!.pre-commit-config.yaml'
+  # Daily rebuild so gptme.org/stats/ (and the stars count in the header) picks
+  # up the numbers gptme/stats collects at 04:17 UTC, without committing data here.
+  schedule:
+    - cron: '7 5 * * *'
+  # Also dispatched on master by the refresh-downloads jobs in tauri.yml and
+  # build.yml after a release's assets are uploaded, so the links prerendered
+  # into gptme.org/downloads/ include them.
+  workflow_dispatch:
+
+# Cancel a PR's older runs when it gets a new push (they're superseded).
+# Master pushes share one group without cancel-in-progress: a running master
+# run finishes, but a queued one is replaced by the newer push, so a burst of
+# merges runs once on the latest commit instead of once per commit. Test keeps
+# one group per master commit (its slow suite attributes regressions). Here the
+# daily schedule and manual dispatches join the same per-ref group as pushes, so
+# an older scheduled build can never deploy after a newer master build.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Read-only: checkout and the eval-results fetch only read the repo, and
+    # caching/artifact upload use the Actions runtime token, not GITHUB_TOKEN.
+    # npm dependency scripts in `make site` must not get a writable token.
+    # Only the deploy job below needs contents: write.
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-
-      - name: Install poetry
-        run: |
-          pipx install poetry
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
         with:
+          fetch-depth: 0  # Arewetiny samples recent Git history.
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          prune-cache: true
           python-version: '3.12'
-          cache: 'poetry'
 
       - name: Use Node.js 22
         uses: actions/setup-node@v7
@@ -38,8 +78,9 @@ jobs:
           cache-dependency-path: site/next/package-lock.json
 
       - name: Install apt/dpkg dependencies
-        run: |
-          sudo apt-get install -y cloc hyperfine
+        uses: ./.github/actions/apt-install
+        with:
+          packages: cloc hyperfine
 
       - name: Write dummy gptme config
         run: |
@@ -47,21 +88,24 @@ jobs:
           echo -e '[prompt]\nabout_user = "testing"\nresponse_preference = "just testing"\n\n[env]\nOPENAI_API_KEY="sk-dummy-key"' > ~/.config/gptme/config.toml
 
       - name: Install dependencies
-        run: |
-          poetry install -E browser -E server
+        run: uv sync --extra browser --extra server --frozen
 
       - name: Fetch eval results for leaderboard
         run: |
           # Fetch eval results from the dedicated eval-results branch
           # so the docs build can generate the model leaderboard table
           git fetch origin eval-results --depth=1 || true
-          git checkout origin/eval-results -- eval_results/ || echo "No eval results available"
+          git restore --source=origin/eval-results --worktree -- eval_results/ || echo "No eval results available"
 
       - name: Build docs
         run: make docs
 
       - name: Build site
         run: make site
+        env:
+          # Release data for /downloads/ (site/next): authenticated API calls aren't
+          # subject to the shared runner IP's 60/h unauthenticated limit.
+          GITHUB_TOKEN: ${{ github.token }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -73,6 +117,7 @@ jobs:
   deploy:
     name: deploy
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [build]
     if: github.ref == 'refs/heads/master'
     concurrency:

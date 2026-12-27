@@ -68,29 +68,11 @@ export function parser_write(p: Parser, chunk: string): void;
  * @typedef {Renderer_Add_Text <Default_Renderer_Data>} Default_Renderer_Add_Text
  * @typedef {Renderer_Set_Attr <Default_Renderer_Data>} Default_Renderer_Set_Attr
  */
-/**
- * @param   {HTMLElement     } root
- * @returns {Default_Renderer} */
-export function default_renderer(root: HTMLElement): Default_Renderer;
 export function default_add_token(data: Default_Renderer_Data, type: Token): void;
 export function default_end_token(data: Default_Renderer_Data): void;
 export function default_add_text(data: Default_Renderer_Data, text: string): void;
 export function default_set_attr(data: Default_Renderer_Data, type: Attr, value: string): void;
-/**
- * @typedef {undefined} Logger_Renderer_Data
- *
- * @typedef {Renderer          <Logger_Renderer_Data>} Logger_Renderer
- * @typedef {Renderer_Add_Token<Logger_Renderer_Data>} Logger_Renderer_Add_Token
- * @typedef {Renderer_End_Token<Logger_Renderer_Data>} Logger_Renderer_End_Token
- * @typedef {Renderer_Add_Text <Logger_Renderer_Data>} Logger_Renderer_Add_Text
- * @typedef {Renderer_Set_Attr <Logger_Renderer_Data>} Logger_Renderer_Set_Attr
- */
-/** @returns {Logger_Renderer} */
-export function logger_renderer(): Logger_Renderer;
-export function logger_add_token(data: undefined, type: Token): void;
-export function logger_end_token(data: undefined): void;
-export function logger_add_text(data: undefined, text: string): void;
-export function logger_set_attr(data: undefined, type: Attr, value: string): void;
+export function default_unwrap_token(data: Default_Renderer_Data, literal: string): void;
 export const DOCUMENT: 1;
 export const PARAGRAPH: 2;
 export const HEADING_1: 3;
@@ -181,6 +163,7 @@ export type Renderer_Add_Token<T> = (data: T, type: Token) => void;
 export type Renderer_End_Token<T> = (data: T) => void;
 export type Renderer_Add_Text<T> = (data: T, text: string) => void;
 export type Renderer_Set_Attr<T> = (data: T, type: Attr, value: string) => void;
+export type Renderer_Unwrap_Token<T> = (data: T, literal: string) => void;
 /**
  * The renderer interface.
  */
@@ -205,6 +188,10 @@ export type Renderer<T> = {
    * Set additional attributes of current token eg. the link url.
    */
   set_attr: Renderer_Set_Attr<T>;
+  /**
+   * End a token that was never closed, restoring its delimiter.
+   */
+  unwrap_token?: Renderer_Unwrap_Token<T>;
 };
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type Any_Renderer = Renderer<any>;
@@ -217,12 +204,6 @@ export type Default_Renderer_Add_Token = Renderer_Add_Token<Default_Renderer_Dat
 export type Default_Renderer_End_Token = Renderer_End_Token<Default_Renderer_Data>;
 export type Default_Renderer_Add_Text = Renderer_Add_Text<Default_Renderer_Data>;
 export type Default_Renderer_Set_Attr = Renderer_Set_Attr<Default_Renderer_Data>;
-export type Logger_Renderer_Data = undefined;
-export type Logger_Renderer = Renderer<Logger_Renderer_Data>;
-export type Logger_Renderer_Add_Token = Renderer_Add_Token<Logger_Renderer_Data>;
-export type Logger_Renderer_End_Token = Renderer_End_Token<Logger_Renderer_Data>;
-export type Logger_Renderer_Add_Text = Renderer_Add_Text<Logger_Renderer_Data>;
-export type Logger_Renderer_Set_Attr = Renderer_Set_Attr<Logger_Renderer_Data>;
 export type Parser = {
   /**
    * - {@link Renderer} interface
@@ -236,6 +217,16 @@ export type Parser = {
    * - Characters for identifying tokens
    */
   pending: string;
+  /** Character before pending, retained across writes. */
+  previous_char: string;
+  /** Character before the current underscore run. */
+  underscore_left: string;
+  /** Incomplete Unicode code point at a write boundary. */
+  high_surrogate: string;
+  /** Trailing underscores of a raw URL not yet rendered. */
+  url_underscores: number;
+  /** Raw URL or link destination read so far, kept out of pending. */
+  url: string;
   /**
    * - Current token and it's parents (a slice of a tree)
    */
@@ -269,5 +260,9 @@ export type Parser = {
    */
   hr_chars: number;
   table_state: number;
+  /** Text was already flushed on the current line */
+  line_has_text: boolean;
+  /** Opener of the open equation, if it began after text */
+  eq_literal: string;
 };
 //# sourceMappingURL=smd.d.ts.map
