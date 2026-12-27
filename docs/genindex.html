@@ -2,47 +2,53 @@
 <!DOCTYPE html>
 
 
-<html lang="en" data-content_root="./" >
+<html lang="en" data-content_root="./" data-theme="auto">
 
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Index &#8212; gptme</title>
+
   
   
   
   <script data-cfasync="false">
-    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
-    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "auto";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "auto";
   </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="_static/styles/theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/bootstrap.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/pydata-sphinx-theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-
-  
-  <link href="_static/vendor/fontawesome/6.5.2/css/all.min.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-  <link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-solid-900.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-brands-400.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-regular-400.woff2" />
+  <link href="_static/styles/theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
-    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=eba8b062" />
-    <link rel="stylesheet" type="text/css" href="_static/asciinema-player_3.12.1.css" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=3a28e17f" />
+    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=4418a689" />
+    <link rel="stylesheet" type="text/css" href="_static/asciinema-player_3.12.1.css?v=ab443ba2" />
+    <link rel="stylesheet" type="text/css" href="_static/tokens.css?v=c7a7eccf" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=4d08ded9" />
   
+  <!-- So that users can add custom icons -->
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b" />
-<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b" />
-  <script src="_static/vendor/fontawesome/6.5.2/js/all.min.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9" />
 
     <script src="_static/documentation_options.js?v=9eb32ce0"></script>
     <script src="_static/doctools.js?v=9bcbadda"></script>
     <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
-    <script src="_static/asciinema-player_3.12.1.js"></script>
-    <script src="_static/scripts/sphinx-book-theme.js?v=887ef09a"></script>
+    <script src="_static/asciinema-player_3.12.1.js?v=a76e5cb3"></script>
+    <script src="_static/scripts/sphinx-book-theme.js?v=fab101a9"></script>
     <script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.12.1/dist/mermaid.esm.min.mjs";
+
+
 
 
 
@@ -399,40 +405,32 @@ mermaid.initialize(
 window.addEventListener("load", load);
 window.runMermaid = runMermaid;</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'genindex';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <script data-cf-beacon="{&quot;token&quot;: &quot;eda0bf4f83cc4d48817a028cdede9a51&quot;}" defer="defer" src="https://static.cloudflareinsights.com/beacon.min.js"></script>
     <link rel="canonical" href="https://gptme.org/docs/genindex.html" />
-    <link rel="icon" href="_static/logo.png"/>
+    <link rel="icon" href="_static/icon.svg"/>
     <link rel="index" title="Index" href="#" />
     <link rel="search" title="Search" href="search.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
   </head>
-  
-  
-  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
-
+  <body data-default-mode="auto">
   
   
   <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
   
   <div id="pst-scroll-pixel-helper"></div>
   
   <button type="button" class="btn rounded-pill" id="pst-back-to-top">
     <i class="fa-solid fa-arrow-up"></i>Back to top</button>
-
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-primary-sidebar-checkbox"/>
-  <label class="overlay overlay-primary" for="pst-primary-sidebar-checkbox"></label>
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-secondary-sidebar-checkbox"/>
-  <label class="overlay overlay-secondary" for="pst-secondary-sidebar-checkbox"></label>
   
-  <div class="search-button__wrapper">
-    <div class="search-button__overlay"></div>
-    <div class="search-button__search-container">
+  
+  <dialog id="pst-search-dialog">
+    
 <form class="bd-search d-flex align-items-center"
       action="search.html"
       method="get">
@@ -440,7 +438,6 @@ window.runMermaid = runMermaid;</script>
   <input type="search"
          class="form-control"
          name="q"
-         id="search-input"
          placeholder="Search..."
          aria-label="Search..."
          autocomplete="off"
@@ -448,15 +445,15 @@ window.runMermaid = runMermaid;</script>
          autocapitalize="off"
          spellcheck="false"/>
   <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
-</form></div>
-  </div>
+</form>
+  </dialog>
 
   <div class="pst-async-banner-revealer d-none">
   <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
 </div>
 
   
-    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
     </header>
   
 
@@ -467,7 +464,8 @@ window.runMermaid = runMermaid;</script>
       
         
       
-      <div class="bd-sidebar-primary bd-sidebar">
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
         
 
   
@@ -496,22 +494,34 @@ window.runMermaid = runMermaid;</script>
       
     
     
-    <img src="_static/logo.png" class="logo__image only-light" alt="gptme - Home"/>
-    <script>document.write(`<img src="_static/logo.png" class="logo__image only-dark" alt="gptme - Home"/>`);</script>
+    <img src="_static/icon.svg" class="logo__image only-light" alt=""/>
+    <img src="_static/icon.svg" class="logo__image only-dark pst-js-only" alt=""/>
   
+  
+    <p class="title logo__title">gptme</p>
   
 </a></div>
+        <div class="sidebar-primary-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://gptme.org/" title="gptme.org" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-solid fa-house fa-lg" aria-hidden="true"></i><span class="visually-hidden">gptme.org</span></a>
+        </li>
+</ul></div>
         <div class="sidebar-primary-item">
 
- <script>
- document.write(`
-   <button class="btn search-button-field search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="fa-solid fa-magnifying-glass"></i>
-    <span class="search-button__default-text">Search</span>
-    <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
-   </button>
- `);
- </script></div>
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button></div>
         <div class="sidebar-primary-item"><nav class="bd-links bd-docs-nav" aria-label="Main">
     <div class="bd-toc-item navbar-nav active">
         <p aria-level="2" class="caption" role="heading"><span class="caption-text">Introduction</span></p>
@@ -556,6 +566,8 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l2"><a class="reference internal" href="tools/patch.html">Patch</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/morph.html">Morph</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/hashline-edit.html">Hashline Edit</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/patch-many.html">Patch many</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/convert.html">Convert</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/python.html">Python</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/shell.html">Shell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/gh.html">GitHub (gh)</a></li>
@@ -570,19 +582,26 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l2"><a class="reference internal" href="tools/choice.html">Choice</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/elicit.html">Elicit</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/form.html">Form</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/feedback.html">Feedback</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/tmux.html">Tmux</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/subagent.html">Subagent</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/jobs.html">Jobs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/complete.html">Complete</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/restart.html">Restart</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/vent.html">Vent</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/request-tool-change.html">Request Tool Change</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/watch.html">Watch</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/progress.html">Progress</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/clarify.html">Clarify</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/lessons.html">Lessons</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/todo.html">Todo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/memory.html">Memory</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/mcp.html">MCP</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Commands</a></li>
 <li class="toctree-l1"><a class="reference internal" href="automation.html">Automation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="docker.html">Docker</a></li>
 <li class="toctree-l1"><a class="reference internal" href="security.html">Security</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Interfaces</span></p>
@@ -591,7 +610,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme.html">gptme</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-server.html">gptme-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-tui.html">gptme-tui</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">gptme-util</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">Recovering chat message content</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/agents.html">Agent Commands</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-mcp-server.html">gptme-mcp-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/setup.html">Setup and Diagnostics</a></li>
@@ -635,6 +654,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="plugins.html">Plugin System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="custom_tool.html">Custom Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="hooks.html">Hooks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="guards.html">Command Guards</a></li>
 <li class="toctree-l1"><a class="reference internal" href="mcp.html">MCP</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
@@ -656,6 +676,7 @@ window.runMermaid = runMermaid;</script>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="context-compression.html">Context Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="transport-recovery.html">Transport recovery boundaries</a></li>
 <li class="toctree-l1"><a class="reference internal" href="evals.html">Evals</a></li>
 <li class="toctree-l1"><a class="reference internal" href="finetuning.html">Finetuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="glossary.html">Glossary</a></li>
@@ -664,17 +685,26 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l2"><a class="reference internal" href="design/elicitation.html">Generalized Elicitation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/ptc-tool-interface.html">Programmatic Tool Calling (PTC)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/transcript-persistence.html">Transcript Persistence</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/file-backed-output.html">File-Backed Tool Output (proposed)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/conversation-workers.html">Conversation Workers and Wake Delivery (research)</a></li>
 </ul>
 </details></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="philosophy.html">Philosophy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="alternatives.html">Alternatives</a></li>
 <li class="toctree-l1"><a class="reference internal" href="projects.html">Projects</a></li>
 <li class="toctree-l1"><a class="reference internal" href="arewetiny.html">Are we tiny?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="misc/acronyms.html">What does “gptme” stand for?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="timeline.html">Timeline</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="changelog.html">Changelog</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.39.0.html">v0.39.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.38.0.html">v0.38.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.37.0.html">v0.37.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.36.0.html">v0.36.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.1.html">v0.35.1</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.0.html">v0.35.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.34.0.html">v0.34.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.33.0.html">v0.33.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.32.1.html">v0.32.1</a></li>
@@ -747,9 +777,14 @@ window.runMermaid = runMermaid;</script>
   
   
   <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
   </div>
-  
-  <div id="rtd-footer-container"></div>
 
 
       </div>
@@ -799,7 +834,7 @@ window.runMermaid = runMermaid;</script>
 
 
 <button onclick="toggleFullScreen()"
-  class="btn btn-sm btn-fullscreen-button"
+  class="btn btn-sm btn-fullscreen-button pst-navbar-icon"
   title="Fullscreen mode"
   data-bs-placement="bottom" data-bs-toggle="tooltip"
 >
@@ -813,24 +848,23 @@ window.runMermaid = runMermaid;</script>
 
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button" title="light/dark" aria-label="light/dark" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light"></i>
-    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark"></i>
-    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"></i>
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
   </button>
-`);
-</script>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div>
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm pst-navbar-icon search-button search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button class="btn btn-sm pst-navbar-icon search-button search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <i class="fa-solid fa-magnifying-glass fa-lg"></i>
-  </button>
-`);
-</script>
+</button>
 
 </div></div>
       
@@ -889,6 +923,13 @@ document.write(`
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
       <li>
+    --acp
+
+      <ul>
+        <li><a href="cli/gptme-tui.html#cmdoption-gptme-tui-acp">gptme-tui command line option</a>
+</li>
+      </ul></li>
+      <li>
     --adversarial
 
       <ul>
@@ -921,24 +962,17 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    --allow-hosts
+
+      <ul>
+        <li><a href="cli/gptme.html#cmdoption-gptme-allow-hosts">gptme command line option</a>
+</li>
+      </ul></li>
+      <li>
     --allowed-hosts
 
       <ul>
         <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-allowed-hosts">gptme-server-serve command line option</a>
-</li>
-      </ul></li>
-      <li>
-    --architect
-
-      <ul>
-        <li><a href="cli/gptme.html#cmdoption-gptme-architect">gptme command line option</a>
-</li>
-      </ul></li>
-      <li>
-    --architect-model
-
-      <ul>
-        <li><a href="cli/gptme.html#cmdoption-gptme-architect-model">gptme command line option</a>
 </li>
       </ul></li>
       <li>
@@ -956,19 +990,19 @@ document.write(`
 </li>
       </ul></li>
       <li>
-    --auto-accept-architect
-
-      <ul>
-        <li><a href="cli/gptme.html#cmdoption-gptme-auto-accept-architect">gptme command line option</a>
-</li>
-      </ul></li>
-      <li>
     --available
 
       <ul>
         <li><a href="cli/gptme-util.html#cmdoption-gptme-util-models-list-available">gptme-util-models-list command line option</a>
 </li>
         <li><a href="cli/gptme-util.html#cmdoption-gptme-util-tools-list-available">gptme-util-tools-list command line option</a>
+</li>
+      </ul></li>
+      <li>
+    --budget
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-budget">gptme-cloud-run command line option</a>
 </li>
       </ul></li>
       <li>
@@ -1004,6 +1038,13 @@ document.write(`
 
       <ul>
         <li><a href="cli/gptme.html#cmdoption-gptme-context">gptme command line option</a>
+</li>
+      </ul></li>
+      <li>
+    --context-budget
+
+      <ul>
+        <li><a href="cli/gptme.html#cmdoption-gptme-context-budget">gptme command line option</a>
 </li>
       </ul></li>
       <li>
@@ -1046,6 +1087,13 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    --default-workspace
+
+      <ul>
+        <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-default-workspace">gptme-server-serve command line option</a>
+</li>
+      </ul></li>
+      <li>
     --description
 
       <ul>
@@ -1057,13 +1105,6 @@ document.write(`
 
       <ul>
         <li><a href="cli/gptme-util.html#cmdoption-gptme-util-providers-list-discover">gptme-util-providers-list command line option</a>
-</li>
-      </ul></li>
-      <li>
-    --editor-model
-
-      <ul>
-        <li><a href="cli/gptme.html#cmdoption-gptme-editor-model">gptme command line option</a>
 </li>
       </ul></li>
       <li>
@@ -1107,6 +1148,8 @@ document.write(`
       <ul>
         <li><a href="cli/agents.html#cmdoption-gptme-agent-doctor-fix">gptme-agent-doctor command line option</a>
 </li>
+        <li><a href="cli/setup.html#cmdoption-gptme-doctor-fix">gptme-doctor command line option</a>
+</li>
       </ul></li>
       <li>
     --follow
@@ -1141,10 +1184,10 @@ document.write(`
 </li>
       </ul></li>
       <li>
-    --gear
+    --grant-id
 
       <ul>
-        <li><a href="cli/gptme.html#cmdoption-gptme-gear">gptme command line option</a>
+        <li><a href="cli/gptme-server.html#cmdoption-gptme-server-a2a-repair-grant-id">gptme-server-a2a-repair command line option</a>
 </li>
       </ul></li>
       <li>
@@ -1152,6 +1195,13 @@ document.write(`
 
       <ul>
         <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-host">gptme-server-serve command line option</a>
+</li>
+      </ul></li>
+      <li>
+    --idempotency-key
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-idempotency-key">gptme-cloud-run command line option</a>
 </li>
       </ul></li>
       <li>
@@ -1194,13 +1244,6 @@ document.write(`
 </li>
       </ul></li>
       <li>
-    --injection-hygiene
-
-      <ul>
-        <li><a href="cli/gptme.html#cmdoption-gptme-injection-hygiene">gptme command line option</a>
-</li>
-      </ul></li>
-      <li>
     --inline
 
       <ul>
@@ -1226,6 +1269,12 @@ document.write(`
 
       <ul>
         <li><a href="cli/agents.html#cmdoption-gptme-agent-scan-json">gptme-agent-scan command line option</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-cancel-json">gptme-cloud-cancel command line option</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-json">gptme-cloud-run command line option</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-status-json">gptme-cloud-status command line option</a>
 </li>
         <li><a href="cli/evaluation.html#cmdoption-gptme-dataset-stats-json">gptme-dataset-stats command line option</a>
 </li>
@@ -1334,13 +1383,6 @@ document.write(`
 </li>
       </ul></li>
       <li>
-    --manifest-dir
-
-      <ul>
-        <li><a href="cli/gptme.html#cmdoption-gptme-manifest-dir">gptme command line option</a>
-</li>
-      </ul></li>
-      <li>
     --markdown
 
       <ul>
@@ -1369,6 +1411,13 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    --max-turns
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-max-turns">gptme-cloud-run command line option</a>
+</li>
+      </ul></li>
+      <li>
     --min-commits
 
       <ul>
@@ -1387,6 +1436,8 @@ document.write(`
 
       <ul>
         <li><a href="cli/gptme.html#cmdoption-gptme-m">gptme command line option</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-model">gptme-cloud-run command line option</a>
 </li>
         <li><a href="cli/evaluation.html#cmdoption-gptme-eval-m">gptme-eval command line option</a>
 </li>
@@ -1430,10 +1481,23 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    --new
+
+      <ul>
+        <li><a href="cli/gptme.html#cmdoption-gptme-new">gptme command line option</a>
+</li>
+      </ul></li>
+      <li>
     --no-browser
 
       <ul>
+        <li><a href="cli/setup.html#cmdoption-gptme-auth-grok-subscription-no-browser">gptme-auth-grok-subscription command line option</a>
+</li>
         <li><a href="cli/setup.html#cmdoption-gptme-auth-login-no-browser">gptme-auth-login command line option</a>
+</li>
+        <li><a href="cli/setup.html#cmdoption-gptme-auth-openai-subscription-no-browser">gptme-auth-openai-subscription command line option</a>
+</li>
+        <li><a href="cli/setup.html#cmdoption-gptme-auth-openrouter-no-browser">gptme-auth-openrouter command line option</a>
 </li>
       </ul></li>
       <li>
@@ -1525,6 +1589,13 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    --out
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-fetch-out">gptme-cloud-fetch command line option</a>
+</li>
+      </ul></li>
+      <li>
     --output
 
       <ul>
@@ -1557,8 +1628,6 @@ document.write(`
         <li><a href="cli/gptme-util.html#cmdoption-gptme-util-llm-generate-output-format">gptme-util-llm-generate command line option</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     --parallel
 
@@ -1566,6 +1635,8 @@ document.write(`
         <li><a href="cli/evaluation.html#cmdoption-gptme-eval-p">gptme-eval command line option</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     --path
 
@@ -1576,10 +1647,24 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    --persist
+
+      <ul>
+        <li><a href="cli/gptme.html#cmdoption-gptme-persist">gptme command line option</a>
+</li>
+      </ul></li>
+      <li>
     --platform
 
       <ul>
         <li><a href="cli/agents.html#cmdoption-gptme-service-init-platform">gptme-service-init command line option</a>
+</li>
+      </ul></li>
+      <li>
+    --poll
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-poll">gptme-cloud-run command line option</a>
 </li>
       </ul></li>
       <li>
@@ -1601,6 +1686,8 @@ document.write(`
 
       <ul>
         <li><a href="cli/gptme.html#cmdoption-gptme-profile">gptme command line option</a>
+</li>
+        <li><a href="cli/gptme-mcp-server.html#cmdoption-gptme-mcp-server-profile">gptme-mcp-server command line option</a>
 </li>
       </ul></li>
       <li>
@@ -1625,9 +1712,18 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    --ref
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-ref">gptme-cloud-run command line option</a>
+</li>
+      </ul></li>
+      <li>
     --repo
 
       <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-repo">gptme-cloud-run command line option</a>
+</li>
         <li><a href="cli/evaluation.html#cmdoption-gptme-dataset-export-r">gptme-dataset-export command line option</a>
 </li>
         <li><a href="cli/evaluation.html#cmdoption-gptme-dataset-stats-r">gptme-dataset-stats command line option</a>
@@ -1694,6 +1790,13 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    --shell
+
+      <ul>
+        <li><a href="cli/gptme-util.html#cmdoption-gptme-util-completions-shell">gptme-util-completions command line option</a>
+</li>
+      </ul></li>
+      <li>
     --show-hidden
 
       <ul>
@@ -1729,6 +1832,13 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    --stop-on-answer
+
+      <ul>
+        <li><a href="cli/gptme.html#cmdoption-gptme-stop-on-answer">gptme command line option</a>
+</li>
+      </ul></li>
+      <li>
     --stream
 
       <ul>
@@ -1742,6 +1852,8 @@ document.write(`
 
       <ul>
         <li><a href="cli/gptme.html#cmdoption-gptme-system">gptme command line option</a>
+</li>
+        <li><a href="cli/evaluation.html#cmdoption-gptme-eval-system">gptme-eval command line option</a>
 </li>
         <li><a href="cli/gptme-util.html#cmdoption-gptme-util-llm-generate-system">gptme-util-llm-generate command line option</a>
 </li>
@@ -1800,6 +1912,13 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    --token
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-token">gptme-cloud command line option</a>
+</li>
+      </ul></li>
+      <li>
     --tool-format
 
       <ul>
@@ -1845,6 +1964,13 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    --ttl
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-ttl">gptme-cloud-run command line option</a>
+</li>
+      </ul></li>
+      <li>
     --url
 
       <ul>
@@ -1853,6 +1979,8 @@ document.write(`
         <li><a href="cli/setup.html#cmdoption-gptme-auth-logout-url">gptme-auth-logout command line option</a>
 </li>
         <li><a href="cli/setup.html#cmdoption-gptme-auth-status-url">gptme-auth-status command line option</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-url">gptme-cloud command line option</a>
 </li>
       </ul></li>
       <li>
@@ -1913,6 +2041,20 @@ document.write(`
 
       <ul>
         <li><a href="cli/gptme-util.html#cmdoption-gptme-util-models-list-vision">gptme-util-models-list command line option</a>
+</li>
+      </ul></li>
+      <li>
+    --voice
+
+      <ul>
+        <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-voice">gptme-server-serve command line option</a>
+</li>
+      </ul></li>
+      <li>
+    --wait
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-wait">gptme-cloud-run command line option</a>
 </li>
       </ul></li>
       <li>
@@ -2181,6 +2323,8 @@ document.write(`
       <li><a href="api/core.html#gptme.codeblock.Codeblock.__init__">__init__() (gptme.codeblock.Codeblock method)</a>
 
       <ul>
+        <li><a href="api/core.html#gptme.codeblock.UnterminatedHeredoc.__init__">(gptme.codeblock.UnterminatedHeredoc method)</a>
+</li>
         <li><a href="api/commands.html#gptme.commands.CommandContext.__init__">(gptme.commands.CommandContext method)</a>
 </li>
         <li><a href="api/config.html#gptme.config.AgentConfig.__init__">(gptme.config.AgentConfig method)</a>
@@ -2201,6 +2345,10 @@ document.write(`
 </li>
         <li><a href="api/config.html#gptme.config.MCPServerConfig.__init__">(gptme.config.MCPServerConfig method)</a>
 </li>
+        <li><a href="api/config.html#gptme.config.ModelConfig.__init__">(gptme.config.ModelConfig method)</a>
+</li>
+        <li><a href="api/config.html#gptme.config.ModelsConfig.__init__">(gptme.config.ModelsConfig method)</a>
+</li>
         <li><a href="api/config.html#gptme.config.PluginsConfig.__init__">(gptme.config.PluginsConfig method)</a>
 </li>
         <li><a href="api/config.html#gptme.config.ProjectConfig.__init__">(gptme.config.ProjectConfig method)</a>
@@ -2213,6 +2361,8 @@ document.write(`
 </li>
         <li><a href="api/config.html#gptme.config.SettingsConfig.__init__">(gptme.config.SettingsConfig method)</a>
 </li>
+        <li><a href="api/config.html#gptme.config.ShellConfig.__init__">(gptme.config.ShellConfig method)</a>
+</li>
         <li><a href="api/config.html#gptme.config.UserConfig.__init__">(gptme.config.UserConfig method)</a>
 </li>
         <li><a href="api/config.html#gptme.config.UserIdentityConfig.__init__">(gptme.config.UserIdentityConfig method)</a>
@@ -2220,6 +2370,8 @@ document.write(`
         <li><a href="api/config.html#gptme.config.UserPromptConfig.__init__">(gptme.config.UserPromptConfig method)</a>
 </li>
         <li><a href="api/llm.html#gptme.llm.models.ModelMeta.__init__">(gptme.llm.models.ModelMeta method)</a>
+</li>
+        <li><a href="api/llm.html#gptme.llm.models.PriceTier.__init__">(gptme.llm.models.PriceTier method)</a>
 </li>
         <li><a href="api/llm.html#gptme.llm.models.ProviderPlugin.__init__">(gptme.llm.models.ProviderPlugin method)</a>
 </li>
@@ -2241,6 +2393,8 @@ document.write(`
 </li>
         <li><a href="api/memory.html#gptme.memory.RecallResult.__init__">(gptme.memory.RecallResult method)</a>
 </li>
+        <li><a href="api/core.html#gptme.message.CheckoutTrustMetadata.__init__">(gptme.message.CheckoutTrustMetadata method)</a>
+</li>
         <li><a href="api/core.html#gptme.message.Message.__init__">(gptme.message.Message method)</a>
 </li>
         <li><a href="api/plugins.html#gptme.plugins.GptmePlugin.__init__">(gptme.plugins.GptmePlugin method)</a>
@@ -2261,13 +2415,21 @@ document.write(`
 </li>
         <li><a href="api/tools.html#gptme.tools.Parameter.__init__">(gptme.tools.Parameter method)</a>
 </li>
+        <li><a href="tools/subagent.html#gptme.tools.subagent.api.SubagentSnapshot.__init__">(gptme.tools.subagent.api.SubagentSnapshot method)</a>
+</li>
         <li><a href="api/tools.html#gptme.tools.ToolFunction.__init__">(gptme.tools.ToolFunction method)</a>
 </li>
         <li><a href="api/tools.html#gptme.tools.ToolSpec.__init__">(gptme.tools.ToolSpec method)</a>
 </li>
         <li><a href="api/tools.html#gptme.tools.ToolUse.__init__">(gptme.tools.ToolUse method)</a>
 </li>
+        <li><a href="tools/watch.html#gptme.tools.watch.WatchSnapshot.__init__">(gptme.tools.watch.WatchSnapshot method)</a>
+</li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/core.html#gptme.message.CheckoutTrustMetadata.__new__">__new__() (gptme.message.CheckoutTrustMetadata class method)</a>
+</li>
   </ul></td>
 </tr></table>
 
@@ -2280,9 +2442,11 @@ document.write(`
 </li>
       <li><a href="api/llm.html#gptme.llm.models.ProviderPlugin.api_key_env">api_key_env (gptme.llm.models.ProviderPlugin attribute)</a>
 </li>
+      <li><a href="api/core.html#gptme.logmanager.LogManager.append">append() (gptme.logmanager.LogManager method)</a>
+</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
-      <li><a href="api/core.html#gptme.logmanager.LogManager.append">append() (gptme.logmanager.LogManager method)</a>
+      <li><a href="api/commands.html#gptme.commands.append_cli_resume_prompt">append_cli_resume_prompt() (in module gptme.commands)</a>
 </li>
       <li><a href="api/tools.html#gptme.tools.ToolSpec.as_function_subtoolspecs">as_function_subtoolspecs() (gptme.tools.ToolSpec method)</a>
 </li>
@@ -2318,8 +2482,16 @@ document.write(`
 </li>
       <li><a href="api/config.html#gptme.config.check_project_shell_trust">check_project_shell_trust() (in module gptme.config)</a>
 </li>
+      <li><a href="api/core.html#gptme.message.CheckoutTrustMetadata">CheckoutTrustMetadata (class in gptme.message)</a>
+</li>
       <li><a href="api/core.html#gptme.codeblock.Codeblock">Codeblock (class in gptme.codeblock)</a>
 </li>
+      <li><a href="api/config.html#gptme.config.AgentConfig.color">color (gptme.config.AgentConfig attribute)</a>
+
+      <ul>
+        <li><a href="api/config.html#gptme.config.UserIdentityConfig.color">(gptme.config.UserIdentityConfig attribute)</a>
+</li>
+      </ul></li>
       <li><a href="api/commands.html#gptme.commands.command">command() (in module gptme.commands)</a>
 </li>
       <li><a href="api/commands.html#gptme.commands.CommandContext">CommandContext (class in gptme.commands)</a>
@@ -2334,10 +2506,10 @@ document.write(`
         <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.DefaultContextProvider.compress">(gptme.tools.autocompact.context_provider.DefaultContextProvider method)</a>
 </li>
       </ul></li>
-      <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.CompressionConfig">CompressionConfig (class in gptme.tools.autocompact.context_provider)</a>
-</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.CompressionConfig">CompressionConfig (class in gptme.tools.autocompact.context_provider)</a>
+</li>
       <li><a href="api/config.html#gptme.config.compute_shell_hash">compute_shell_hash() (in module gptme.config)</a>
 </li>
       <li><a href="api/core.html#gptme.message.Message.concat">concat() (gptme.message.Message method)</a>
@@ -2370,15 +2542,25 @@ document.write(`
 <h2 id="D">D</h2>
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/config.html#gptme.config.ProviderConfig.default_api_key_env">default_api_key_env (gptme.config.ProviderConfig property)</a>
+</li>
       <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.DefaultContextProvider">DefaultContextProvider (class in gptme.tools.autocompact.context_provider)</a>
+</li>
+      <li><a href="api/memory.html#gptme.memory.MemoryStore.delete">delete() (gptme.memory.MemoryStore method)</a>
 </li>
       <li><a href="api/core.html#gptme.logmanager.delete_conversation">delete_conversation() (in module gptme.logmanager)</a>
 </li>
       <li><a href="api/profiles.html#gptme.profiles.Profile.description">description (gptme.profiles.Profile attribute)</a>
 </li>
+      <li><a href="api/memory.html#gptme.memory.MemoryEntry.description_in">description_in() (gptme.memory.MemoryEntry method)</a>
+</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/memory.html#gptme.memory.MemoryStore.destination">destination() (gptme.memory.MemoryStore method)</a>
+</li>
       <li><a href="api/plugins.html#gptme.plugins.detect_install_environment">detect_install_environment() (in module gptme.plugins)</a>
+</li>
+      <li><a href="api/llm.html#gptme.llm.did_llm_reply_emit_visible_output">did_llm_reply_emit_visible_output() (in module gptme.llm)</a>
 </li>
       <li><a href="api/core.html#gptme.logmanager.LogManager.diff">diff() (gptme.logmanager.LogManager method)</a>
 </li>
@@ -2393,6 +2575,8 @@ document.write(`
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/core.html#gptme.logmanager.LogManager.edit">edit() (gptme.logmanager.LogManager method)</a>
+</li>
+      <li><a href="api/llm.html#gptme.llm.models.ModelMeta.effective_prices">effective_prices() (gptme.llm.models.ModelMeta method)</a>
 </li>
       <li><a href="api/config.html#gptme.config.ensure_workspace_dir">ensure_workspace_dir() (in module gptme.config)</a>
 </li>
@@ -2424,6 +2608,10 @@ document.write(`
       <li><a href="api/core.html#gptme.message.Message.files">files (gptme.message.Message attribute)</a>
 </li>
       <li><a href="api/prompts.html#gptme.prompts.find_agent_files_in_tree">find_agent_files_in_tree() (in module gptme.prompts)</a>
+</li>
+      <li><a href="api/memory.html#gptme.memory.MemoryStore.find_exact">find_exact() (gptme.memory.MemoryStore method)</a>
+</li>
+      <li><a href="api/core.html#gptme.codeblock.find_unterminated_heredocs">find_unterminated_heredocs() (in module gptme.codeblock)</a>
 </li>
       <li><a href="api/core.html#gptme.logmanager.LogManager.fork">fork() (gptme.logmanager.LogManager method)</a>
 </li>
@@ -2463,11 +2651,15 @@ document.write(`
         <li><a href="api/config.html#gptme.config.Config.from_logdir">(gptme.config.Config class method)</a>
 </li>
       </ul></li>
+      <li><a href="api/core.html#gptme.codeblock.Codeblock.from_markdown">from_markdown() (gptme.codeblock.Codeblock class method)</a>
+</li>
       <li><a href="api/core.html#gptme.message.Message.from_toml">from_toml() (gptme.message.Message class method)</a>
 </li>
       <li><a href="api/config.html#gptme.config.Config.from_workspace">from_workspace() (gptme.config.Config class method)</a>
 </li>
       <li><a href="api/core.html#gptme.codeblock.Codeblock.from_xml">from_xml() (gptme.codeblock.Codeblock class method)</a>
+</li>
+      <li><a href="api/core.html#gptme.logmanager.LogManager.full_log">full_log (gptme.logmanager.LogManager property)</a>
 </li>
       <li>
     FUNCTION_NAME
@@ -2482,6 +2674,8 @@ document.write(`
 <h2 id="G">G</h2>
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/memory.html#gptme.memory.MemoryStore.get">get() (gptme.memory.MemoryStore method)</a>
+</li>
       <li><a href="api/plugins.html#gptme.plugins.get_all_plugins">get_all_plugins() (in module gptme.plugins)</a>
 </li>
       <li><a href="api/config.html#gptme.config.ProviderConfig.get_api_key">get_api_key() (gptme.config.ProviderConfig method)</a>
@@ -2506,6 +2700,8 @@ document.write(`
 </li>
       <li><a href="api/core.html#gptme.logmanager.LogManager.get_current_log">get_current_log() (gptme.logmanager.LogManager class method)</a>
 </li>
+      <li><a href="api/config.html#gptme.config.get_default_model_source">get_default_model_source() (in module gptme.config)</a>
+</li>
       <li><a href="api/llm.html#gptme.llm.models.get_default_model_summary">get_default_model_summary() (in module gptme.llm.models)</a>
 </li>
       <li><a href="api/tools.html#gptme.tools.ToolSpec.get_doc">get_doc() (gptme.tools.ToolSpec method)</a>
@@ -2519,6 +2715,8 @@ document.write(`
       <li><a href="api/llm.html#gptme.llm.get_model_from_api_key">get_model_from_api_key() (in module gptme.llm)</a>
 </li>
       <li><a href="api/llm.html#gptme.llm.models.get_model_list">get_model_list() (in module gptme.llm.models)</a>
+</li>
+      <li><a href="api/config.html#gptme.config.get_model_source_origin">get_model_source_origin() (in module gptme.config)</a>
 </li>
       <li><a href="api/core.html#gptme.logmanager.LogManager.get_next_view_name">get_next_view_name() (gptme.logmanager.LogManager method)</a>
 </li>
@@ -2560,25 +2758,17 @@ document.write(`
 </li>
         <li><a href="cli/gptme.html#cmdoption-gptme-agent-profile">--agent-profile</a>
 </li>
-        <li><a href="cli/gptme.html#cmdoption-gptme-architect">--architect</a>
-</li>
-        <li><a href="cli/gptme.html#cmdoption-gptme-architect-model">--architect-model</a>
-</li>
-        <li><a href="cli/gptme.html#cmdoption-gptme-auto-accept-architect">--auto-accept-architect</a>
+        <li><a href="cli/gptme.html#cmdoption-gptme-allow-hosts">--allow-hosts</a>
 </li>
         <li><a href="cli/gptme.html#cmdoption-gptme-context">--context</a>
 </li>
-        <li><a href="cli/gptme.html#cmdoption-gptme-editor-model">--editor-model</a>
-</li>
-        <li><a href="cli/gptme.html#cmdoption-gptme-gear">--gear</a>
-</li>
-        <li><a href="cli/gptme.html#cmdoption-gptme-injection-hygiene">--injection-hygiene</a>
-</li>
-        <li><a href="cli/gptme.html#cmdoption-gptme-manifest-dir">--manifest-dir</a>
+        <li><a href="cli/gptme.html#cmdoption-gptme-context-budget">--context-budget</a>
 </li>
         <li><a href="cli/gptme.html#cmdoption-gptme-m">--model</a>
 </li>
         <li><a href="cli/gptme.html#cmdoption-gptme-name">--name</a>
+</li>
+        <li><a href="cli/gptme.html#cmdoption-gptme-new">--new</a>
 </li>
         <li><a href="cli/gptme.html#cmdoption-gptme-y">--no-confirm</a>
 </li>
@@ -2592,6 +2782,8 @@ document.write(`
 </li>
         <li><a href="cli/gptme.html#cmdoption-gptme-output-format">--output-format</a>
 </li>
+        <li><a href="cli/gptme.html#cmdoption-gptme-persist">--persist</a>
+</li>
         <li><a href="cli/gptme.html#cmdoption-gptme-profile">--profile</a>
 </li>
         <li><a href="cli/gptme.html#cmdoption-gptme-prune-tool-output">--prune-tool-output</a>
@@ -2601,6 +2793,8 @@ document.write(`
         <li><a href="cli/gptme.html#cmdoption-gptme-show-hidden">--show-hidden</a>
 </li>
         <li><a href="cli/gptme.html#cmdoption-gptme-show-prompt-stats">--show-prompt-stats</a>
+</li>
+        <li><a href="cli/gptme.html#cmdoption-gptme-stop-on-answer">--stop-on-answer</a>
 </li>
         <li><a href="cli/gptme.html#cmdoption-gptme-stream">--stream</a>
 </li>
@@ -2774,6 +2968,13 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    gptme-auth-grok-subscription command line option
+
+      <ul>
+        <li><a href="cli/setup.html#cmdoption-gptme-auth-grok-subscription-no-browser">--no-browser</a>
+</li>
+      </ul></li>
+      <li>
     gptme-auth-login command line option
 
       <ul>
@@ -2789,6 +2990,20 @@ document.write(`
 
       <ul>
         <li><a href="cli/setup.html#cmdoption-gptme-auth-logout-url">--url</a>
+</li>
+      </ul></li>
+      <li>
+    gptme-auth-openai-subscription command line option
+
+      <ul>
+        <li><a href="cli/setup.html#cmdoption-gptme-auth-openai-subscription-no-browser">--no-browser</a>
+</li>
+      </ul></li>
+      <li>
+    gptme-auth-openrouter command line option
+
+      <ul>
+        <li><a href="cli/setup.html#cmdoption-gptme-auth-openrouter-no-browser">--no-browser</a>
 </li>
       </ul></li>
       <li>
@@ -2837,6 +3052,69 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    gptme-cloud command line option
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-token">--token</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-url">--url</a>
+</li>
+      </ul></li>
+      <li>
+    gptme-cloud-cancel command line option
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-cancel-json">--json</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-cancel-arg-RUN_ID">RUN_ID</a>
+</li>
+      </ul></li>
+      <li>
+    gptme-cloud-fetch command line option
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-fetch-out">--out</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-fetch-arg-RUN_ID">RUN_ID</a>
+</li>
+      </ul></li>
+      <li>
+    gptme-cloud-run command line option
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-budget">--budget</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-idempotency-key">--idempotency-key</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-json">--json</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-max-turns">--max-turns</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-model">--model</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-poll">--poll</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-ref">--ref</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-repo">--repo</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-ttl">--ttl</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-wait">--wait</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-arg-PROMPT">PROMPT</a>
+</li>
+      </ul></li>
+      <li>
+    gptme-cloud-status command line option
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-status-json">--json</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-status-arg-RUN_ID">RUN_ID</a>
+</li>
+      </ul></li>
+      <li>
     gptme-dataset-export command line option
 
       <ul>
@@ -2880,6 +3158,8 @@ document.write(`
     gptme-doctor command line option
 
       <ul>
+        <li><a href="cli/setup.html#cmdoption-gptme-doctor-fix">--fix</a>
+</li>
         <li><a href="cli/setup.html#cmdoption-gptme-doctor-json">--json</a>
 </li>
         <li><a href="cli/setup.html#cmdoption-gptme-doctor-v">--verbose</a>
@@ -2912,6 +3192,8 @@ document.write(`
         <li><a href="cli/evaluation.html#cmdoption-gptme-eval-user-context">--no-user-context</a>
 </li>
         <li><a href="cli/evaluation.html#cmdoption-gptme-eval-p">--parallel</a>
+</li>
+        <li><a href="cli/evaluation.html#cmdoption-gptme-eval-system">--system</a>
 </li>
         <li><a href="cli/evaluation.html#cmdoption-gptme-eval-t">--timeout</a>
 </li>
@@ -3037,6 +3319,8 @@ document.write(`
       <ul>
         <li><a href="cli/gptme-mcp-server.html#cmdoption-gptme-mcp-server-log-level">--log-level</a>
 </li>
+        <li><a href="cli/gptme-mcp-server.html#cmdoption-gptme-mcp-server-profile">--profile</a>
+</li>
         <li><a href="cli/gptme-mcp-server.html#cmdoption-gptme-mcp-server-tools">--tools</a>
 </li>
         <li><a href="cli/gptme-mcp-server.html#cmdoption-gptme-mcp-server-workspace">--workspace</a>
@@ -3069,6 +3353,15 @@ document.write(`
 </li>
       </ul></li>
       <li>
+    gptme-server-a2a-repair command line option
+
+      <ul>
+        <li><a href="cli/gptme-server.html#cmdoption-gptme-server-a2a-repair-grant-id">--grant-id</a>
+</li>
+        <li><a href="cli/gptme-server.html#cmdoption-gptme-server-a2a-repair-arg-TASK_ID">TASK_ID</a>
+</li>
+      </ul></li>
+      <li>
     gptme-server-openapi command line option
 
       <ul>
@@ -3089,6 +3382,8 @@ document.write(`
 </li>
         <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-default-profile">--default-profile</a>
 </li>
+        <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-default-workspace">--default-workspace</a>
+</li>
         <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-exit-on-parent-death">--exit-on-parent-death</a>
 </li>
         <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-host">--host</a>
@@ -3100,6 +3395,8 @@ document.write(`
         <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-tools">--tools</a>
 </li>
         <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-v">--verbose</a>
+</li>
+        <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-voice">--voice</a>
 </li>
         <li><a href="cli/gptme-server.html#cmdoption-gptme-server-serve-watch-pid">--watch-pid</a>
 </li>
@@ -3173,6 +3470,8 @@ document.write(`
     gptme-tui command line option
 
       <ul>
+        <li><a href="cli/gptme-tui.html#cmdoption-gptme-tui-acp">--acp</a>
+</li>
         <li><a href="cli/gptme-tui.html#cmdoption-gptme-tui-experimental-jelly-errors">--experimental-jelly-errors</a>
 </li>
         <li><a href="cli/gptme-tui.html#cmdoption-gptme-tui-inline">--inline</a>
@@ -3205,6 +3504,8 @@ document.write(`
 </li>
         <li><a href="cli/gptme-tui.html#cmdoption-gptme-tui-w">-w</a>
 </li>
+        <li><a href="cli/gptme-tui.html#cmdoption-gptme-tui-arg-PROMPTS">PROMPTS</a>
+</li>
       </ul></li>
       <li>
     gptme-tutorial command line option
@@ -3220,6 +3521,13 @@ document.write(`
         <li><a href="cli/gptme-util.html#cmdoption-gptme-util-v">--verbose</a>
 </li>
         <li><a href="cli/gptme-util.html#cmdoption-gptme-util-v">-v</a>
+</li>
+      </ul></li>
+      <li>
+    gptme-util-completions command line option
+
+      <ul>
+        <li><a href="cli/gptme-util.html#cmdoption-gptme-util-completions-shell">--shell</a>
 </li>
       </ul></li>
       <li>
@@ -3536,9 +3844,11 @@ document.write(`
   <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/commands.html#gptme.commands.handle_cmd">handle_cmd() (in module gptme.commands)</a>
 </li>
+      <li><a href="api/core.html#gptme.message.Message.hide">hide (gptme.message.Message attribute)</a>
+</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
-      <li><a href="api/core.html#gptme.message.Message.hide">hide (gptme.message.Message attribute)</a>
+      <li><a href="api/core.html#gptme.logmanager.LogManager.history_log">history_log (gptme.logmanager.LogManager property)</a>
 </li>
       <li><a href="api/config.html#gptme.config.HooksConfig">HooksConfig (class in gptme.config)</a>
 </li>
@@ -3571,21 +3881,35 @@ document.write(`
       </ul></li>
       <li><a href="api/commands.html#gptme.commands.init_commands">init_commands() (in module gptme.commands)</a>
 </li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="hooks.html#gptme.hooks.init_hooks">init_hooks() (in module gptme.hooks)</a>
 </li>
       <li><a href="api/llm.html#gptme.llm.init_llm">init_llm() (in module gptme.llm)</a>
 </li>
+      <li><a href="api/core.html#gptme.logmanager.LogManager.insert_after">insert_after() (gptme.logmanager.LogManager method)</a>
+</li>
       <li><a href="api/tools.html#gptme.tools.ToolSpec.is_available">is_available (gptme.tools.ToolSpec property)</a>
+</li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/llm.html#gptme.llm.is_context_length_error">is_context_length_error() (in module gptme.llm)</a>
 </li>
       <li><a href="api/llm.html#gptme.llm.models.is_custom_provider">is_custom_provider() (in module gptme.llm.models)</a>
 </li>
+      <li><a href="api/tools.html#gptme.tools.ToolSpec.is_function_only">is_function_only (gptme.tools.ToolSpec property)</a>
+</li>
       <li><a href="api/config.html#gptme.config.MCPServerConfig.is_http">is_http (gptme.config.MCPServerConfig property)</a>
+</li>
+      <li><a href="api/llm.html#gptme.llm.is_llm_reply_error">is_llm_reply_error() (in module gptme.llm)</a>
+</li>
+      <li><a href="api/tools.html#gptme.tools.ToolSpec.is_native">is_native (gptme.tools.ToolSpec property)</a>
 </li>
       <li><a href="api/llm.html#gptme.llm.is_provider_error">is_provider_error() (in module gptme.llm)</a>
 </li>
+      <li><a href="api/commands.html#gptme.commands.is_resume_only_prompt">is_resume_only_prompt() (in module gptme.commands)</a>
+</li>
       <li><a href="api/tools.html#gptme.tools.ToolSpec.is_runnable">is_runnable (gptme.tools.ToolSpec property)</a>
+</li>
+      <li><a href="api/config.html#gptme.config.MCPServerConfig.is_sse">is_sse (gptme.config.MCPServerConfig property)</a>
 </li>
       <li><a href="api/config.html#gptme.config.is_trusted">is_trusted() (in module gptme.config)</a>
 </li>
@@ -3607,6 +3931,8 @@ document.write(`
 <h2 id="L">L</h2>
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/profiles.html#gptme.profiles.Profile.lean_context">lean_context (gptme.profiles.Profile attribute)</a>
+</li>
       <li><a href="api/config.html#gptme.config.LessonsConfig">LessonsConfig (class in gptme.config)</a>
 </li>
       <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.CompressionConfig.limit">limit (gptme.tools.autocompact.context_provider.CompressionConfig attribute)</a>
@@ -3645,6 +3971,8 @@ document.write(`
 <h2 id="M">M</h2>
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/core.html#gptme.logmanager.LogManager.map_logs">map_logs() (gptme.logmanager.LogManager method)</a>
+</li>
       <li><a href="api/llm.html#gptme.llm.mark_llm_reply_origin">mark_llm_reply_origin() (in module gptme.llm)</a>
 </li>
       <li><a href="api/core.html#gptme.logmanager.LogManager.master_log">master_log (gptme.logmanager.LogManager property)</a>
@@ -3688,9 +4016,13 @@ document.write(`
   <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/llm.html#gptme.llm.models.model_to_dict">model_to_dict() (in module gptme.llm.models)</a>
 </li>
+      <li><a href="api/config.html#gptme.config.ModelConfig">ModelConfig (class in gptme.config)</a>
+</li>
       <li><a href="api/llm.html#gptme.llm.models.ModelMeta">ModelMeta (class in gptme.llm.models)</a>
 </li>
       <li><a href="api/llm.html#gptme.llm.models.ProviderPlugin.models">models (gptme.llm.models.ProviderPlugin attribute)</a>
+</li>
+      <li><a href="api/config.html#gptme.config.ModelsConfig">ModelsConfig (class in gptme.config)</a>
 </li>
       <li>
     module
@@ -3803,9 +4135,19 @@ document.write(`
 </li>
       <li><a href="api/plugins.html#gptme.plugins.Plugin">Plugin (class in gptme.plugins)</a>
 </li>
+      <li><a href="api/config.html#gptme.config.Config.plugins_disabled">plugins_disabled() (gptme.config.Config method)</a>
+</li>
       <li><a href="api/config.html#gptme.config.PluginsConfig">PluginsConfig (class in gptme.config)</a>
 </li>
       <li><a href="api/core.html#gptme.logmanager.prepare_messages">prepare_messages() (in module gptme.logmanager)</a>
+</li>
+      <li><a href="api/core.html#gptme.logmanager.LogManager.preserve_current">preserve_current() (gptme.logmanager.LogManager class method)</a>
+</li>
+      <li><a href="api/core.html#gptme.logmanager.LogManager.preserve_lossless_log">preserve_lossless_log() (gptme.logmanager.LogManager method)</a>
+</li>
+      <li><a href="api/tools.html#gptme.tools.ToolUse.preview_content">preview_content (gptme.tools.ToolUse property)</a>
+</li>
+      <li><a href="api/llm.html#gptme.llm.models.PriceTier">PriceTier (class in gptme.llm.models)</a>
 </li>
       <li><a href="api/core.html#gptme.logmanager.Log.print">print() (gptme.logmanager.Log method)</a>
 </li>
@@ -3819,6 +4161,8 @@ document.write(`
     PROMPT
 
       <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-run-arg-PROMPT">gptme-cloud-run command line option</a>
+</li>
         <li><a href="cli/gptme-util.html#cmdoption-gptme-util-llm-generate-arg-PROMPT">gptme-util-llm-generate command line option</a>
 </li>
         <li><a href="cli/gptme-util.html#cmdoption-gptme-util-prompts-expand-arg-PROMPT">gptme-util-prompts-expand command line option</a>
@@ -3855,6 +4199,8 @@ document.write(`
 
       <ul>
         <li><a href="cli/gptme.html#cmdoption-gptme-arg-PROMPTS">gptme command line option</a>
+</li>
+        <li><a href="cli/gptme-tui.html#cmdoption-gptme-tui-arg-PROMPTS">gptme-tui command line option</a>
 </li>
       </ul></li>
       <li><a href="api/prompts.html#gptme.prompts.PromptSectionStat">PromptSectionStat (class in gptme.prompts)</a>
@@ -3909,6 +4255,8 @@ document.write(`
 </li>
       <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.CompressionConfig.reasoning_strip_age_threshold">reasoning_strip_age_threshold (gptme.tools.autocompact.context_provider.CompressionConfig attribute)</a>
 </li>
+      <li><a href="api/llm.html#gptme.llm.rebuild_client">rebuild_client() (in module gptme.llm)</a>
+</li>
       <li><a href="api/memory.html#gptme.memory.recall">recall() (in module gptme.memory)</a>
 </li>
       <li><a href="api/memory.html#gptme.memory.RecallBackendUnavailable">RecallBackendUnavailable</a>
@@ -3927,14 +4275,14 @@ document.write(`
 </li>
       <li><a href="api/plugins.html#gptme.plugins.GptmePlugin.register_hooks">register_hooks (gptme.plugins.GptmePlugin attribute)</a>
 </li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/tools.html#gptme.tools.ToolSpec.register_hooks">register_hooks() (gptme.tools.ToolSpec method)</a>
 </li>
       <li><a href="api/plugins.html#gptme.plugins.register_plugin_commands">register_plugin_commands() (in module gptme.plugins)</a>
 </li>
       <li><a href="api/plugins.html#gptme.plugins.register_plugin_hooks">register_plugin_hooks() (in module gptme.plugins)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.register_provider">register_provider() (in module gptme.tools.autocompact.context_provider)</a>
 </li>
       <li><a href="api/config.html#gptme.config.reload_config">reload_config() (in module gptme.config)</a>
@@ -3953,8 +4301,25 @@ document.write(`
 </li>
       <li><a href="api/config.html#gptme.config.resolve_model_source">resolve_model_source() (in module gptme.config)</a>
 </li>
+      <li><a href="api/prompts.html#gptme.prompts.resolve_prompt_file_paths">resolve_prompt_file_paths() (in module gptme.prompts)</a>
+</li>
+      <li><a href="api/prompts.html#gptme.prompts.resolve_prompt_files">resolve_prompt_files() (in module gptme.prompts)</a>
+</li>
+      <li><a href="api/core.html#gptme.logmanager.LogManager.revise">revise() (gptme.logmanager.LogManager method)</a>
+</li>
       <li><a href="api/core.html#gptme.message.Message.role">role (gptme.message.Message attribute)</a>
 </li>
+      <li>
+    RUN_ID
+
+      <ul>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-cancel-arg-RUN_ID">gptme-cloud-cancel command line option</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-fetch-arg-RUN_ID">gptme-cloud-fetch command line option</a>
+</li>
+        <li><a href="cli/agents.html#cmdoption-gptme-cloud-status-arg-RUN_ID">gptme-cloud-status command line option</a>
+</li>
+      </ul></li>
   </ul></td>
 </tr></table>
 
@@ -3967,6 +4332,8 @@ document.write(`
         <li><a href="api/memory.html#gptme.memory.MemoryStore.save">(gptme.memory.MemoryStore method)</a>
 </li>
       </ul></li>
+      <li><a href="api/config.html#gptme.config.save_default_model">save_default_model() (in module gptme.config)</a>
+</li>
       <li><a href="api/config.html#gptme.config.save_provider_config">save_provider_config() (in module gptme.config)</a>
 </li>
       <li><a href="api/config.html#gptme.config.ScriptHookConfig">ScriptHookConfig (class in gptme.config)</a>
@@ -3977,23 +4344,31 @@ document.write(`
 </li>
       <li><a href="api/config.html#gptme.config.set_config_value">set_config_value() (in module gptme.config)</a>
 </li>
+      <li><a href="api/tools.html#gptme.tools.set_tool_format">set_tool_format() (in module gptme.tools)</a>
+</li>
       <li><a href="api/config.html#gptme.config.SettingsConfig">SettingsConfig (class in gptme.config)</a>
 </li>
-      <li><a href="api/config.html#gptme.config.setup_config_from_cli">setup_config_from_cli() (in module gptme.config)</a>
+      <li><a href="api/config.html#gptme.config.ShellConfig">ShellConfig (class in gptme.config)</a>
 </li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.ContextProvider.should_compress">should_compress() (gptme.tools.autocompact.context_provider.ContextProvider method)</a>
 
       <ul>
         <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.DefaultContextProvider.should_compress">(gptme.tools.autocompact.context_provider.DefaultContextProvider method)</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/memory.html#gptme.memory.slugify">slugify() (in module gptme.memory)</a>
 </li>
       <li><a href="api/core.html#gptme.logmanager.LogManager.snapshot_message_files">snapshot_message_files() (gptme.logmanager.LogManager method)</a>
 </li>
       <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.CompactionResult.source_digest">source_digest (gptme.tools.autocompact.context_provider.CompactionResult attribute)</a>
+</li>
+      <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.CompressionConfig.source_logfile">source_logfile (gptme.tools.autocompact.context_provider.CompressionConfig attribute)</a>
+</li>
+      <li><a href="api/config.html#gptme.config.ShellConfig.spool_quota_mb">spool_quota_mb (gptme.config.ShellConfig attribute)</a>
+</li>
+      <li><a href="tools/subagent.html#gptme.tools.subagent.api.SubagentSnapshot">SubagentSnapshot (class in gptme.tools.subagent.api)</a>
 </li>
       <li><a href="api/llm.html#gptme.llm.summarize">summarize() (in module gptme.llm)</a>
 </li>
@@ -4012,17 +4387,28 @@ document.write(`
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
       <li>
+    TASK_ID
+
+      <ul>
+        <li><a href="cli/gptme-server.html#cmdoption-gptme-server-a2a-repair-arg-TASK_ID">gptme-server-a2a-repair command line option</a>
+</li>
+      </ul></li>
+      <li>
     TEXT
 
       <ul>
         <li><a href="cli/gptme-util.html#cmdoption-gptme-util-tokens-count-arg-TEXT">gptme-util-tokens-count command line option</a>
 </li>
       </ul></li>
+      <li><a href="api/memory.html#gptme.memory.MemoryEntry.text">text (gptme.memory.MemoryEntry property)</a>
+</li>
       <li><a href="api/core.html#gptme.message.Message.timestamp">timestamp (gptme.message.Message attribute)</a>
 </li>
       <li><a href="api/config.html#gptme.config.ChatConfig.to_dict">to_dict() (gptme.config.ChatConfig method)</a>
 
       <ul>
+        <li><a href="api/config.html#gptme.config.MCPConfig.to_dict">(gptme.config.MCPConfig method)</a>
+</li>
         <li><a href="api/config.html#gptme.config.ProjectConfig.to_dict">(gptme.config.ProjectConfig method)</a>
 </li>
         <li><a href="api/core.html#gptme.logmanager.LogManager.to_dict">(gptme.logmanager.LogManager method)</a>
@@ -4032,6 +4418,8 @@ document.write(`
       </ul></li>
       <li><a href="api/memory.html#gptme.memory.MemoryEntry.to_markdown">to_markdown() (gptme.memory.MemoryEntry method)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/core.html#gptme.message.Message.to_toml">to_toml() (gptme.message.Message method)</a>
 </li>
       <li><a href="api/core.html#gptme.codeblock.Codeblock.to_xml">to_xml() (gptme.codeblock.Codeblock method)</a>
@@ -4040,8 +4428,6 @@ document.write(`
         <li><a href="api/core.html#gptme.message.Message.to_xml">(gptme.message.Message method)</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/plugins.html#gptme.plugins.GptmePlugin.tool_modules">tool_modules (gptme.plugins.GptmePlugin attribute)</a>
 </li>
       <li>
@@ -4065,22 +4451,30 @@ document.write(`
 </li>
       <li><a href="api/tools.html#gptme.tools.ToolUse">ToolUse (class in gptme.tools)</a>
 </li>
+      <li><a href="context-compression.html#gptme.tools.autocompact.context_provider.CompressionConfig.trim_target_ratio">trim_target_ratio (gptme.tools.autocompact.context_provider.CompressionConfig attribute)</a>
+</li>
   </ul></td>
 </tr></table>
 
 <h2 id="U">U</h2>
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/core.html#gptme.message.Message.ui_only">ui_only (gptme.message.Message attribute)</a>
+</li>
       <li><a href="api/core.html#gptme.logmanager.LogManager.undo">undo() (gptme.logmanager.LogManager method)</a>
 </li>
       <li><a href="api/commands.html#gptme.commands.unregister_command">unregister_command() (in module gptme.commands)</a>
 </li>
-      <li><a href="api/memory.html#gptme.memory.update_index_line">update_index_line() (in module gptme.memory)</a>
+      <li><a href="api/core.html#gptme.codeblock.UnterminatedHeredoc">UnterminatedHeredoc (class in gptme.codeblock)</a>
 </li>
-      <li><a href="api/config.html#gptme.config.AgentConfig.urls">urls (gptme.config.AgentConfig attribute)</a>
+      <li><a href="api/memory.html#gptme.memory.update_index_line">update_index_line() (in module gptme.memory)</a>
 </li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/core.html#gptme.logmanager.LogManager.update_messages">update_messages() (gptme.logmanager.LogManager method)</a>
+</li>
+      <li><a href="api/config.html#gptme.config.AgentConfig.urls">urls (gptme.config.AgentConfig attribute)</a>
+</li>
       <li><a href="api/prompts.html#gptme.prompts.use_chat_history_context">use_chat_history_context() (in module gptme.prompts)</a>
 </li>
       <li><a href="api/config.html#gptme.config.UserConfig">UserConfig (class in gptme.config)</a>
@@ -4103,6 +4497,8 @@ document.write(`
 <h2 id="W">W</h2>
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="tools/watch.html#gptme.tools.watch.WatchSnapshot">WatchSnapshot (class in gptme.tools.watch)</a>
+</li>
       <li><a href="api/core.html#gptme.logmanager.LogManager.workspace">workspace (gptme.logmanager.LogManager property)</a>
 </li>
   </ul></td>
@@ -4176,8 +4572,8 @@ By Erik Bjäreholt
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script src="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b"></script>
-<script src="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <script defer src="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9"></script>
 
   <footer class="bd-footer">
   </footer>

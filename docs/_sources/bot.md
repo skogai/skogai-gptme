@@ -18,7 +18,12 @@ on:
   issue_comment:
     types: [created]
 
-permissions: write-all
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  checks: read
+  statuses: read
 
 jobs:
   run-bot:
@@ -30,13 +35,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: gptme/gptme/.github/actions/bot@master
         with:
-          openai_api_key: ${{ secrets.OPENAI_API_KEY }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
           allowlist: "your-username"
 ```
 
-Then comment `@gptme <prompt>` on any issue or PR!
+Then:
+
+1. Add your API key as the repository secret `ANTHROPIC_API_KEY`. To use OpenAI
+   instead, pass `openai_api_key` and set `model` (the default model is
+   Anthropic's), see [below](#example-with-custom-model).
+2. Replace `your-username` with your GitHub username.
+3. Turn on *Settings → Actions → General → Allow GitHub Actions to create and
+   approve pull requests*. It is off by default, and the bot can't open a PR
+   without it.
+
+Then comment `@gptme <prompt>` on any issue or PR. The comment must start with
+`@gptme` and a space.
 
 ## How It Works
 
@@ -63,17 +78,59 @@ The bot operates in two modes:
 
 The bot uses an LLM to determine which mode based on your prompt.
 
+## Issue resolver (label-triggered)
+
+The action also has a `resolve` mode: add a label (by default `bot:resolve`) to
+an issue, and the bot reads the issue, implements a fix, and opens a draft PR.
+Only users on the `allowlist` can trigger it (the label-adder is checked).
+
+```yaml
+name: gptme-bot
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  resolve:
+    if: github.event.label.name == 'bot:resolve'
+    # one resolver run per issue; job-level so other labels can't replace it
+    concurrency:
+      group: gptme-bot-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: gptme/gptme/.github/actions/bot@master
+        with:
+          mode: resolve
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          allowlist: "your-username"
+```
+
+A label trigger is cheaper than a comment trigger: GitHub can't filter
+`issue_comment` events by their text, so a workflow that triggers on comments
+starts (and skips) a run for every comment in the repository. The gptme
+repository itself uses only the label trigger.
+
 ## Configuration Options
 
 | Input | Description | Required | Default |
 |-------|-------------|----------|---------|
 | `openai_api_key` | OpenAI API key | No* | - |
 | `anthropic_api_key` | Anthropic API key | No* | - |
-| `model` | Model to use | No | `anthropic/claude-sonnet-4-20250514` |
+| `model` | Model to use | No | `anthropic/claude-sonnet-4-6` |
 | `github_token` | GitHub token for API access | Yes | - |
 | `allowlist` | Comma-separated usernames allowed to trigger | Yes | `ErikBjare` |
 
-\*At least one API key is required.
+\*The key of the model's provider is required.
 
 ### Example with Custom Model
 
@@ -120,9 +177,10 @@ The bot uses an LLM to determine which mode based on your prompt.
 ## Security Considerations
 
 1. **Allowlist** - Only users on the allowlist can trigger the bot
-2. **Permissions** - The bot has `write-all` permissions, so protect your allowlist
+2. **Permissions** - The bot can push branches and write to issues and PRs, so protect your allowlist
 3. **API Keys** - Store API keys as repository secrets, never in code
 4. **Review Changes** - Always review bot-created PRs before merging
+5. **Text from strangers** - The allowlist decides who can start the bot, not whose text it reads. It reads the whole issue or PR, including comments and the diff, and it can run commands with the workflow's token and API keys. Someone else's comment can contain instructions meant for the bot, so read the thread before you trigger it on a public repository
 
 ## Troubleshooting
 

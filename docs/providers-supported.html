@@ -2,84 +2,88 @@
 <!DOCTYPE html>
 
 
-<html lang="en" data-content_root="./" >
+<html lang="en" data-content_root="./" data-theme="auto">
 
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta property="og:title" content="Supported Providers" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://gptme.org/docs/providers-supported.html" />
+<meta property="og:site_name" content="gptme" />
+<meta property="og:description" content="Setup details for each built-in provider. For how to select a model and store credentials, start with the Providers overview. For Ollama, LM Studio, vLLM, and other OpenAI-compatible servers, see C..." />
+<meta property="og:image" content="https://gptme.org/media/logo.png" />
+<meta property="og:image:alt" content="gptme logo" />
+<meta name="description" content="Setup details for each built-in provider. For how to select a model and store credentials, start with the Providers overview. For Ollama, LM Studio, vLLM, and other OpenAI-compatible servers, see C..." />
 
     <title>Supported Providers &#8212; gptme</title>
+
   
   
   
   <script data-cfasync="false">
-    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
-    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "auto";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "auto";
   </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="_static/styles/theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/bootstrap.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/pydata-sphinx-theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-
-  
-  <link href="_static/vendor/fontawesome/6.5.2/css/all.min.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-  <link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-solid-900.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-brands-400.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-regular-400.woff2" />
+  <link href="_static/styles/theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
-    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=eba8b062" />
+    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=4418a689" />
     <link rel="stylesheet" type="text/css" href="_static/asciinema-player_3.12.1.css" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=3a28e17f" />
+    <link rel="stylesheet" type="text/css" href="_static/tokens.css?v=c7a7eccf" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=4d08ded9" />
   
+  <!-- So that users can add custom icons -->
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b" />
-<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b" />
-  <script src="_static/vendor/fontawesome/6.5.2/js/all.min.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9" />
 
     <script src="_static/documentation_options.js?v=9eb32ce0"></script>
     <script src="_static/doctools.js?v=9bcbadda"></script>
     <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/asciinema-player_3.12.1.js"></script>
-    <script src="_static/scripts/sphinx-book-theme.js?v=887ef09a"></script>
+    <script src="_static/scripts/sphinx-book-theme.js?v=fab101a9"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'providers-supported';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <script data-cf-beacon="{&quot;token&quot;: &quot;eda0bf4f83cc4d48817a028cdede9a51&quot;}" defer="defer" src="https://static.cloudflareinsights.com/beacon.min.js"></script>
     <link rel="canonical" href="https://gptme.org/docs/providers-supported.html" />
-    <link rel="icon" href="_static/logo.png"/>
+    <link rel="icon" href="_static/icon.svg"/>
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
     <link rel="next" title="Custom and Local Providers" href="providers-custom.html" />
     <link rel="prev" title="Providers" href="providers.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
   </head>
-  
-  
-  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
-
+  <body data-default-mode="auto">
   
   
   <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
   
   <div id="pst-scroll-pixel-helper"></div>
   
   <button type="button" class="btn rounded-pill" id="pst-back-to-top">
     <i class="fa-solid fa-arrow-up"></i>Back to top</button>
-
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-primary-sidebar-checkbox"/>
-  <label class="overlay overlay-primary" for="pst-primary-sidebar-checkbox"></label>
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-secondary-sidebar-checkbox"/>
-  <label class="overlay overlay-secondary" for="pst-secondary-sidebar-checkbox"></label>
   
-  <div class="search-button__wrapper">
-    <div class="search-button__overlay"></div>
-    <div class="search-button__search-container">
+  
+  <dialog id="pst-search-dialog">
+    
 <form class="bd-search d-flex align-items-center"
       action="search.html"
       method="get">
@@ -87,7 +91,6 @@
   <input type="search"
          class="form-control"
          name="q"
-         id="search-input"
          placeholder="Search..."
          aria-label="Search..."
          autocomplete="off"
@@ -95,15 +98,15 @@
          autocapitalize="off"
          spellcheck="false"/>
   <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
-</form></div>
-  </div>
+</form>
+  </dialog>
 
   <div class="pst-async-banner-revealer d-none">
   <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
 </div>
 
   
-    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
     </header>
   
 
@@ -112,7 +115,8 @@
       
       
       
-      <div class="bd-sidebar-primary bd-sidebar">
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
         
 
   
@@ -141,22 +145,34 @@
       
     
     
-    <img src="_static/logo.png" class="logo__image only-light" alt="gptme - Home"/>
-    <script>document.write(`<img src="_static/logo.png" class="logo__image only-dark" alt="gptme - Home"/>`);</script>
+    <img src="_static/icon.svg" class="logo__image only-light" alt=""/>
+    <img src="_static/icon.svg" class="logo__image only-dark pst-js-only" alt=""/>
   
+  
+    <p class="title logo__title">gptme</p>
   
 </a></div>
+        <div class="sidebar-primary-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://gptme.org/" title="gptme.org" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-solid fa-house fa-lg" aria-hidden="true"></i><span class="visually-hidden">gptme.org</span></a>
+        </li>
+</ul></div>
         <div class="sidebar-primary-item">
 
- <script>
- document.write(`
-   <button class="btn search-button-field search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="fa-solid fa-magnifying-glass"></i>
-    <span class="search-button__default-text">Search</span>
-    <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
-   </button>
- `);
- </script></div>
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button></div>
         <div class="sidebar-primary-item"><nav class="bd-links bd-docs-nav" aria-label="Main">
     <div class="bd-toc-item navbar-nav active">
         <p aria-level="2" class="caption" role="heading"><span class="caption-text">Introduction</span></p>
@@ -201,6 +217,8 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/patch.html">Patch</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/morph.html">Morph</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/hashline-edit.html">Hashline Edit</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/patch-many.html">Patch many</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/convert.html">Convert</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/python.html">Python</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/shell.html">Shell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/gh.html">GitHub (gh)</a></li>
@@ -215,19 +233,26 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/choice.html">Choice</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/elicit.html">Elicit</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/form.html">Form</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/feedback.html">Feedback</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/tmux.html">Tmux</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/subagent.html">Subagent</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/jobs.html">Jobs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/complete.html">Complete</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/restart.html">Restart</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/vent.html">Vent</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/request-tool-change.html">Request Tool Change</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/watch.html">Watch</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/progress.html">Progress</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/clarify.html">Clarify</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/lessons.html">Lessons</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/todo.html">Todo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/memory.html">Memory</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/mcp.html">MCP</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Commands</a></li>
 <li class="toctree-l1"><a class="reference internal" href="automation.html">Automation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="docker.html">Docker</a></li>
 <li class="toctree-l1"><a class="reference internal" href="security.html">Security</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Interfaces</span></p>
@@ -236,7 +261,7 @@
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme.html">gptme</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-server.html">gptme-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-tui.html">gptme-tui</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">gptme-util</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">Recovering chat message content</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/agents.html">Agent Commands</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-mcp-server.html">gptme-mcp-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/setup.html">Setup and Diagnostics</a></li>
@@ -280,6 +305,7 @@
 <li class="toctree-l1"><a class="reference internal" href="plugins.html">Plugin System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="custom_tool.html">Custom Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="hooks.html">Hooks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="guards.html">Command Guards</a></li>
 <li class="toctree-l1"><a class="reference internal" href="mcp.html">MCP</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
@@ -301,6 +327,7 @@
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="context-compression.html">Context Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="transport-recovery.html">Transport recovery boundaries</a></li>
 <li class="toctree-l1"><a class="reference internal" href="evals.html">Evals</a></li>
 <li class="toctree-l1"><a class="reference internal" href="finetuning.html">Finetuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="glossary.html">Glossary</a></li>
@@ -309,17 +336,26 @@
 <li class="toctree-l2"><a class="reference internal" href="design/elicitation.html">Generalized Elicitation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/ptc-tool-interface.html">Programmatic Tool Calling (PTC)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/transcript-persistence.html">Transcript Persistence</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/file-backed-output.html">File-Backed Tool Output (proposed)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/conversation-workers.html">Conversation Workers and Wake Delivery (research)</a></li>
 </ul>
 </details></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="philosophy.html">Philosophy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="alternatives.html">Alternatives</a></li>
 <li class="toctree-l1"><a class="reference internal" href="projects.html">Projects</a></li>
 <li class="toctree-l1"><a class="reference internal" href="arewetiny.html">Are we tiny?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="misc/acronyms.html">What does “gptme” stand for?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="timeline.html">Timeline</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="changelog.html">Changelog</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.39.0.html">v0.39.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.38.0.html">v0.38.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.37.0.html">v0.37.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.36.0.html">v0.36.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.1.html">v0.35.1</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.0.html">v0.35.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.34.0.html">v0.34.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.33.0.html">v0.33.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.32.1.html">v0.32.1</a></li>
@@ -392,9 +428,14 @@
   
   
   <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
   </div>
-  
-  <div id="rtd-footer-container"></div>
 
 
       </div>
@@ -455,7 +496,7 @@
       
       
       
-      <li><a href="https://github.com/gptme/gptme/edit/main/docs/providers-supported.rst" target="_blank"
+      <li><a href="https://github.com/gptme/gptme/edit/master/docs/providers-supported.rst" target="_blank"
    class="btn btn-sm btn-source-edit-button dropdown-item"
    title="Suggest edit"
    data-bs-placement="left" data-bs-toggle="tooltip"
@@ -524,7 +565,7 @@
 
 
 <button onclick="toggleFullScreen()"
-  class="btn btn-sm btn-fullscreen-button"
+  class="btn btn-sm btn-fullscreen-button pst-navbar-icon"
   title="Fullscreen mode"
   data-bs-placement="bottom" data-bs-toggle="tooltip"
 >
@@ -538,25 +579,24 @@
 
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button" title="light/dark" aria-label="light/dark" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light"></i>
-    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark"></i>
-    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"></i>
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
   </button>
-`);
-</script>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div>
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm pst-navbar-icon search-button search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button class="btn btn-sm pst-navbar-icon search-button search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <i class="fa-solid fa-magnifying-glass fa-lg"></i>
-  </button>
-`);
-</script>
-<button class="sidebar-toggle secondary-toggle btn btn-sm" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
+</button>
+<button class="sidebar-toggle secondary-toggle btn btn-sm pst-navbar-icon" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <span class="fa-solid fa-list"></span>
 </button>
 </div></div>
@@ -578,8 +618,9 @@ document.write(`
                 <h2> Contents </h2>
             </div>
             <nav aria-label="Page">
-                <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#api-providers">API providers</a><ul class="visible nav section-nav flex-column">
+                <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#api-providers">API providers</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#endpoint-overrides">Endpoint overrides</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#openai-platform">OpenAI Platform</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#anthropic">Anthropic</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#google-gemini">Google Gemini</a></li>
@@ -593,10 +634,11 @@ document.write(`
 </ul>
 </li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#requesty">Requesty</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#opencode-go">OpenCode Go</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#groq">Groq</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#subscriptions">Subscriptions</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#subscriptions">Subscriptions</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#openai-subscription">OpenAI Subscription</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#grok-subscription">Grok Subscription</a></li>
 </ul>
@@ -624,19 +666,64 @@ vLLM, and other OpenAI-compatible servers, see <a class="reference internal" hre
 <p>These providers authenticate with an API key. Providers without a section
 below (Anthropic, Gemini, xAI, DeepSeek, Moonshot, NVIDIA, Azure) only need
 their key — see the table in <a class="reference internal" href="providers.html#supported-providers"><span class="std std-ref">Supported providers</span></a>.</p>
+<section id="endpoint-overrides">
+<span id="id2"></span><h3>Endpoint overrides<a class="headerlink" href="#endpoint-overrides" title="Link to this heading">#</a></h3>
+<p>Which variable reroutes which provider (shell or <code class="docutils literal notranslate"><span class="pre">[env]</span></code> in <code class="docutils literal notranslate"><span class="pre">config.toml</span></code>
+both work):</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Provider</p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">LLM_PROXY_URL</span></code></p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">OPENAI_BASE_URL</span></code></p></th>
+<th class="head"><p>Provider-specific URL variable</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">openai</span></code>, <code class="docutils literal notranslate"><span class="pre">openrouter</span></code>, <code class="docutils literal notranslate"><span class="pre">requesty</span></code></p></td>
+<td><p>yes (<code class="docutils literal notranslate"><span class="pre">/messages</span></code> is appended)</p></td>
+<td><p>no (never read, so the key is not sent to the wrong server)</p></td>
+<td><p>none</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">anthropic</span></code></p></td>
+<td><p>yes</p></td>
+<td><p>no</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ANTHROPIC_BASE_URL</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">local</span></code></p></td>
+<td><p>no</p></td>
+<td><p><strong>required</strong></p></td>
+<td><p>none (<code class="docutils literal notranslate"><span class="pre">OPENAI_API_BASE</span></code> also accepted)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">gemini</span></code>, <code class="docutils literal notranslate"><span class="pre">xai</span></code>, <code class="docutils literal notranslate"><span class="pre">groq</span></code>, <code class="docutils literal notranslate"><span class="pre">deepseek</span></code>, <code class="docutils literal notranslate"><span class="pre">moonshot</span></code>, <code class="docutils literal notranslate"><span class="pre">nvidia</span></code></p></td>
+<td><p>no</p></td>
+<td><p>no</p></td>
+<td><p>none: fixed host</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">azure</span></code></p></td>
+<td><p>no</p></td>
+<td><p>no</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">AZURE_OPENAI_ENDPOINT</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>To send one of the fixed-host providers through a gateway, declare a
+<code class="docutils literal notranslate"><span class="pre">[[providers]]</span></code> entry under a <strong>different name</strong> (see <a class="reference internal" href="providers-custom.html"><span class="doc">Custom and Local Providers</span></a>),
+for example <code class="docutils literal notranslate"><span class="pre">name</span> <span class="pre">=</span> <span class="pre">&quot;gemini-gw&quot;</span></code>. An entry named like a built-in provider
+(<code class="docutils literal notranslate"><span class="pre">groq</span></code>) is shadowed by the built-in and its <code class="docutils literal notranslate"><span class="pre">base_url</span></code> is ignored.</p>
+</section>
 <section id="openai-platform">
-<span id="id2"></span><h3>OpenAI Platform<a class="headerlink" href="#openai-platform" title="Link to this heading">#</a></h3>
+<span id="id3"></span><h3>OpenAI Platform<a class="headerlink" href="#openai-platform" title="Link to this heading">#</a></h3>
 <p>Use the direct OpenAI Platform provider with <code class="docutils literal notranslate"><span class="pre">openai/&lt;model&gt;</span></code>:</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>openai/gpt-4o
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>openai/gpt-5
-gptme<span class="w"> </span><span class="s2">&quot;fix this bug&quot;</span><span class="w"> </span>-m<span class="w"> </span>openai/gpt-5.5
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>openai/gpt-6-luna
+gptme<span class="w"> </span><span class="s2">"fix this bug"</span><span class="w"> </span>-m<span class="w"> </span>openai/gpt-5.5
 </pre></div>
 </div>
-<p>GPT-5-class <code class="docutils literal notranslate"><span class="pre">openai/*</span></code> models (<code class="docutils literal notranslate"><span class="pre">gpt-5</span></code>, <code class="docutils literal notranslate"><span class="pre">gpt-5.5</span></code>, <code class="docutils literal notranslate"><span class="pre">gpt-5-mini</span></code>, and
-<code class="docutils literal notranslate"><span class="pre">gpt-5-nano</span></code>) and o-series models automatically use the OpenAI Responses API.
-gptme routes these models through <code class="docutils literal notranslate"><span class="pre">/v1/responses</span></code> by default:</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">OPENAI_API_KEY</span><span class="o">=</span><span class="s2">&quot;your-api-key&quot;</span>
-gptme<span class="w"> </span><span class="s2">&quot;solve this problem&quot;</span><span class="w"> </span>-m<span class="w"> </span>openai/gpt-5
+<p>GPT-5-class <code class="docutils literal notranslate"><span class="pre">openai/*</span></code> models (such as <code class="docutils literal notranslate"><span class="pre">gpt-5.5</span></code> and <code class="docutils literal notranslate"><span class="pre">gpt-5.4-mini</span></code>) and
+o-series models automatically use the OpenAI Responses API. gptme routes these
+models through <code class="docutils literal notranslate"><span class="pre">/v1/responses</span></code> by default:</p>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">OPENAI_API_KEY</span><span class="o">=</span><span class="s2">"your-api-key"</span>
+gptme<span class="w"> </span><span class="s2">"solve this problem"</span><span class="w"> </span>-m<span class="w"> </span>openai/gpt-5.5
 </pre></div>
 </div>
 <p>Non-GPT-5 models, proxy providers such as OpenRouter, and other
@@ -644,7 +731,7 @@ OpenAI-compatible backends continue using the chat-completions path.</p>
 <p>To force the legacy chat-completions path for debugging or comparison, set
 <code class="docutils literal notranslate"><span class="pre">GPTME_OPENAI_RESPONSES_API=0</span></code>:</p>
 <div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">GPTME_OPENAI_RESPONSES_API</span><span class="o">=</span><span class="m">0</span>
-gptme<span class="w"> </span><span class="s2">&quot;solve this problem&quot;</span><span class="w"> </span>-m<span class="w"> </span>openai/gpt-5
+gptme<span class="w"> </span><span class="s2">"solve this problem"</span><span class="w"> </span>-m<span class="w"> </span>openai/gpt-5.5
 </pre></div>
 </div>
 <p>In addition to <code class="docutils literal notranslate"><span class="pre">0</span></code>, the flag also accepts <code class="docutils literal notranslate"><span class="pre">false</span></code>, <code class="docutils literal notranslate"><span class="pre">no</span></code>, and <code class="docutils literal notranslate"><span class="pre">off</span></code> as
@@ -657,14 +744,18 @@ default.</p>
 </div>
 </section>
 <section id="anthropic">
-<span id="id3"></span><h3>Anthropic<a class="headerlink" href="#anthropic" title="Link to this heading">#</a></h3>
+<span id="id4"></span><h3>Anthropic<a class="headerlink" href="#anthropic" title="Link to this heading">#</a></h3>
 <p>Use Claude models through Anthropic’s native API with <code class="docutils literal notranslate"><span class="pre">anthropic/&lt;model&gt;</span></code>. gptme
 applies prompt caching automatically, which substantially reduces costs in long
 conversations.</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">ANTHROPIC_API_KEY</span><span class="o">=</span><span class="s2">&quot;your-api-key&quot;</span><span class="w">   </span><span class="c1"># or: gptme &#39;/account setup anthropic&#39;</span>
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>anthropic/claude-sonnet-4-6
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">ANTHROPIC_API_KEY</span><span class="o">=</span><span class="s2">"your-api-key"</span><span class="w">   </span><span class="c1"># or: gptme '/account setup anthropic'</span>
+gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>anthropic/claude-sonnet-4-6
 </pre></div>
 </div>
+<p>To send Anthropic-format requests to another host (a local stub or compatible
+gateway), set <code class="docutils literal notranslate"><span class="pre">ANTHROPIC_BASE_URL</span></code> in the shell or in <code class="docutils literal notranslate"><span class="pre">[env]</span></code> in
+<code class="docutils literal notranslate"><span class="pre">config.toml</span></code>. <code class="docutils literal notranslate"><span class="pre">LLM_PROXY_URL</span></code> still wins when set, and prefixes the model
+name with <code class="docutils literal notranslate"><span class="pre">anthropic/</span></code> for generic proxies; <code class="docutils literal notranslate"><span class="pre">ANTHROPIC_BASE_URL</span></code> does not.</p>
 <p>Set <code class="docutils literal notranslate"><span class="pre">GPTME_ANTHROPIC_WEB_SEARCH=true</span></code> to let Claude use Anthropic’s native web
 search. A Claude Max subscription can’t be used from gptme; see
 <a class="reference internal" href="providers.html#providers-subscriptions"><span class="std std-ref">Subscriptions</span></a>.</p>
@@ -674,48 +765,48 @@ search. A Claude Max subscription can’t be used from gptme; see
 <p>Use Gemini models with <code class="docutils literal notranslate"><span class="pre">gemini/&lt;model&gt;</span></code>, through Google’s OpenAI-compatible
 endpoint. Get an API key at <a class="reference external" href="https://aistudio.google.com/apikey">Google AI Studio</a>;
 a free tier is available.</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">GEMINI_API_KEY</span><span class="o">=</span><span class="s2">&quot;your-api-key&quot;</span><span class="w">   </span><span class="c1"># or: gptme &#39;/account setup gemini&#39;</span>
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>gemini/gemini-3.1-pro-preview
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">GEMINI_API_KEY</span><span class="o">=</span><span class="s2">"your-api-key"</span><span class="w">   </span><span class="c1"># or: gptme '/account setup gemini'</span>
+gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>gemini/gemini-4-hydrogen
 </pre></div>
 </div>
 </section>
 <section id="xai">
-<span id="id4"></span><h3>xAI<a class="headerlink" href="#xai" title="Link to this heading">#</a></h3>
+<span id="id5"></span><h3>xAI<a class="headerlink" href="#xai" title="Link to this heading">#</a></h3>
 <p>Use Grok models with an xAI API key via <code class="docutils literal notranslate"><span class="pre">xai/&lt;model&gt;</span></code>. Get a key at
 <a class="reference external" href="https://console.x.ai">console.x.ai</a>, or use a SuperGrok plan instead with
 <a class="reference internal" href="#grok-subscription"><span class="std std-ref">Grok Subscription</span></a>.</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">XAI_API_KEY</span><span class="o">=</span><span class="s2">&quot;your-api-key&quot;</span><span class="w">   </span><span class="c1"># or: gptme &#39;/account setup xai&#39;</span>
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>xai/grok-4.6
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">XAI_API_KEY</span><span class="o">=</span><span class="s2">"your-api-key"</span><span class="w">   </span><span class="c1"># or: gptme '/account setup xai'</span>
+gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>xai/grok-4.6
 </pre></div>
 </div>
 </section>
 <section id="deepseek">
-<span id="id5"></span><h3>DeepSeek<a class="headerlink" href="#deepseek" title="Link to this heading">#</a></h3>
+<span id="id6"></span><h3>DeepSeek<a class="headerlink" href="#deepseek" title="Link to this heading">#</a></h3>
 <p>Use DeepSeek’s official API with <code class="docutils literal notranslate"><span class="pre">deepseek/&lt;model&gt;</span></code>:</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">DEEPSEEK_API_KEY</span><span class="o">=</span><span class="s2">&quot;your-api-key&quot;</span><span class="w">   </span><span class="c1"># or: gptme &#39;/account setup deepseek&#39;</span>
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>deepseek/deepseek-v4-flash
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">DEEPSEEK_API_KEY</span><span class="o">=</span><span class="s2">"your-api-key"</span><span class="w">   </span><span class="c1"># or: gptme '/account setup deepseek'</span>
+gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>deepseek/deepseek-flash
 </pre></div>
 </div>
 <p>DeepSeek models are also available through <a class="reference internal" href="#openrouter"><span class="std std-ref">OpenRouter</span></a>, where hosts differ
 in reliability and data policy; see <a class="reference internal" href="#openrouter-hosts"><span class="std std-ref">Choosing a subprovider</span></a>.</p>
 </section>
 <section id="moonshot">
-<span id="id6"></span><h3>Moonshot<a class="headerlink" href="#moonshot" title="Link to this heading">#</a></h3>
-<p>Use Moonshot’s Kimi models with <code class="docutils literal notranslate"><span class="pre">moonshot/&lt;model&gt;</span></code>, such as <code class="docutils literal notranslate"><span class="pre">kimi-k3</span></code>,
-<code class="docutils literal notranslate"><span class="pre">kimi-k2.6</span></code>, or <code class="docutils literal notranslate"><span class="pre">kimi-k2</span></code>:</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">MOONSHOT_API_KEY</span><span class="o">=</span><span class="s2">&quot;your-api-key&quot;</span>
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>moonshot/kimi-k3
+<span id="id7"></span><h3>Moonshot<a class="headerlink" href="#moonshot" title="Link to this heading">#</a></h3>
+<p>Use Moonshot’s Kimi models with <code class="docutils literal notranslate"><span class="pre">moonshot/&lt;model&gt;</span></code>, such as
+<code class="docutils literal notranslate"><span class="pre">kimi-k3.1-pro</span></code> (the default) or <code class="docutils literal notranslate"><span class="pre">kimi-k3</span></code>:</p>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">MOONSHOT_API_KEY</span><span class="o">=</span><span class="s2">"your-api-key"</span>
+gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>moonshot/kimi-k3.1-pro
 </pre></div>
 </div>
-<p>Kimi K3 accepts the <code class="docutils literal notranslate"><span class="pre">low</span></code>, <code class="docutils literal notranslate"><span class="pre">high</span></code>, and <code class="docutils literal notranslate"><span class="pre">max</span></code> levels of
+<p>Kimi K3 and K3.1 Pro accept the <code class="docutils literal notranslate"><span class="pre">low</span></code>, <code class="docutils literal notranslate"><span class="pre">high</span></code>, and <code class="docutils literal notranslate"><span class="pre">max</span></code> levels of
 <code class="docutils literal notranslate"><span class="pre">GPTME_THINKING_EFFORT</span></code>; see <a class="reference internal" href="providers.html#reasoning-effort"><span class="std std-ref">Reasoning effort</span></a>.</p>
 </section>
 <section id="nvidia">
-<span id="id7"></span><h3>NVIDIA<a class="headerlink" href="#nvidia" title="Link to this heading">#</a></h3>
+<span id="id8"></span><h3>NVIDIA<a class="headerlink" href="#nvidia" title="Link to this heading">#</a></h3>
 <p>Use models from the <a class="reference external" href="https://build.nvidia.com/">NVIDIA API catalog</a> with
 <code class="docutils literal notranslate"><span class="pre">nvidia/&lt;model-id&gt;</span></code>, where <code class="docutils literal notranslate"><span class="pre">&lt;model-id&gt;</span></code> is the ID shown in the catalog:</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">NVIDIA_API_KEY</span><span class="o">=</span><span class="s2">&quot;your-api-key&quot;</span>
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>nvidia/&lt;model-id&gt;
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">NVIDIA_API_KEY</span><span class="o">=</span><span class="s2">"your-api-key"</span>
+gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>nvidia/&lt;model-id&gt;
 </pre></div>
 </div>
 <p>gptme has no built-in model metadata for NVIDIA, so it uses generic defaults for
@@ -725,19 +816,19 @@ context size and pricing.</p>
 <span id="azure"></span><h3>Azure OpenAI<a class="headerlink" href="#azure-openai" title="Link to this heading">#</a></h3>
 <p>Use OpenAI models deployed on Azure with <code class="docutils literal notranslate"><span class="pre">azure/&lt;deployment-name&gt;</span></code>. Both an API
 key and your resource endpoint are required:</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">AZURE_OPENAI_API_KEY</span><span class="o">=</span><span class="s2">&quot;your-api-key&quot;</span>
-<span class="nb">export</span><span class="w"> </span><span class="nv">AZURE_OPENAI_ENDPOINT</span><span class="o">=</span><span class="s2">&quot;https://&lt;resource&gt;.openai.azure.com&quot;</span>
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>azure/&lt;deployment-name&gt;
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">AZURE_OPENAI_API_KEY</span><span class="o">=</span><span class="s2">"your-api-key"</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">AZURE_OPENAI_ENDPOINT</span><span class="o">=</span><span class="s2">"https://&lt;resource&gt;.openai.azure.com"</span>
+gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>azure/&lt;deployment-name&gt;
 </pre></div>
 </div>
 <p>As with NVIDIA, gptme has no built-in model metadata for Azure deployments.</p>
 </section>
 <section id="openrouter">
-<span id="id8"></span><h3>OpenRouter<a class="headerlink" href="#openrouter" title="Link to this heading">#</a></h3>
+<span id="id9"></span><h3>OpenRouter<a class="headerlink" href="#openrouter" title="Link to this heading">#</a></h3>
 <p><a class="reference external" href="https://openrouter.ai/">OpenRouter</a> provides access to 100+ models through a single API key. gptme applies sensible defaults for OpenRouter requests:</p>
 <ul class="simple">
 <li><p><strong>Provider routing</strong>: <code class="docutils literal notranslate"><span class="pre">require_parameters</span></code> is enabled, ensuring the routed provider supports all request parameters (tools, response format, etc.). This prevents silent failures when OpenRouter falls back to a provider that doesn’t support function calling.</p></li>
-<li><p><strong>Privacy</strong>: <code class="docutils literal notranslate"><span class="pre">data_collection</span></code> defaults to <code class="docutils literal notranslate"><span class="pre">&quot;deny&quot;</span></code>, preventing providers from training on your data. This aligns with gptme’s privacy-first philosophy. The flag is only sent when extended reasoning is off; for reasoning-capable models (most current open-weight models) pin providers explicitly with the options below, since OpenRouter’s default routing may otherwise pick a provider that trains on prompts.</p></li>
+<li><p><strong>Privacy</strong>: <code class="docutils literal notranslate"><span class="pre">data_collection</span></code> defaults to <code class="docutils literal notranslate"><span class="pre">&quot;deny&quot;</span></code>, preventing providers from training on your data. This aligns with gptme’s privacy-first philosophy. It is sent for every request, reasoning models included; if no host matches, gptme retries once without the <code class="docutils literal notranslate"><span class="pre">require_parameters</span></code> guard but keeps <code class="docutils literal notranslate"><span class="pre">data_collection</span></code> at its configured value.</p></li>
 <li><p><strong>Provider override</strong>: Use <code class="docutils literal notranslate"><span class="pre">model&#64;provider</span></code> syntax to pin a specific backend (e.g. <code class="docutils literal notranslate"><span class="pre">anthropic/claude-sonnet-4-6&#64;anthropic</span></code>). A comma-separated list (<code class="docutils literal notranslate"><span class="pre">model&#64;together,fireworks</span></code>) is an ordered allowlist: OpenRouter tries the first, falls back to the next on rate limits or outages, and never routes outside the list. Each model page on OpenRouter has a <em>Providers</em> tab listing per-provider pricing, uptime, and data policy (training / prompt retention).</p></li>
 <li><p><strong>Default provider allowlist</strong>: <code class="docutils literal notranslate"><span class="pre">OPENROUTER_PROVIDER_ORDER</span></code> applies the same ordered allowlist to every request that has no <code class="docutils literal notranslate"><span class="pre">&#64;</span></code> pin, so a vetted set of subproviders can be the default for all models.</p></li>
 <li><p><strong>Quantization</strong>: Optionally restrict to specific precision levels (e.g. <code class="docutils literal notranslate"><span class="pre">fp16</span></code> for quality, <code class="docutils literal notranslate"><span class="pre">int4</span></code> for cost savings). Set <code class="docutils literal notranslate"><span class="pre">OPENROUTER_QUANTIZATION</span></code> to a comma-separated list of accepted levels.</p></li>
@@ -745,35 +836,57 @@ gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span clas
 <p><strong>Configuration:</strong></p>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="c1"># In gptme.toml or ~/.config/gptme/config.toml</span>
 <span class="k">[env]</span>
-<span class="n">OPENROUTER_API_KEY</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;your-api-key&quot;</span>
+<span class="n">OPENROUTER_API_KEY</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"your-api-key"</span>
 
-<span class="c1"># Override data collection preference (default: &quot;deny&quot;)</span>
-<span class="c1"># Set to &quot;allow&quot; if you need providers that require data collection consent</span>
-<span class="n">OPENROUTER_DATA_COLLECTION</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;allow&quot;</span>
+<span class="c1"># Override data collection preference (default: "deny")</span>
+<span class="c1"># Set to "allow" if you need providers that require data collection consent</span>
+<span class="n">OPENROUTER_DATA_COLLECTION</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"allow"</span>
 
 <span class="c1"># Default ordered provider allowlist for requests without a model@provider pin.</span>
-<span class="c1"># Slugs are the OpenRouter provider ids shown on each model&#39;s Providers tab.</span>
-<span class="n">OPENROUTER_PROVIDER_ORDER</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;together,fireworks&quot;</span>
+<span class="c1"># Slugs are the OpenRouter provider ids shown on each model's Providers tab.</span>
+<span class="n">OPENROUTER_PROVIDER_ORDER</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"together,fireworks"</span>
 
 <span class="c1"># Restrict to specific quantization levels (optional)</span>
 <span class="c1"># Common values: fp16, bf16, fp8, int8, int4, unknown</span>
-<span class="n">OPENROUTER_QUANTIZATION</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;fp16,bf16&quot;</span>
+<span class="n">OPENROUTER_QUANTIZATION</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"fp16,bf16"</span>
 </pre></div>
 </div>
 <section id="choosing-a-subprovider">
 <span id="openrouter-hosts"></span><h4>Choosing a subprovider<a class="headerlink" href="#choosing-a-subprovider" title="Link to this heading">#</a></h4>
 <p>Open-weight models are served by many providers on OpenRouter, and the provider matters as much as the model: quality (quantization), latency, uptime, cache pricing, and data policy all differ. Pin a provider with <code class="docutils literal notranslate"><span class="pre">model&#64;provider</span></code>, or an ordered allowlist with <code class="docutils literal notranslate"><span class="pre">model&#64;a,b</span></code> (falls back within the list on rate limits), and set <code class="docutils literal notranslate"><span class="pre">OPENROUTER_PROVIDER_ORDER</span></code> to apply a default allowlist to every request. See the configuration options above.</p>
-<p>What we have found (verified 2026-09-09; re-check the model’s <em>Providers</em> tab on OpenRouter, this changes often):</p>
+<p>What we have found (verified 2026-10-02; re-check the model’s <em>Providers</em> tab and
+OpenRouter’s <a class="reference external" href="https://openrouter.ai/providers">provider policy table</a>, because
+these change often):</p>
 <ul class="simple">
-<li><p><strong>The official model-developer endpoints are the most reliable path</strong> (<code class="docutils literal notranslate"><span class="pre">&#64;deepseek</span></code> for DeepSeek, <code class="docutils literal notranslate"><span class="pre">&#64;z-ai</span></code> for GLM). They have the best uptime, are among the fastest, and have the best cache-read pricing (DeepSeek official charges ~3% of the input price for cached prefixes, which dominates cost in long agent sessions). Both are what gptme’s own automation runs on.</p></li>
-<li><p><strong>Data policy differs.</strong> DeepSeek’s official endpoint retains prompts and trains on them, per its policy. Z.AI’s official endpoint is listed as <em>no training, no prompt retention</em>. Third-party hosts are almost all listed as <em>no training</em>, but a handful retain prompts (Alibaba, Baidu, Cloudflare, GMICloud, StreamLake at the time of writing).</p></li>
+<li><p><strong>An official endpoint is a quality choice, not a privacy default.</strong> Model-developer
+endpoints are often reliable and fast, and can have excellent cache-read pricing.
+But DeepSeek’s official endpoint is currently listed as training on and retaining
+prompts, while Z.AI’s official endpoint is listed as no-training and zero-retention.
+gptme’s default <code class="docutils literal notranslate"><span class="pre">data_collection:</span> <span class="pre">&quot;deny&quot;</span></code> therefore excludes the former and
+permits the latter. The provider’s relationship to the model does not override its
+data policy.</p></li>
+<li><p><strong>Training and retention are separate controls.</strong> <code class="docutils literal notranslate"><span class="pre">data_collection:</span> <span class="pre">&quot;deny&quot;</span></code>
+restricts routing to endpoints OpenRouter classifies as not collecting data for
+training; eligibility under that filter does not prove that prompts are deleted.
+If prompts must not be retained, require Zero Data Retention (ZDR) in OpenRouter’s
+account-wide privacy settings and use hosts explicitly listed as zero retention.
+OpenRouter conservatively treats a policy it cannot establish as retaining and
+training; user-supplied ZDR declarations for private deployments are attestations,
+not independent verification. See
+OpenRouter’s <a class="reference external" href="https://openrouter.ai/docs/guides/features/zdr">ZDR guide</a>.</p></li>
 <li><p><strong>Jurisdiction matters for sensitive data.</strong> Hosts operate in different countries, under different laws and levels of oversight. For data you wouldn’t want exposed, choose hosts whose location and legal exposure you’re comfortable with, not just the cheapest.</p></li>
-<li><p><strong>You’re trusting the host to serve the model it claims.</strong> You generally can’t verify which weights, at what precision, answered a request. Hosts have been accused of serving lower-precision quantizations than advertised, and output quality differs between hosts for reasons that aren’t always explained. Restricting <code class="docutils literal notranslate"><span class="pre">OPENROUTER_QUANTIZATION</span></code> helps only as far as the host reports honestly. For agents with privileged access, a silently swapped or degraded model is a security risk, not just a quality one: prefer the developer’s official endpoint or hosts you trust, pinned with <code class="docutils literal notranslate"><span class="pre">&#64;</span></code>.</p></li>
+<li><p><strong>Privileged agents need a policy-first allowlist.</strong> First exclude training, then
+require ZDR when retention is unacceptable, then choose acceptable jurisdictions
+and hosts you trust for reliability and model fidelity. Pin that allowlist with
+<code class="docutils literal notranslate"><span class="pre">&#64;</span></code>; do not prefer an official endpoint merely because it is official. You
+generally cannot verify which weights or precision a host actually served, and
+<code class="docutils literal notranslate"><span class="pre">OPENROUTER_QUANTIZATION</span></code> only constrains what the host reports.</p></li>
 <li><p><strong>Third-party hosts are not battle-tested and rate-limit under load.</strong> In a same-day probe of ten DeepSeek V4 Flash hosts and ten GLM 5.3 Flash hosts, a third of them answered <code class="docutils literal notranslate"><span class="pre">429</span> <span class="pre">rate-limited</span> <span class="pre">upstream</span></code> on a two-request burst, and OpenRouter’s default price-first routing lands on the slowest host. Of the no-training hosts, <code class="docutils literal notranslate"><span class="pre">together</span></code>, <code class="docutils literal notranslate"><span class="pre">fireworks</span></code>, and <code class="docutils literal notranslate"><span class="pre">inceptron</span></code> served DeepSeek V4 Flash correctly with working prompt caching in both probes; <code class="docutils literal notranslate"><span class="pre">fireworks</span></code>, <code class="docutils literal notranslate"><span class="pre">deepinfra</span></code>, <code class="docutils literal notranslate"><span class="pre">siliconflow</span></code>, and <code class="docutils literal notranslate"><span class="pre">sail-research</span></code> did the same for GLM 5.3 Flash. Treat these as a starting allowlist, not a recommendation: gptme’s own sessions have only exercised the official endpoints (and OpenInference and Baidu for DeepSeek) at volume.</p></li>
 <li><p><strong>Prompt caching is what makes these models cheap.</strong> All of the hosts above billed cache hits at the discounted rate on the second request, regardless of what OpenRouter’s <code class="docutils literal notranslate"><span class="pre">supports_implicit_caching</span></code> flag said. Compare <em>cache-read</em> prices, not just input prices.</p></li>
 </ul>
-<p>A privacy-preserving DeepSeek setup therefore looks like:</p>
-<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">gptme</span> <span class="o">-</span><span class="n">m</span> <span class="s2">&quot;openrouter/deepseek/deepseek-v4-flash-0731@together,fireworks,inceptron&quot;</span>
+<p>With account-wide ZDR enabled, a DeepSeek setup pinned to hosts currently listed
+as no-training and zero-retention looks like:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">gptme</span> <span class="o">-</span><span class="n">m</span> <span class="s2">"openrouter/deepseek/deepseek-v4-flash-0731@together,fireworks,inceptron"</span>
 </pre></div>
 </div>
 <p>while GLM 5.3 Flash can simply use its official endpoint:</p>
@@ -784,31 +897,57 @@ gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span clas
 </section>
 </section>
 <section id="requesty">
-<span id="id9"></span><h3>Requesty<a class="headerlink" href="#requesty" title="Link to this heading">#</a></h3>
-<p><a class="reference external" href="https://requesty.ai/">Requesty</a> is an OpenAI-compatible LLM gateway that routes to many models through a single API key, using the same <code class="docutils literal notranslate"><span class="pre">provider/model</span></code> naming as OpenRouter (e.g. <code class="docutils literal notranslate"><span class="pre">requesty/openai/gpt-4o-mini</span></code>, <code class="docutils literal notranslate"><span class="pre">requesty/anthropic/claude-sonnet-4-5</span></code>). It is reached through the standard OpenAI-compatible client path.</p>
+<span id="id10"></span><h3>Requesty<a class="headerlink" href="#requesty" title="Link to this heading">#</a></h3>
+<p><a class="reference external" href="https://requesty.ai/">Requesty</a> is an OpenAI-compatible LLM gateway that routes to many models through a single API key, using the same <code class="docutils literal notranslate"><span class="pre">provider/model</span></code> naming as OpenRouter (e.g. <code class="docutils literal notranslate"><span class="pre">requesty/anthropic/claude-haiku-5-5</span></code>). It is reached through the standard OpenAI-compatible client path.</p>
 <p><strong>Configuration:</strong></p>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="c1"># In gptme.toml or ~/.config/gptme/config.toml</span>
 <span class="k">[env]</span>
-<span class="n">REQUESTY_API_KEY</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;your-api-key&quot;</span>
+<span class="n">REQUESTY_API_KEY</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"your-api-key"</span>
 </pre></div>
 </div>
-<p>Get an API key at <a class="reference external" href="https://app.requesty.ai/api-keys">https://app.requesty.ai/api-keys</a>. See <a class="reference external" href="https://docs.requesty.ai">https://docs.requesty.ai</a> for details.</p>
+<p>Get an API key at <a class="reference external" href="https://app.requesty.ai/">https://app.requesty.ai/</a> (navigate to API Keys). See <a class="reference external" href="https://docs.requesty.ai">https://docs.requesty.ai</a> for details.</p>
+</section>
+<section id="opencode-go">
+<span id="id11"></span><h3>OpenCode Go<a class="headerlink" href="#opencode-go" title="Link to this heading">#</a></h3>
+<p><a class="reference external" href="https://opencode.ai/go">OpenCode Go</a> offers Go ($10/month) and Go Plus
+($40/month) plans usable with other coding agents, including gptme.
+Subscribe in the OpenCode Console and copy your API key into your user config:</p>
+<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[env]</span>
+<span class="n">OPENCODE_API_KEY</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"your-opencode-api-key"</span>
+</pre></div>
+</div>
+<p>Then select one of the supported DeepSeek models:</p>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">"inspect this repository"</span><span class="w"> </span>-m<span class="w"> </span>opencode-go/deepseek-v4.1-flash
+gptme<span class="w"> </span><span class="s2">"inspect this repository"</span><span class="w"> </span>-m<span class="w"> </span>opencode-go/deepseek-v4-pro
+</pre></div>
+</div>
+<p>The provider uses Go’s OpenAI-compatible Chat Completions endpoint and sends
+a gptme user agent plus a stable conversation-session header. This initial
+integration registers the DeepSeek models, not the entire Go catalog; some
+other Go models require different API protocols.</p>
+<p>DeepSeek access requires <strong>Global</strong> to be enabled in the OpenCode workspace’s
+<strong>Settings &gt; Privacy &gt; Regions</strong>. Consult the current
+<a class="reference external" href="https://opencode.ai/docs/go/">Go documentation</a> for limits, model availability,
+and data policies. Allowances have rolling five-hour, weekly, and monthly limits;
+“8x” credit is not a guaranteed output-token multiplier. Optional <strong>Extra Usage</strong>
+can charge your pay-as-you-go balance after the allowance is exhausted.
+gptme displays conservative peak token rates, not remaining subscription quota.</p>
 </section>
 <section id="groq">
-<span id="id10"></span><h3>Groq<a class="headerlink" href="#groq" title="Link to this heading">#</a></h3>
+<span id="id12"></span><h3>Groq<a class="headerlink" href="#groq" title="Link to this heading">#</a></h3>
 <p><a class="reference external" href="https://groq.com/">Groq</a> provides fast inference for open-source models via its own API key — <strong>not</strong> through the <code class="docutils literal notranslate"><span class="pre">OPENAI_BASE_URL</span></code> / <code class="docutils literal notranslate"><span class="pre">OPENAI_API_KEY</span></code> pattern.</p>
 <p><strong>Configuration:</strong></p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">GROQ_API_KEY</span><span class="o">=</span><span class="s2">&quot;gsk_...&quot;</span>
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>groq/llama-3.3-70b-versatile
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">GROQ_API_KEY</span><span class="o">=</span><span class="s2">"gsk_..."</span>
+gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>groq/openai/gpt-oss-120b
 </pre></div>
 </div>
 <p>Or store the key via the interactive setup:</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s1">&#39;/account setup groq&#39;</span>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s1">'/account setup groq'</span>
 </pre></div>
 </div>
 <p>Or in <code class="docutils literal notranslate"><span class="pre">~/.config/gptme/config.toml</span></code>:</p>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[env]</span>
-<span class="n">GROQ_API_KEY</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;gsk_...&quot;</span>
+<span class="n">GROQ_API_KEY</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"gsk_..."</span>
 </pre></div>
 </div>
 <div class="admonition note">
@@ -819,48 +958,56 @@ The <code class="docutils literal notranslate"><span class="pre">groq/&lt;model&
 </div>
 <p>Popular Groq models:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">groq/llama-3.3-70b-versatile</span></code> — fast 70B Llama 3.3</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">groq/llama-3.1-8b-instant</span></code> — fastest, smallest</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">groq/openai/gpt-oss-120b</span></code> — the default for <code class="docutils literal notranslate"><span class="pre">-m</span> <span class="pre">groq</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">groq/openai/gpt-oss-20b</span></code> — faster and cheaper</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">groq/qwen/qwen3.8-27b</span></code> — can call several tools at once; Groq offers it as a preview, for evaluation only</p></li>
 </ul>
+<p>Groq shut down <code class="docutils literal notranslate"><span class="pre">llama-3.3-70b-versatile</span></code> and <code class="docutils literal notranslate"><span class="pre">llama-3.1-8b-instant</span></code> on 16 August 2026,
+except for enterprise contracts. If your config still names one of them, replace it with a
+model from this list.</p>
+<p>On Groq’s free plan, start gptme with <code class="docutils literal notranslate"><span class="pre">--system</span> <span class="pre">short</span> <span class="pre">-t</span> <span class="pre">shell,patch,save</span></code>: its limit of
+8,000 tokens a minute is too small for gptme’s default instructions and tools plus any work.
+It also allows only 100 requests a day, and every step gptme takes is one.</p>
 </section>
 </section>
 <section id="subscriptions">
 <h2>Subscriptions<a class="headerlink" href="#subscriptions" title="Link to this heading">#</a></h2>
 <p>Use a subscription you already pay for instead of an API key.</p>
 <section id="openai-subscription">
-<span id="id11"></span><h3>OpenAI Subscription<a class="headerlink" href="#openai-subscription" title="Link to this heading">#</a></h3>
+<span id="id13"></span><h3>OpenAI Subscription<a class="headerlink" href="#openai-subscription" title="Link to this heading">#</a></h3>
 <p>You can use your existing ChatGPT Plus/Pro subscription with gptme. This uses the ChatGPT backend API (Codex endpoint) instead of the OpenAI Platform API, allowing you to leverage your subscription for development.</p>
 <p><strong>Setup:</strong></p>
 <p>Authenticate using the OAuth command (opens browser for login):</p>
 <div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme-auth<span class="w"> </span>openai-subscription
 </pre></div>
 </div>
+<p>On an SSH or headless host (no <code class="docutils literal notranslate"><span class="pre">DISPLAY</span></code>), this uses device code login instead:
+open the printed URL on any device (phone, laptop) and enter the one-time code.
+Set <code class="docutils literal notranslate"><span class="pre">GPTME_HEADLESS=1</span></code> to use it on a desktop too, or pass <code class="docutils literal notranslate"><span class="pre">--no-browser</span></code> to
+use the browser login with its localhost callback instead. If device code login
+is not enabled for your account, the command falls back to the browser login.</p>
 <p>This stores credentials locally at <code class="docutils literal notranslate"><span class="pre">~/.config/gptme/oauth/openai_subscription.json</span></code>.
 Access tokens are automatically refreshed before expiry, so you only need to authenticate once.</p>
 <p><strong>Usage:</strong></p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>openai-subscription/gpt-6-astra
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>openai-subscription/gpt-5.6-sol
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>openai-subscription/gpt-6-astra
+gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>openai-subscription/gpt-6.1-sol
 </pre></div>
 </div>
 <p>You can also append reasoning levels: <code class="docutils literal notranslate"><span class="pre">:low</span></code>, <code class="docutils literal notranslate"><span class="pre">:medium</span></code>, <code class="docutils literal notranslate"><span class="pre">:high</span></code>, or <code class="docutils literal notranslate"><span class="pre">:xhigh</span></code>:</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">&quot;solve this problem&quot;</span><span class="w"> </span>-m<span class="w"> </span>openai-subscription/gpt-6-astra:high
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">"solve this problem"</span><span class="w"> </span>-m<span class="w"> </span>openai-subscription/gpt-6-astra:high
 </pre></div>
 </div>
 <p><strong>Available Models:</strong></p>
+<p>Which of these answer depends on your ChatGPT plan. OpenAI keeps the <a class="reference external" href="https://learn.chatgpt.com/docs/models">current list</a>.</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-6-astra</span></code> - Current flagship (released 2026-09-03). Rolling out to Codex on Plus/Pro; if the endpoint reports that the model needs a newer client, re-authenticate with <code class="docutils literal notranslate"><span class="pre">gptme-auth</span> <span class="pre">openai-subscription</span></code> to refresh the token</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.6-sol</span></code> / <code class="docutils literal notranslate"><span class="pre">gpt-5.6-terra</span></code> / <code class="docutils literal notranslate"><span class="pre">gpt-5.6-luna</span></code> - GPT-5.6 family (flagship / balanced / fast)</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.5-pro</span></code> - Previous flagship with maximum reasoning compute (Responses API only)</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.4</span></code> - Previous flagship with reasoning capabilities</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.3-codex</span></code> - Previous code-optimized variant</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.3-codex-spark</span></code> - Faster variant of gpt-5.3-codex</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.2</span></code> - Previous generation GPT model</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.2-codex</span></code> - Previous code-optimized variant</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.1-codex-max</span></code> - Maximum capability variant</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.1-codex</span></code> - Code-optimized</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.1-codex-mini</span></code> - Smaller code-optimized variant</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.1</span></code> - Previous generation</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">gpt-6-astra</span></code> - The default. If the endpoint reports that the model needs a newer client, re-authenticate with <code class="docutils literal notranslate"><span class="pre">gptme-auth</span> <span class="pre">openai-subscription</span></code> to refresh the token</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">gpt-6.3-astra</span></code> / <code class="docutils literal notranslate"><span class="pre">gpt-6.2-astra</span></code> - Newer Astra models</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">gpt-6.2-sol</span></code> / <code class="docutils literal notranslate"><span class="pre">gpt-6.1-sol</span></code> / <code class="docutils literal notranslate"><span class="pre">gpt-6-sol</span></code> - For everyday work</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">gpt-6.1-terra</span></code> - Fast and efficient</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">gpt-6-luna</span></code> - The smallest one; OpenAI names it for the Free and Go plans</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">gpt-5.6-sol</span></code> / <code class="docutils literal notranslate"><span class="pre">gpt-5.6-terra</span></code> / <code class="docutils literal notranslate"><span class="pre">gpt-5.6-luna</span></code> - Previous generation</p></li>
 </ul>
+<p>OpenAI no longer accepts GPT-5.5 and older with a ChatGPT login. Most of them still work with an API key, for example <code class="docutils literal notranslate"><span class="pre">openai/gpt-5.5</span></code>.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>This is for <strong>personal development use</strong> with your own ChatGPT Plus/Pro subscription.
@@ -869,7 +1016,7 @@ OAuth credentials are stored locally and access tokens are refreshed automatical
 </div>
 </section>
 <section id="grok-subscription">
-<span id="id12"></span><h3>Grok Subscription<a class="headerlink" href="#grok-subscription" title="Link to this heading">#</a></h3>
+<span id="id14"></span><h3>Grok Subscription<a class="headerlink" href="#grok-subscription" title="Link to this heading">#</a></h3>
 <p>You can use your existing SuperGrok subscription (<a class="reference external" href="https://grok.com">grok.com</a>) with gptme, instead of an xAI API key. This uses the same subscription endpoint as the grok CLI.</p>
 <p><strong>Setup:</strong></p>
 <p>If you have the grok CLI installed and have run <code class="docutils literal notranslate"><span class="pre">grok</span> <span class="pre">login</span></code>, gptme automatically reuses those tokens (from <code class="docutils literal notranslate"><span class="pre">~/.grok/auth.json</span></code>) with no extra steps.</p>
@@ -880,8 +1027,8 @@ OAuth credentials are stored locally and access tokens are refreshed automatical
 <p>This stores credentials locally at <code class="docutils literal notranslate"><span class="pre">~/.config/gptme/oauth/grok_subscription.json</span></code>.
 Access tokens are automatically refreshed before expiry, and refreshed tokens are synced back to the grok CLI’s auth file when present.</p>
 <p><strong>Usage:</strong></p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>grok-subscription/grok-4.6
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>grok-subscription/grok-4.5
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>grok-subscription/grok-4.6
+gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>grok-subscription/grok-4.5
 </pre></div>
 </div>
 <p><strong>Available Models:</strong></p>
@@ -898,7 +1045,7 @@ For production or multi-user applications, use the xAI Platform API (<code class
 </section>
 </section>
 <section id="gptme-managed-service">
-<span id="id13"></span><h2>gptme Managed Service<a class="headerlink" href="#gptme-managed-service" title="Link to this heading">#</a></h2>
+<span id="id15"></span><h2>gptme Managed Service<a class="headerlink" href="#gptme-managed-service" title="Link to this heading">#</a></h2>
 <p>The <code class="docutils literal notranslate"><span class="pre">gptme</span></code> provider connects to the <a class="reference external" href="https://gptme.ai">gptme.ai</a> managed service, which acts as an OpenAI-compatible LLM proxy/gateway/router. This gives you access to multiple model providers (Anthropic, OpenAI, etc.) through a single account. For hosted gptme instances on the same account, see <a class="reference internal" href="cloud.html"><span class="doc">Cloud</span></a>.</p>
 <p><strong>Setup:</strong></p>
 <p>Authenticate using the Device Flow command:</p>
@@ -907,8 +1054,8 @@ For production or multi-user applications, use the xAI Platform API (<code class
 </div>
 <p>This opens your browser to approve access, then stores a token locally at <code class="docutils literal notranslate"><span class="pre">~/.config/gptme/auth/gptme-cloud-&lt;hash&gt;.json</span></code>. Tokens are refreshed automatically.</p>
 <p><strong>Usage:</strong></p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>gptme/claude-sonnet-4-6
-gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span class="w"> </span>-m<span class="w"> </span>gptme<span class="w">                    </span><span class="c1"># uses default model</span>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>gptme/claude-sonnet-4-6
+gptme<span class="w"> </span><span class="s2">"hello"</span><span class="w"> </span>-m<span class="w"> </span>gptme<span class="w">                    </span><span class="c1"># uses default model</span>
 </pre></div>
 </div>
 <p>Models are pass-through: <code class="docutils literal notranslate"><span class="pre">gptme/&lt;model&gt;</span></code> proxies to the corresponding backend provider.</p>
@@ -916,6 +1063,7 @@ gptme<span class="w"> </span><span class="s2">&quot;hello&quot;</span><span clas
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">GPTME_CLOUD_API_KEY</span></code>: API key for the managed service</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">GPTME_CLOUD_BASE_URL</span></code>: Custom service URL (default: <code class="docutils literal notranslate"><span class="pre">https://fleet.gptme.ai/v1</span></code>)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">GPTME_CLOUD_MODELS_URL</span></code>: URL used to list available models (default: <code class="docutils literal notranslate"><span class="pre">GPTME_CLOUD_BASE_URL</span></code> when it points at a custom server, otherwise the managed service). Not used after <code class="docutils literal notranslate"><span class="pre">gptme-auth</span> <span class="pre">login</span></code>; the login decides the URL.</p></li>
 </ul>
 <p><strong>Auth commands:</strong></p>
 <div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>gptme-auth<span class="w"> </span>login<span class="w">               </span><span class="c1"># Login via Device Flow (opens browser)</span>
@@ -929,13 +1077,15 @@ gptme-auth<span class="w"> </span><span class="nb">logout</span><span class="w">
 <span id="local-providers"></span><h2>Local and OpenAI-compatible servers<a class="headerlink" href="#local-and-openai-compatible-servers" title="Link to this heading">#</a></h2>
 <p>You can use local LLM models using any OpenAI API-compatible server.</p>
 <p>To achieve that with <code class="docutils literal notranslate"><span class="pre">ollama</span></code>, install it then run:</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>ollama<span class="w"> </span>pull<span class="w"> </span>llama3.2:1b
-ollama<span class="w"> </span>serve
-<span class="nv">OPENAI_BASE_URL</span><span class="o">=</span><span class="s2">&quot;http://127.0.0.1:11434/v1&quot;</span><span class="w"> </span>gptme<span class="w"> </span><span class="s1">&#39;hello&#39;</span><span class="w"> </span>-m<span class="w"> </span>local/llama3.2:1b
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>ollama<span class="w"> </span>pull<span class="w"> </span>llama3.1:8b
+<span class="nv">OLLAMA_CONTEXT_LENGTH</span><span class="o">=</span><span class="m">32768</span><span class="w"> </span>ollama<span class="w"> </span>serve
+<span class="nv">OPENAI_BASE_URL</span><span class="o">=</span><span class="s2">"http://127.0.0.1:11434/v1"</span><span class="w"> </span>gptme<span class="w"> </span><span class="s1">'hello'</span><span class="w"> </span>-m<span class="w"> </span>local/llama3.1:8b
 </pre></div>
 </div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
+<p>Keep <code class="docutils literal notranslate"><span class="pre">OLLAMA_CONTEXT_LENGTH</span></code>: with its default window Ollama cuts off gptme’s
+instructions without an error (see <a class="reference internal" href="providers-custom.html"><span class="doc">Custom and Local Providers</span></a>).</p>
 <p>Small models won’t work well with tools, severely limiting the usefulness of gptme. You can find an overview of how different models perform on the <a class="reference internal" href="evals.html"><span class="doc">Evals</span></a> page.</p>
 </div>
 <p>For a guided walkthrough, see <a class="reference internal" href="getting-started.html#local-models"><span class="std std-ref">Local Models (No API Key Required)</span></a> in Getting Started. For
@@ -980,16 +1130,19 @@ LM Studio, vLLM, named <code class="docutils literal notranslate"><span class="p
             
             
               
-                <div class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
 
 
-  <div class="sidebar-secondary-item">
-  <div class="page-toc tocsection onthispage">
+  <div class="sidebar-secondary-item"><div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
     <i class="fa-solid fa-list"></i> Contents
   </div>
-  <nav class="bd-toc-nav page-toc">
-    <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#api-providers">API providers</a><ul class="visible nav section-nav flex-column">
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#api-providers">API providers</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#endpoint-overrides">Endpoint overrides</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#openai-platform">OpenAI Platform</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#anthropic">Anthropic</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#google-gemini">Google Gemini</a></li>
@@ -1003,10 +1156,11 @@ LM Studio, vLLM, named <code class="docutils literal notranslate"><span class="p
 </ul>
 </li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#requesty">Requesty</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#opencode-go">OpenCode Go</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#groq">Groq</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#subscriptions">Subscriptions</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#subscriptions">Subscriptions</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#openai-subscription">OpenAI Subscription</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#grok-subscription">Grok Subscription</a></li>
 </ul>
@@ -1061,8 +1215,8 @@ By Erik Bjäreholt
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script src="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b"></script>
-<script src="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <script defer src="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9"></script>
 
   <footer class="bd-footer">
   </footer>

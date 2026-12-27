@@ -21,8 +21,14 @@ plist (macOS) that runs the agent in its workspace on a schedule:
     gptme-agent install --schedule "Mon *:00"    # hourly on Mondays
 
 Schedules use the systemd ``OnCalendar`` format on both platforms; the launchd
-plist is generated from it. Use ``--name`` and ``--workspace`` to manage an agent
-other than the one in the current directory.
+plist is generated from it. ``install`` takes ``--name`` and ``--workspace`` to
+install an agent other than the one in the current directory; the management
+commands (``status``, ``logs``, ``run``, ``stop``, ``start``, ``restart``) take
+the agent name as a positional argument instead, and ``doctor`` takes a path.
+
+On Linux the timer belongs to your login session: on a server you only visit over
+SSH, it stops when you log out. ``loginctl enable-linger`` keeps it running and
+starts it again after a reboot.
 
 Scheduling comes in two shapes, which are less opposed than they sound:
 
@@ -48,13 +54,16 @@ a separate question, and in practice two loop shapes show up:
 
 The `gptme-runloops <https://github.com/gptme/gptme-contrib/tree/master/packages/gptme-runloops>`__
 package in gptme-contrib implements both, plus email and multi-agent
-coordination loops:
+coordination loops. Its ``email`` loop answers mail through
+`gptmail <https://github.com/gptme/gptme-contrib/tree/master/packages/gptmail>`__,
+and its ``team`` loop delegates tasks through
+`gptodo <https://github.com/gptme/gptme-contrib/tree/master/packages/gptodo>`__:
 
 .. code-block:: bash
 
-    gptme-runloops autonomous --workspace ~/my-agent   # cadence-driven run
-    gptme-runloops monitoring --workspace ~/my-agent   # react to GitHub activity
-    gptme-runloops email --workspace ~/my-agent        # react to incoming mail
+    gptme-runloops autonomous --workspace ~/ada   # cadence-driven run
+    gptme-runloops monitoring --workspace ~/ada   # react to GitHub activity
+    gptme-runloops email --workspace ~/ada        # react to incoming mail
 
 How a run picks its work — which task, which model, which harness — is the open
 part. `Bob <https://github.com/TimeToBuildBob>`__ samples that choice at the
@@ -87,7 +96,7 @@ and tools such as ``uv`` and ``gh``. ``--fix`` repairs the simple problems.
 .. code-block:: bash
 
     gptme-agent doctor            # check the current workspace
-    gptme-agent doctor ~/my-agent --fix
+    gptme-agent doctor ~/ada --fix
 
 Prompts that survive unattended runs
 ------------------------------------

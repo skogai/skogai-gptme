@@ -2,84 +2,88 @@
 <!DOCTYPE html>
 
 
-<html lang="en" data-content_root="./" >
+<html lang="en" data-content_root="./" data-theme="auto">
 
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta property="og:title" content="Commands" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://gptme.org/docs/commands.html" />
+<meta property="og:site_name" content="gptme" />
+<meta property="og:description" content="This page documents all available slash commands in gptme. Commands are entered by typing a forward slash (/) followed by the command name. For CLI arguments and options, see the gptme CLI referenc..." />
+<meta property="og:image" content="https://gptme.org/media/logo.png" />
+<meta property="og:image:alt" content="gptme logo" />
+<meta name="description" content="This page documents all available slash commands in gptme. Commands are entered by typing a forward slash (/) followed by the command name. For CLI arguments and options, see the gptme CLI referenc..." />
 
     <title>Commands &#8212; gptme</title>
+
   
   
   
   <script data-cfasync="false">
-    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
-    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "auto";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "auto";
   </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="_static/styles/theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/bootstrap.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/pydata-sphinx-theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-
-  
-  <link href="_static/vendor/fontawesome/6.5.2/css/all.min.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-  <link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-solid-900.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-brands-400.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-regular-400.woff2" />
+  <link href="_static/styles/theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
-    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=eba8b062" />
+    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=4418a689" />
     <link rel="stylesheet" type="text/css" href="_static/asciinema-player_3.12.1.css" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=3a28e17f" />
+    <link rel="stylesheet" type="text/css" href="_static/tokens.css?v=c7a7eccf" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=4d08ded9" />
   
+  <!-- So that users can add custom icons -->
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b" />
-<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b" />
-  <script src="_static/vendor/fontawesome/6.5.2/js/all.min.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9" />
 
     <script src="_static/documentation_options.js?v=9eb32ce0"></script>
     <script src="_static/doctools.js?v=9bcbadda"></script>
     <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/asciinema-player_3.12.1.js"></script>
-    <script src="_static/scripts/sphinx-book-theme.js?v=887ef09a"></script>
+    <script src="_static/scripts/sphinx-book-theme.js?v=fab101a9"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'commands';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <script data-cf-beacon="{&quot;token&quot;: &quot;eda0bf4f83cc4d48817a028cdede9a51&quot;}" defer="defer" src="https://static.cloudflareinsights.com/beacon.min.js"></script>
     <link rel="canonical" href="https://gptme.org/docs/commands.html" />
-    <link rel="icon" href="_static/logo.png"/>
+    <link rel="icon" href="_static/icon.svg"/>
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
     <link rel="next" title="Automation" href="automation.html" />
     <link rel="prev" title="MCP" href="tools/mcp.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
   </head>
-  
-  
-  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
-
+  <body data-default-mode="auto">
   
   
   <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
   
   <div id="pst-scroll-pixel-helper"></div>
   
   <button type="button" class="btn rounded-pill" id="pst-back-to-top">
     <i class="fa-solid fa-arrow-up"></i>Back to top</button>
-
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-primary-sidebar-checkbox"/>
-  <label class="overlay overlay-primary" for="pst-primary-sidebar-checkbox"></label>
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-secondary-sidebar-checkbox"/>
-  <label class="overlay overlay-secondary" for="pst-secondary-sidebar-checkbox"></label>
   
-  <div class="search-button__wrapper">
-    <div class="search-button__overlay"></div>
-    <div class="search-button__search-container">
+  
+  <dialog id="pst-search-dialog">
+    
 <form class="bd-search d-flex align-items-center"
       action="search.html"
       method="get">
@@ -87,7 +91,6 @@
   <input type="search"
          class="form-control"
          name="q"
-         id="search-input"
          placeholder="Search..."
          aria-label="Search..."
          autocomplete="off"
@@ -95,15 +98,15 @@
          autocapitalize="off"
          spellcheck="false"/>
   <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
-</form></div>
-  </div>
+</form>
+  </dialog>
 
   <div class="pst-async-banner-revealer d-none">
   <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
 </div>
 
   
-    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
     </header>
   
 
@@ -112,7 +115,8 @@
       
       
       
-      <div class="bd-sidebar-primary bd-sidebar">
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
         
 
   
@@ -141,22 +145,34 @@
       
     
     
-    <img src="_static/logo.png" class="logo__image only-light" alt="gptme - Home"/>
-    <script>document.write(`<img src="_static/logo.png" class="logo__image only-dark" alt="gptme - Home"/>`);</script>
+    <img src="_static/icon.svg" class="logo__image only-light" alt=""/>
+    <img src="_static/icon.svg" class="logo__image only-dark pst-js-only" alt=""/>
   
+  
+    <p class="title logo__title">gptme</p>
   
 </a></div>
+        <div class="sidebar-primary-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://gptme.org/" title="gptme.org" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-solid fa-house fa-lg" aria-hidden="true"></i><span class="visually-hidden">gptme.org</span></a>
+        </li>
+</ul></div>
         <div class="sidebar-primary-item">
 
- <script>
- document.write(`
-   <button class="btn search-button-field search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="fa-solid fa-magnifying-glass"></i>
-    <span class="search-button__default-text">Search</span>
-    <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
-   </button>
- `);
- </script></div>
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button></div>
         <div class="sidebar-primary-item"><nav class="bd-links bd-docs-nav" aria-label="Main">
     <div class="bd-toc-item navbar-nav active">
         <p aria-level="2" class="caption" role="heading"><span class="caption-text">Introduction</span></p>
@@ -201,6 +217,8 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/patch.html">Patch</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/morph.html">Morph</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/hashline-edit.html">Hashline Edit</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/patch-many.html">Patch many</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/convert.html">Convert</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/python.html">Python</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/shell.html">Shell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/gh.html">GitHub (gh)</a></li>
@@ -215,19 +233,26 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/choice.html">Choice</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/elicit.html">Elicit</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/form.html">Form</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/feedback.html">Feedback</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/tmux.html">Tmux</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/subagent.html">Subagent</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/jobs.html">Jobs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/complete.html">Complete</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/restart.html">Restart</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/vent.html">Vent</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/request-tool-change.html">Request Tool Change</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/watch.html">Watch</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/progress.html">Progress</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/clarify.html">Clarify</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/lessons.html">Lessons</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/todo.html">Todo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/memory.html">Memory</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/mcp.html">MCP</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 current active"><a class="current reference internal" href="#">Commands</a></li>
 <li class="toctree-l1"><a class="reference internal" href="automation.html">Automation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="docker.html">Docker</a></li>
 <li class="toctree-l1"><a class="reference internal" href="security.html">Security</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Interfaces</span></p>
@@ -236,7 +261,7 @@
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme.html">gptme</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-server.html">gptme-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-tui.html">gptme-tui</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">gptme-util</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">Recovering chat message content</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/agents.html">Agent Commands</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-mcp-server.html">gptme-mcp-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/setup.html">Setup and Diagnostics</a></li>
@@ -280,6 +305,7 @@
 <li class="toctree-l1"><a class="reference internal" href="plugins.html">Plugin System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="custom_tool.html">Custom Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="hooks.html">Hooks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="guards.html">Command Guards</a></li>
 <li class="toctree-l1"><a class="reference internal" href="mcp.html">MCP</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
@@ -301,6 +327,7 @@
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="context-compression.html">Context Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="transport-recovery.html">Transport recovery boundaries</a></li>
 <li class="toctree-l1"><a class="reference internal" href="evals.html">Evals</a></li>
 <li class="toctree-l1"><a class="reference internal" href="finetuning.html">Finetuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="glossary.html">Glossary</a></li>
@@ -309,17 +336,26 @@
 <li class="toctree-l2"><a class="reference internal" href="design/elicitation.html">Generalized Elicitation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/ptc-tool-interface.html">Programmatic Tool Calling (PTC)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/transcript-persistence.html">Transcript Persistence</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/file-backed-output.html">File-Backed Tool Output (proposed)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/conversation-workers.html">Conversation Workers and Wake Delivery (research)</a></li>
 </ul>
 </details></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="philosophy.html">Philosophy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="alternatives.html">Alternatives</a></li>
 <li class="toctree-l1"><a class="reference internal" href="projects.html">Projects</a></li>
 <li class="toctree-l1"><a class="reference internal" href="arewetiny.html">Are we tiny?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="misc/acronyms.html">What does “gptme” stand for?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="timeline.html">Timeline</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="changelog.html">Changelog</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.39.0.html">v0.39.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.38.0.html">v0.38.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.37.0.html">v0.37.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.36.0.html">v0.36.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.1.html">v0.35.1</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.0.html">v0.35.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.34.0.html">v0.34.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.33.0.html">v0.33.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.32.1.html">v0.32.1</a></li>
@@ -392,9 +428,14 @@
   
   
   <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
   </div>
-  
-  <div id="rtd-footer-container"></div>
 
 
       </div>
@@ -455,7 +496,7 @@
       
       
       
-      <li><a href="https://github.com/gptme/gptme/edit/main/docs/commands.rst" target="_blank"
+      <li><a href="https://github.com/gptme/gptme/edit/master/docs/commands.rst" target="_blank"
    class="btn btn-sm btn-source-edit-button dropdown-item"
    title="Suggest edit"
    data-bs-placement="left" data-bs-toggle="tooltip"
@@ -524,7 +565,7 @@
 
 
 <button onclick="toggleFullScreen()"
-  class="btn btn-sm btn-fullscreen-button"
+  class="btn btn-sm btn-fullscreen-button pst-navbar-icon"
   title="Fullscreen mode"
   data-bs-placement="bottom" data-bs-toggle="tooltip"
 >
@@ -538,25 +579,24 @@
 
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button" title="light/dark" aria-label="light/dark" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light"></i>
-    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark"></i>
-    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"></i>
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
   </button>
-`);
-</script>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div>
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm pst-navbar-icon search-button search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button class="btn btn-sm pst-navbar-icon search-button search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <i class="fa-solid fa-magnifying-glass fa-lg"></i>
-  </button>
-`);
-</script>
-<button class="sidebar-toggle secondary-toggle btn btn-sm" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
+</button>
+<button class="sidebar-toggle secondary-toggle btn btn-sm pst-navbar-icon" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <span class="fa-solid fa-list"></span>
 </button>
 </div></div>
@@ -578,9 +618,9 @@ document.write(`
                 <h2> Contents </h2>
             </div>
             <nav aria-label="Page">
-                <ul class="visible nav section-nav flex-column">
+                <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#overview">Overview</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#built-in-commands">Built-in Commands</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#built-in-commands">Built-in Commands</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#conversation-management">Conversation Management</a><ul class="nav section-nav flex-column">
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#log">/log</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#edit">/edit</a></li>
@@ -589,6 +629,7 @@ document.write(`
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#fork">/fork</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#delete">/delete</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#summarize">/summarize</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#btw">/btw</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#replay">/replay</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#export">/export</a></li>
 </ul>
@@ -633,7 +674,7 @@ document.write(`
 </li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#tool-commands">Tool Commands</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#tool-commands">Tool Commands</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#commit-autocommit">/commit (autocommit)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#compact-autocompact">/compact (autocompact)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#lesson-lessons">/lesson (lessons)</a></li>
@@ -691,22 +732,43 @@ Use <code class="docutils literal notranslate"><span class="pre">/tools</span></
 <p>Edit the conversation in your default editor.</p>
 <p>Opens the conversation as TOML in <code class="docutils literal notranslate"><span class="pre">$EDITOR</span></code>, allowing you to modify, delete, or reorder messages.
 After saving and closing, the edited conversation is loaded.</p>
+<p>The pre-edit conversation is preserved in the conversation’s <code class="docutils literal notranslate"><span class="pre">branches/</span></code> directory
+as <code class="docutils literal notranslate"><span class="pre">&lt;branch&gt;-edit-&lt;n&gt;.jsonl</span></code> (for example, <code class="docutils literal notranslate"><span class="pre">branches/main-edit-0.jsonl</span></code> for the
+first edit on <code class="docutils literal notranslate"><span class="pre">main</span></code>). Removing a message from the edited conversation does not
+remove it from that backup.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/edit
 </pre></div>
 </div>
 </section>
 <section id="undo">
 <h4>/undo<a class="headerlink" href="#undo" title="Link to this heading">#</a></h4>
-<p>Undo the last action(s).</p>
+<p>Remove the last message(s) from the conversation, then wait for your next message.
+Your messages, the assistant’s and tool results each count as one. Files changed by
+tools stay changed unless you take them back when asked.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/undo      # Undo last message
 /undo 3    # Undo last 3 messages
 </pre></div>
 </div>
+<p>If the undone turns changed files with gptme’s own file tools (save, append,
+patch, patch_many, morph, hashline edit), <code class="docutils literal notranslate"><span class="pre">/undo</span></code> names them and offers to take
+them back too; without a terminal it only names them. Files go back only with a
+whole turn: a plain <code class="docutils literal notranslate"><span class="pre">/undo</span></code> that removes only its last message says which
+<code class="docutils literal notranslate"><span class="pre">/undo</span> <span class="pre">N</span></code> takes all of it back. A file you changed since is not overwritten
+unless you say so, and a file gptme created is removed. Commands and MCP tools
+that may have changed files are named, because they can’t be taken back. So are
+edits from before a <code class="docutils literal notranslate"><span class="pre">/fork</span></code>, whose earlier versions stay with the original
+conversation.</p>
+<p>In the web UI and the desktop app, the line under an answer says how many files
+it changed, shows the differences, and has “Take back” and “Put back”.</p>
+<p>Which one to use: <code class="docutils literal notranslate"><span class="pre">/undo</span></code> takes back one turn’s file edits in any folder;
+<code class="docutils literal notranslate"><span class="pre">/checkpoint</span></code> returns a clean git repository to a commit; <code class="docutils literal notranslate"><span class="pre">/snapshot</span></code> (a
+plugin) records the whole folder, including what commands changed.</p>
 </section>
 <section id="rename">
 <h4>/rename<a class="headerlink" href="#rename" title="Link to this heading">#</a></h4>
 <p>Rename the conversation.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/rename new-name    # Rename to specific name
+/rename My budget   # The name may contain spaces
 /rename             # Interactive mode, enter empty for auto-generate
 /rename auto        # Auto-generate name using LLM
 </pre></div>
@@ -725,9 +787,14 @@ After saving and closing, the edited conversation is loaded.</p>
 <p><strong>Alias:</strong> <code class="docutils literal notranslate"><span class="pre">/rm</span></code></p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/delete              # List recent conversations with IDs
 /delete abc123       # Delete conversation with ID abc123
-/delete --force xyz  # Delete without confirmation
+/delete --force xyz  # Delete without confirmation (-f also works)
+/delete -- --force notes  # Confirm deletion of the literal ID "--force notes"
 </pre></div>
 </div>
+<p>Only a leading <code class="docutils literal notranslate"><span class="pre">--force</span></code> or <code class="docutils literal notranslate"><span class="pre">-f</span></code> skips confirmation. After the command
+and optional flag or <code class="docutils literal notranslate"><span class="pre">--</span></code> terminator, surrounding whitespace is trimmed
+while spaces inside the ID are preserved. For example,
+<code class="docutils literal notranslate"><span class="pre">/delete</span> <span class="pre">draft</span> <span class="pre">--force</span></code> asks to delete the ID <code class="docutils literal notranslate"><span class="pre">draft</span> <span class="pre">--force</span></code>.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>Cannot delete the currently active conversation. Start a new conversation first.</p>
@@ -739,6 +806,17 @@ After saving and closing, the edited conversation is loaded.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/summarize
 </pre></div>
 </div>
+</section>
+<section id="btw">
+<h4>/btw<a class="headerlink" href="#btw" title="Link to this heading">#</a></h4>
+<p>Ask a quick side question without derailing the conversation.</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/btw what was the name of that config file again?
+</pre></div>
+</div>
+<p>The model answers using the current conversation as context, but neither the
+question nor the answer is added to the conversation log, and no tools are
+offered or executed (a tool block in the answer is shown but not run). Useful
+for clarifying something mid-task without polluting the context.</p>
 </section>
 <section id="replay">
 <h4>/replay<a class="headerlink" href="#replay" title="Link to this heading">#</a></h4>
@@ -752,15 +830,19 @@ After saving and closing, the edited conversation is loaded.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/replay              # Interactive: choose last, all, or tool name
 /replay last         # Replay only the last assistant message with tool uses
 /replay all          # Replay all assistant messages
-/replay todo    # Replay all operations for a specific tool
+/replay todo         # Replay all operations for a specific tool
 </pre></div>
 </div>
+<p>Only the assistant’s own tool calls are replayed; the tool examples in the
+system prompt are not.</p>
 </section>
 <section id="export">
 <h4>/export<a class="headerlink" href="#export" title="Link to this heading">#</a></h4>
-<p>Export the conversation as an HTML file.</p>
+<p>Export the conversation as an HTML file from the terminal client. This command
+is not available in server mode; use the Web UI’s conversation export instead.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/export                   # Export to &lt;conversation-name&gt;.html
 /export my-chat.html      # Export to specific filename
+/export ~/my chat.html    # ~ and spaces work, without quotes
 </pre></div>
 </div>
 </section>
@@ -772,7 +854,7 @@ After saving and closing, the edited conversation is loaded.</p>
 <p>Show the current model or switch to a different one.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/model                    # Show current model info (price, context, capabilities)
 /model openai/gpt-4o      # Switch to specific model
-/model anthropic          # Switch to provider&#39;s default model
+/model anthropic          # Switch to provider's default model
 </pre></div>
 </div>
 <p>The model change is persisted to the conversation’s config file.</p>
@@ -794,18 +876,18 @@ After saving and closing, the edited conversation is loaded.</p>
 <li><p>Conversation costs (all messages)</p></li>
 <li><p>Breakdown by input/output tokens</p></li>
 </ul>
+<p>These figures come from the usage the provider reports for each request. If
+none has been recorded yet (for example with a local model that reports no
+usage), use <code class="docutils literal notranslate"><span class="pre">/context</span></code> for an estimated token breakdown instead.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/tokens
 </pre></div>
 </div>
 </section>
 <section id="context">
 <h4>/context<a class="headerlink" href="#context" title="Link to this heading">#</a></h4>
-<p>Show detailed context token usage breakdown.</p>
-<p>Displays token counts by:</p>
-<ul class="simple">
-<li><p>Role (system, user, assistant)</p></li>
-<li><p>Content type (messages, tool uses, thinking blocks)</p></li>
-</ul>
+<p>Show a retained-log token breakdown, plus last provider-reported input when available.</p>
+<p>The role/type counts are the on-disk log, not the next provider request.
+Request preparation may prune that log. Last provider input is historical.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/context
 </pre></div>
 </div>
@@ -834,7 +916,7 @@ becomes immediately aware of the new capability.</p>
 <section id="rag">
 <h4>/rag<a class="headerlink" href="#rag" title="Link to this heading">#</a></h4>
 <p>Search your RAG index and add the top results to the conversation as context.</p>
-<p>Requires <a class="reference external" href="https://github.com/gptme/gptme-rag">gptme-rag</a> to be installed and an
+<p>Requires <a class="reference external" href="https://github.com/gptme/gptme-contrib/tree/master/packages/gptme-rag">gptme-rag</a> to be installed and an
 indexed workspace. See <a class="reference internal" href="tools/rag.html#rag"><span class="std std-ref">RAG</span></a>.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/rag how does authentication work?
 </pre></div>
@@ -885,6 +967,9 @@ wizard to add or change a provider (Anthropic, OpenAI, OpenRouter, etc.).</p>
 /skills read &lt;name&gt;         # Read a skill or lesson without invoking it
 </pre></div>
 </div>
+<p>The output of <code class="docutils literal notranslate"><span class="pre">/skills</span></code>, <code class="docutils literal notranslate"><span class="pre">/lesson</span></code>, <code class="docutils literal notranslate"><span class="pre">/mcp</span></code> and <code class="docutils literal notranslate"><span class="pre">/compact</span></code> stays in the
+conversation, but the model does not reply to it. Your next
+message can refer to it.</p>
 </section>
 <section id="skill-name">
 <h4>/skill:&lt;name&gt;<a class="headerlink" href="#skill-name" title="Link to this heading">#</a></h4>
@@ -893,7 +978,7 @@ starts working on them right away. Anything after the skill name is passed to th
 skill as arguments.</p>
 <p>Each skill is also available as a bare <code class="docutils literal notranslate"><span class="pre">/&lt;name&gt;</span></code> shortcut, unless that name is
 already taken by a command or a loaded tool — <code class="docutils literal notranslate"><span class="pre">/skill:&lt;name&gt;</span></code> always works.</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/skill:review src/app.py    # Invoke the &quot;review&quot; skill with an argument
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/skill:review src/app.py    # Invoke the "review" skill with an argument
 /review src/app.py          # Same, via the bare shortcut
 </pre></div>
 </div>
@@ -912,16 +997,30 @@ how arguments are substituted.</p>
 </section>
 <section id="restart">
 <h4>/restart<a class="headerlink" href="#restart" title="Link to this heading">#</a></h4>
-<p>Restart the gptme process.</p>
-<p>Useful for:</p>
+<p>Restart the gptme process, or reopen the conversation in another interface.</p>
+<p>Without an argument, restarts the current interface. Useful for:</p>
 <ul class="simple">
 <li><p>Applying configuration changes</p></li>
 <li><p>Reloading tools after code modifications</p></li>
 <li><p>Recovering from state issues</p></li>
 </ul>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/restart
+/restart tui    # continue this conversation in the TUI (gptme-tui)
+/restart cli    # continue this conversation in the plain CLI
+/restart web    # continue this conversation in the web UI
 </pre></div>
 </div>
+<p>The conversation keeps its model, tools and workspace when switching. For
+<code class="docutils literal notranslate"><span class="pre">/restart</span> <span class="pre">tui</span></code>, the <a class="reference internal" href="tui.html"><span class="doc">TUI</span></a> needs to be installed (<code class="docutils literal notranslate"><span class="pre">gptme[tui]</span></code>).</p>
+<p><code class="docutils literal notranslate"><span class="pre">/restart</span> <span class="pre">web</span></code> needs a running <a class="reference internal" href="server.html"><span class="doc">gptme-server</span></a> that serves
+the <a class="reference internal" href="webui.html"><span class="doc">web UI</span></a>. gptme looks for it at <code class="docutils literal notranslate"><span class="pre">http://127.0.0.1:5700</span></code>,
+or at the address in <code class="docutils literal notranslate"><span class="pre">GPTME_SERVER_URL</span></code> (or <code class="docutils literal notranslate"><span class="pre">GPTME_SERVER_HOST</span></code> and
+<code class="docutils literal notranslate"><span class="pre">GPTME_SERVER_PORT</span></code>). Since the server requires a token by default, set
+<code class="docutils literal notranslate"><span class="pre">GPTME_SERVER_TOKEN</span></code> to the server’s token (<code class="docutils literal notranslate"><span class="pre">gptme-server</span> <span class="pre">token</span></code> shows
+it), or start the server with that variable set. gptme first checks that the
+server can open the conversation. If it can, gptme exits and opens the
+conversation in your browser, signed in with the token. If it can’t, gptme
+tells you why and stays open.</p>
 </section>
 <section id="clear">
 <h4>/clear<a class="headerlink" href="#clear" title="Link to this heading">#</a></h4>
@@ -938,7 +1037,7 @@ how arguments are substituted.</p>
 <h4>/impersonate<a class="headerlink" href="#impersonate" title="Link to this heading">#</a></h4>
 <p>Add a message as if it came from the assistant.</p>
 <p>Useful for guiding the conversation or testing tool behavior.</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/impersonate I&#39;ll help you with that task.
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/impersonate I'll help you with that task.
 /impersonate          # Interactive mode: enter text at prompt
 </pre></div>
 </div>
@@ -958,8 +1057,10 @@ how arguments are substituted.</p>
 </section>
 <section id="plugin">
 <h4>/plugin<a class="headerlink" href="#plugin" title="Link to this heading">#</a></h4>
-<p>Manage gptme plugins.</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/plugin list           # List discovered plugins
+<p>Manage gptme plugins. Shows both folder plugins and installed packages that
+register a <code class="docutils literal notranslate"><span class="pre">gptme.plugins</span></code> entry point, and whether <code class="docutils literal notranslate"><span class="pre">[plugins]</span> <span class="pre">enabled</span></code>
+allows each one.</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/plugin list           # List discovered plugins and their status
 /plugin info &lt;name&gt;    # Show details about a plugin
 </pre></div>
 </div>
@@ -972,7 +1073,7 @@ the workspace to that state later — useful before letting the assistant make
 large-scale changes or when experimenting with destructive operations.</p>
 <p>Requires a git workspace to be configured for the session (<code class="docutils literal notranslate"><span class="pre">--workspace</span></code>).</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/checkpoint create                  # Record a checkpoint at current HEAD
-/checkpoint create --include-dirty  # Also snapshot uncommitted changes
+/checkpoint create --include-dirty  # Allow a dirty workspace; records HEAD only
 /checkpoint list                    # List all recorded checkpoints
 /checkpoint diff &lt;id&gt;               # Diff current state vs a checkpoint
 /checkpoint restore &lt;id&gt;                    # Restore workspace to a checkpoint
@@ -997,7 +1098,7 @@ default.</p></li>
 dedicated shadow repo.  No clean-tree requirement.</p></li>
 </ul>
 <p>Requires a workspace to be configured for the session (<code class="docutils literal notranslate"><span class="pre">--workspace</span></code>).</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/snapshot create [label]     # Record current workspace state (default label: &quot;manual&quot;)
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/snapshot create [label]     # Record current workspace state (default label: "manual")
 /snapshot list [--limit N]   # List recent snapshots, newest first (default: 20)
 /snapshot restore &lt;sha&gt;      # Roll back workspace to a snapshot
 /snapshot diff &lt;sha&gt;         # Show diff between current workspace and a snapshot
@@ -1030,6 +1131,15 @@ files.</p>
 /backtrack &lt;label|N&gt; --reason TEXT  # Rewind and inject a corrective context message
 </pre></div>
 </div>
+<p>Named markers verify the saved conversation prefix before rewinding. A marker
+from a divergent branch, edited history or different compacted view is refused;
+an inherited branch with identical prefix content can use it. Markers retain this
+identity after reload. Duplicate labels resolve to the most recent marker, even
+when an older one would match.</p>
+<p>Older markers without content identity cannot be verified. Re-mark the intended
+position, or deliberately use a numeric index to rewind the active log without a
+named-content check. A refused named rewind leaves messages unchanged and does
+not emit a successful backtrack summary.</p>
 <p><strong>Example</strong>:</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/backtrack mark before-tool-run     # save checkpoint
 # ... assistant makes a wrong tool call ...
@@ -1037,7 +1147,7 @@ files.</p>
 # output:
 #   #  Label             Index  Timestamp
 #   1  before-tool-run      12  2026-06-14 10:23:45
-/backtrack before-tool-run --reason &quot;The file path was wrong; try /tmp/foo.txt instead&quot;
+/backtrack before-tool-run --reason "The file path was wrong; try /tmp/foo.txt instead"
 </pre></div>
 </div>
 </section>
@@ -1066,21 +1176,25 @@ files.</p>
 <section id="compact-autocompact">
 <h3>/compact (autocompact)<a class="headerlink" href="#compact-autocompact" title="Link to this heading">#</a></h3>
 <p>Manually trigger conversation compaction to reduce context size.</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/compact             # Rule-based trim (strips reasoning, truncates large tool outputs)
-/compact trim        # Same as above
-/compact summarize   # LLM-powered summarization (creates a RESUME.md and restarts context)
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/compact             # LLM-powered summarization (default)
+/compact summarize   # Same as above (creates a RESUME.md and restarts context)
+/compact trim        # Rule-based trim (strips reasoning, truncates large tool outputs)
 </pre></div>
 </div>
 <p>Two strategies are available:</p>
 <ul class="simple">
-<li><p><strong>trim</strong> (default) — rule-based: strips old reasoning blocks, truncates massive tool
+<li><p><strong>summarize</strong> (default) — LLM-powered: asks the model to produce a <code class="docutils literal notranslate"><span class="pre">RESUME.md</span></code>
+capturing key decisions, open tasks, and relevant file paths, then starts a fresh
+context from that summary. More thorough but requires a model call.
+Generic summarization sends attachment paths and recorded text observations,
+not binary attachment contents, so accumulated screenshots do not inflate the
+request with base64 data. Originals remain on disk, and attachments in the
+retained recent history are unchanged. The summary cannot recover visual details
+that were never described in the transcript; reopen the referenced files when needed.</p></li>
+<li><p><strong>trim</strong> — rule-based: strips old reasoning blocks, truncates massive tool
 results, and compresses long assistant messages. Fast and deterministic; no LLM call.
-Trim only runs when the rule-based heuristic determines it is worthwhile; if the
-conversation is over the context limit but savings would be low, it will suggest
-<code class="docutils literal notranslate"><span class="pre">/compact</span> <span class="pre">summarize</span></code> instead.</p></li>
-<li><p><strong>summarize</strong> — LLM-powered: asks the model to produce a <code class="docutils literal notranslate"><span class="pre">RESUME.md</span></code> capturing
-key decisions, open tasks, and relevant file paths, then starts a fresh context
-from that summary. More thorough but requires a model call.</p></li>
+Trim only runs when the rule-based heuristic determines it is worthwhile, and
+leaves the conversation unchanged if it would free nothing.</p></li>
 </ul>
 <div class="deprecated">
 <p><span class="versionmodified deprecated">Deprecated since version ``/compact: </span>auto`` and <code class="docutils literal notranslate"><span class="pre">/compact</span> <span class="pre">resume</span></code> are deprecated aliases for <code class="docutils literal notranslate"><span class="pre">trim</span></code>
@@ -1106,7 +1220,8 @@ and <code class="docutils literal notranslate"><span class="pre">summarize</span
 </section>
 <section id="pre-commit-precommit">
 <h3>/pre-commit (precommit)<a class="headerlink" href="#pre-commit-precommit" title="Link to this heading">#</a></h3>
-<p>Manually run pre-commit checks on the repository.</p>
+<p>Manually run pre-commit checks on the repository. Needs <code class="docutils literal notranslate"><span class="pre">pre-commit</span></code> or
+<code class="docutils literal notranslate"><span class="pre">prek</span></code> on your <code class="docutils literal notranslate"><span class="pre">PATH</span></code>; without either, the command does not exist.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/pre-commit
 </pre></div>
 </div>
@@ -1127,10 +1242,10 @@ a <code class="docutils literal notranslate"><span class="pre">.pre-commit-confi
 </pre></div>
 </div>
 <p>Loaded servers can also expose resources, prompts, and roots:</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/mcp resources list &lt;server&gt;          # List a server&#39;s resources
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/mcp resources list &lt;server&gt;          # List a server's resources
 /mcp resources read &lt;server&gt; &lt;uri&gt;    # Read a resource
 /mcp templates list &lt;server&gt;          # List resource templates
-/mcp prompts list &lt;server&gt;            # List a server&#39;s prompts
+/mcp prompts list &lt;server&gt;            # List a server's prompts
 /mcp prompts get &lt;server&gt; &lt;prompt&gt;    # Get a prompt
 /mcp roots list [server]              # List configured roots
 /mcp roots add &lt;server&gt; &lt;uri&gt; [name]  # Add a root (e.g. file:///path/to/project)
@@ -1143,10 +1258,9 @@ a <code class="docutils literal notranslate"><span class="pre">.pre-commit-confi
 <section id="tool-shortcuts">
 <h2>Tool Shortcuts<a class="headerlink" href="#tool-shortcuts" title="Link to this heading">#</a></h2>
 <p>You can execute tool code directly using slash commands with the tool’s language tag:</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/sh echo hello             # Execute shell command
-/shell ls -la              # Same as above
-/python print(&quot;hello&quot;)     # Execute Python code
-/ipython 2 + 2             # Same as above
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/shell ls -la              # Execute a shell command
+/ipython 2 + 2             # Execute Python code
+/py print("hello")         # Same as above
 </pre></div>
 </div>
 <p>This is equivalent to writing a code block:</p>
@@ -1177,7 +1291,8 @@ a <code class="docutils literal notranslate"><span class="pre">.pre-commit-confi
 <td><p>Insert a newline without executing (for multi-line input)</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">Ctrl+C</span></code></p></td>
-<td><p>Cancel current input or interrupt running operation</p></td>
+<td><p>Cancel current input or interrupt running operation
+(the text of a stopped reply stays in the conversation)</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">Ctrl+D</span></code></p></td>
 <td><p>Exit gptme (same as <code class="docutils literal notranslate"><span class="pre">/exit</span></code>)</p></td>
@@ -1200,14 +1315,14 @@ a <code class="docutils literal notranslate"><span class="pre">.pre-commit-confi
 
 <span class="k">def</span><span class="w"> </span><span class="nf">my_command</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">CommandContext</span><span class="p">):</span>
     <span class="n">ctx</span><span class="o">.</span><span class="n">manager</span><span class="o">.</span><span class="n">undo</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">quiet</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>  <span class="c1"># Remove the command from log</span>
-    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Arguments: </span><span class="si">{</span><span class="n">ctx</span><span class="o">.</span><span class="n">args</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Arguments: </span><span class="si">{</span><span class="n">ctx</span><span class="o">.</span><span class="n">args</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
     <span class="c1"># Optionally yield Message objects</span>
 
 <span class="n">tool</span> <span class="o">=</span> <span class="n">ToolSpec</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;mytool&quot;</span><span class="p">,</span>
-    <span class="n">desc</span><span class="o">=</span><span class="s2">&quot;My custom tool&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"mytool"</span><span class="p">,</span>
+    <span class="n">desc</span><span class="o">=</span><span class="s2">"My custom tool"</span><span class="p">,</span>
     <span class="n">commands</span><span class="o">=</span><span class="p">{</span>
-        <span class="s2">&quot;mycommand&quot;</span><span class="p">:</span> <span class="n">my_command</span><span class="p">,</span>
+        <span class="s2">"mycommand"</span><span class="p">:</span> <span class="n">my_command</span><span class="p">,</span>
     <span class="p">},</span>
 <span class="p">)</span>
 </pre></div>
@@ -1252,17 +1367,19 @@ a <code class="docutils literal notranslate"><span class="pre">.pre-commit-confi
             
             
               
-                <div class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
 
 
-  <div class="sidebar-secondary-item">
-  <div class="page-toc tocsection onthispage">
+  <div class="sidebar-secondary-item"><div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
     <i class="fa-solid fa-list"></i> Contents
   </div>
-  <nav class="bd-toc-nav page-toc">
-    <ul class="visible nav section-nav flex-column">
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#overview">Overview</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#built-in-commands">Built-in Commands</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#built-in-commands">Built-in Commands</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#conversation-management">Conversation Management</a><ul class="nav section-nav flex-column">
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#log">/log</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#edit">/edit</a></li>
@@ -1271,6 +1388,7 @@ a <code class="docutils literal notranslate"><span class="pre">.pre-commit-confi
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#fork">/fork</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#delete">/delete</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#summarize">/summarize</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#btw">/btw</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#replay">/replay</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#export">/export</a></li>
 </ul>
@@ -1315,7 +1433,7 @@ a <code class="docutils literal notranslate"><span class="pre">.pre-commit-confi
 </li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#tool-commands">Tool Commands</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#tool-commands">Tool Commands</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#commit-autocommit">/commit (autocommit)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#compact-autocompact">/compact (autocompact)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#lesson-lessons">/lesson (lessons)</a></li>
@@ -1374,8 +1492,8 @@ By Erik Bjäreholt
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script src="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b"></script>
-<script src="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <script defer src="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9"></script>
 
   <footer class="bd-footer">
   </footer>

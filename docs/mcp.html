@@ -2,84 +2,88 @@
 <!DOCTYPE html>
 
 
-<html lang="en" data-content_root="./" >
+<html lang="en" data-content_root="./" data-theme="auto">
 
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta property="og:title" content="MCP" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://gptme.org/docs/mcp.html" />
+<meta property="og:site_name" content="gptme" />
+<meta property="og:description" content="gptme works as both an MCP client(consuming external MCP servers) and an MCP server(exposing gptme tools to Claude Desktop, Cursor, and other MCP clients). Your first server: This connects gptme to..." />
+<meta property="og:image" content="https://gptme.org/media/logo.png" />
+<meta property="og:image:alt" content="gptme logo" />
+<meta name="description" content="gptme works as both an MCP client(consuming external MCP servers) and an MCP server(exposing gptme tools to Claude Desktop, Cursor, and other MCP clients). Your first server: This connects gptme to..." />
 
     <title>MCP &#8212; gptme</title>
+
   
   
   
   <script data-cfasync="false">
-    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
-    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "auto";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "auto";
   </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="_static/styles/theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/bootstrap.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/pydata-sphinx-theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-
-  
-  <link href="_static/vendor/fontawesome/6.5.2/css/all.min.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-  <link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-solid-900.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-brands-400.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-regular-400.woff2" />
+  <link href="_static/styles/theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
-    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=eba8b062" />
+    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=4418a689" />
     <link rel="stylesheet" type="text/css" href="_static/asciinema-player_3.12.1.css" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=3a28e17f" />
+    <link rel="stylesheet" type="text/css" href="_static/tokens.css?v=c7a7eccf" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=4d08ded9" />
   
+  <!-- So that users can add custom icons -->
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b" />
-<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b" />
-  <script src="_static/vendor/fontawesome/6.5.2/js/all.min.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9" />
 
     <script src="_static/documentation_options.js?v=9eb32ce0"></script>
     <script src="_static/doctools.js?v=9bcbadda"></script>
     <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/asciinema-player_3.12.1.js"></script>
-    <script src="_static/scripts/sphinx-book-theme.js?v=887ef09a"></script>
+    <script src="_static/scripts/sphinx-book-theme.js?v=fab101a9"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'mcp';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <script data-cf-beacon="{&quot;token&quot;: &quot;eda0bf4f83cc4d48817a028cdede9a51&quot;}" defer="defer" src="https://static.cloudflareinsights.com/beacon.min.js"></script>
     <link rel="canonical" href="https://gptme.org/docs/mcp.html" />
-    <link rel="icon" href="_static/logo.png"/>
+    <link rel="icon" href="_static/icon.svg"/>
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
     <link rel="next" title="Contributing" href="contributing.html" />
-    <link rel="prev" title="Hooks" href="hooks.html" />
+    <link rel="prev" title="Command Guards" href="guards.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
   </head>
-  
-  
-  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
-
+  <body data-default-mode="auto">
   
   
   <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
   
   <div id="pst-scroll-pixel-helper"></div>
   
   <button type="button" class="btn rounded-pill" id="pst-back-to-top">
     <i class="fa-solid fa-arrow-up"></i>Back to top</button>
-
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-primary-sidebar-checkbox"/>
-  <label class="overlay overlay-primary" for="pst-primary-sidebar-checkbox"></label>
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-secondary-sidebar-checkbox"/>
-  <label class="overlay overlay-secondary" for="pst-secondary-sidebar-checkbox"></label>
   
-  <div class="search-button__wrapper">
-    <div class="search-button__overlay"></div>
-    <div class="search-button__search-container">
+  
+  <dialog id="pst-search-dialog">
+    
 <form class="bd-search d-flex align-items-center"
       action="search.html"
       method="get">
@@ -87,7 +91,6 @@
   <input type="search"
          class="form-control"
          name="q"
-         id="search-input"
          placeholder="Search..."
          aria-label="Search..."
          autocomplete="off"
@@ -95,15 +98,15 @@
          autocapitalize="off"
          spellcheck="false"/>
   <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
-</form></div>
-  </div>
+</form>
+  </dialog>
 
   <div class="pst-async-banner-revealer d-none">
   <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
 </div>
 
   
-    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
     </header>
   
 
@@ -112,7 +115,8 @@
       
       
       
-      <div class="bd-sidebar-primary bd-sidebar">
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
         
 
   
@@ -141,22 +145,34 @@
       
     
     
-    <img src="_static/logo.png" class="logo__image only-light" alt="gptme - Home"/>
-    <script>document.write(`<img src="_static/logo.png" class="logo__image only-dark" alt="gptme - Home"/>`);</script>
+    <img src="_static/icon.svg" class="logo__image only-light" alt=""/>
+    <img src="_static/icon.svg" class="logo__image only-dark pst-js-only" alt=""/>
   
+  
+    <p class="title logo__title">gptme</p>
   
 </a></div>
+        <div class="sidebar-primary-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://gptme.org/" title="gptme.org" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-solid fa-house fa-lg" aria-hidden="true"></i><span class="visually-hidden">gptme.org</span></a>
+        </li>
+</ul></div>
         <div class="sidebar-primary-item">
 
- <script>
- document.write(`
-   <button class="btn search-button-field search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="fa-solid fa-magnifying-glass"></i>
-    <span class="search-button__default-text">Search</span>
-    <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
-   </button>
- `);
- </script></div>
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button></div>
         <div class="sidebar-primary-item"><nav class="bd-links bd-docs-nav" aria-label="Main">
     <div class="bd-toc-item navbar-nav active">
         <p aria-level="2" class="caption" role="heading"><span class="caption-text">Introduction</span></p>
@@ -201,6 +217,8 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/patch.html">Patch</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/morph.html">Morph</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/hashline-edit.html">Hashline Edit</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/patch-many.html">Patch many</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/convert.html">Convert</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/python.html">Python</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/shell.html">Shell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/gh.html">GitHub (gh)</a></li>
@@ -215,19 +233,26 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/choice.html">Choice</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/elicit.html">Elicit</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/form.html">Form</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/feedback.html">Feedback</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/tmux.html">Tmux</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/subagent.html">Subagent</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/jobs.html">Jobs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/complete.html">Complete</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/restart.html">Restart</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/vent.html">Vent</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/request-tool-change.html">Request Tool Change</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/watch.html">Watch</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/progress.html">Progress</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/clarify.html">Clarify</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/lessons.html">Lessons</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/todo.html">Todo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/memory.html">Memory</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/mcp.html">MCP</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Commands</a></li>
 <li class="toctree-l1"><a class="reference internal" href="automation.html">Automation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="docker.html">Docker</a></li>
 <li class="toctree-l1"><a class="reference internal" href="security.html">Security</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Interfaces</span></p>
@@ -236,7 +261,7 @@
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme.html">gptme</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-server.html">gptme-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-tui.html">gptme-tui</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">gptme-util</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">Recovering chat message content</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/agents.html">Agent Commands</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-mcp-server.html">gptme-mcp-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/setup.html">Setup and Diagnostics</a></li>
@@ -280,6 +305,7 @@
 <li class="toctree-l1"><a class="reference internal" href="plugins.html">Plugin System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="custom_tool.html">Custom Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="hooks.html">Hooks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="guards.html">Command Guards</a></li>
 <li class="toctree-l1 current active"><a class="current reference internal" href="#">MCP</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
@@ -301,6 +327,7 @@
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="context-compression.html">Context Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="transport-recovery.html">Transport recovery boundaries</a></li>
 <li class="toctree-l1"><a class="reference internal" href="evals.html">Evals</a></li>
 <li class="toctree-l1"><a class="reference internal" href="finetuning.html">Finetuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="glossary.html">Glossary</a></li>
@@ -309,17 +336,26 @@
 <li class="toctree-l2"><a class="reference internal" href="design/elicitation.html">Generalized Elicitation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/ptc-tool-interface.html">Programmatic Tool Calling (PTC)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/transcript-persistence.html">Transcript Persistence</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/file-backed-output.html">File-Backed Tool Output (proposed)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/conversation-workers.html">Conversation Workers and Wake Delivery (research)</a></li>
 </ul>
 </details></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="philosophy.html">Philosophy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="alternatives.html">Alternatives</a></li>
 <li class="toctree-l1"><a class="reference internal" href="projects.html">Projects</a></li>
 <li class="toctree-l1"><a class="reference internal" href="arewetiny.html">Are we tiny?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="misc/acronyms.html">What does “gptme” stand for?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="timeline.html">Timeline</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="changelog.html">Changelog</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.39.0.html">v0.39.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.38.0.html">v0.38.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.37.0.html">v0.37.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.36.0.html">v0.36.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.1.html">v0.35.1</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.0.html">v0.35.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.34.0.html">v0.34.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.33.0.html">v0.33.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.32.1.html">v0.32.1</a></li>
@@ -392,9 +428,14 @@
   
   
   <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
   </div>
-  
-  <div id="rtd-footer-container"></div>
 
 
       </div>
@@ -455,7 +496,7 @@
       
       
       
-      <li><a href="https://github.com/gptme/gptme/edit/main/docs/mcp.rst" target="_blank"
+      <li><a href="https://github.com/gptme/gptme/edit/master/docs/mcp.rst" target="_blank"
    class="btn btn-sm btn-source-edit-button dropdown-item"
    title="Suggest edit"
    data-bs-placement="left" data-bs-toggle="tooltip"
@@ -524,7 +565,7 @@
 
 
 <button onclick="toggleFullScreen()"
-  class="btn btn-sm btn-fullscreen-button"
+  class="btn btn-sm btn-fullscreen-button pst-navbar-icon"
   title="Fullscreen mode"
   data-bs-placement="bottom" data-bs-toggle="tooltip"
 >
@@ -538,25 +579,24 @@
 
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button" title="light/dark" aria-label="light/dark" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light"></i>
-    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark"></i>
-    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"></i>
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
   </button>
-`);
-</script>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div>
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm pst-navbar-icon search-button search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button class="btn btn-sm pst-navbar-icon search-button search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <i class="fa-solid fa-magnifying-glass fa-lg"></i>
-  </button>
-`);
-</script>
-<button class="sidebar-toggle secondary-toggle btn btn-sm" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
+</button>
+<button class="sidebar-toggle secondary-toggle btn btn-sm pst-navbar-icon" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <span class="fa-solid fa-list"></span>
 </button>
 </div></div>
@@ -578,20 +618,43 @@ document.write(`
                 <h2> Contents </h2>
             </div>
             <nav aria-label="Page">
-                <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#management-tool">Management Tool</a><ul class="visible nav section-nav flex-column">
+                <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#your-first-server">Your first server</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#managing-mcp-servers">Managing MCP Servers</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#adding-and-removing-servers">Adding and removing servers</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#from-the-web-ui-or-the-server-api">From the web UI or the server API</a></li>
+</ul>
+</li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#checking-servers">Checking servers</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#servers-from-other-mcp-clients">Servers from other MCP clients</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#management-tool">Management Tool</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#commands">Commands</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration-options">Configuration Options</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#oauth-for-http-servers">OAuth for HTTP servers</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#large-tool-results">Large tool results</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mcp-server-examples">MCP Server Examples</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mcp-server-examples">MCP Server Examples</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#sqlite-server">SQLite Server</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#chrome-devtools-server">Chrome DevTools Server</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#kling-ai-server-remote-oauth">Kling AI Server (remote, OAuth)</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#running-mcp-servers">Running MCP Servers</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#managing-mcp-servers">Managing MCP Servers</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#running-mcp-servers">Running MCP Servers</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pinning-and-updating-servers">Pinning and updating servers</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#what-confirmations-mask">What confirmations mask</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#arguments">Arguments</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#environment-values">Environment values</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#private-keys-and-connection-strings">Private keys and connection strings</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-as-an-mcp-server">gptme as an MCP Server</a></li>
 </ul>
             </nav>
@@ -607,6 +670,109 @@ document.write(`
   <section id="mcp">
 <span id="id1"></span><h1>MCP<a class="headerlink" href="#mcp" title="Link to this heading">#</a></h1>
 <p>gptme works as both an MCP <strong>client</strong> (consuming external MCP servers) and an MCP <strong>server</strong> (exposing gptme tools to Claude Desktop, Cursor, and other MCP clients).</p>
+<section id="your-first-server">
+<h2>Your first server<a class="headerlink" href="#your-first-server" title="Link to this heading">#</a></h2>
+<p>This connects gptme to <a class="reference external" href="https://deepwiki.com/">DeepWiki</a>, a free service that
+answers questions about public GitHub repositories. It needs no account and
+installs nothing. Run this in a terminal and answer <code class="docutils literal notranslate"><span class="pre">y</span></code>:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme-util<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>--from-url<span class="w"> </span>https://mcp.deepwiki.com/mcp
+</pre></div>
+</div>
+<p>It worked when you see this:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>✅ Added 'deepwiki' to ~/.config/gptme/config.toml
+✅ Enabled MCP
+🔌 Testing deepwiki...
+✅ Connected successfully!
+📋 Available tools (3):
+</pre></div>
+</div>
+<p>Then ask something that needs it:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span><span class="s2">"Use deepwiki: how does gptme/gptme decide which tools to load?"</span>
+</pre></div>
+</div>
+<p>gptme shows the question it wants to send and waits for you: press Enter to allow
+it. Every new conversation can use the server from now on. DeepWiki is run by
+another company and receives those questions, so keep private things out of them.</p>
+<p>To take it out again, run <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">remove</span> <span class="pre">deepwiki</span></code>. For more servers, see
+<a class="reference internal" href="#adding-and-removing-servers">Adding and removing servers</a>. If you already use some in Claude Code, Codex,
+Cursor or Claude Desktop, see <a class="reference internal" href="#servers-from-other-mcp-clients">Servers from other MCP clients</a>.</p>
+</section>
+<section id="managing-mcp-servers">
+<h2>Managing MCP Servers<a class="headerlink" href="#managing-mcp-servers" title="Link to this heading">#</a></h2>
+<section id="adding-and-removing-servers">
+<h3>Adding and removing servers<a class="headerlink" href="#adding-and-removing-servers" title="Link to this heading">#</a></h3>
+<p>You do not need to edit TOML to connect a server:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># By exact registry ID (find one with `gptme-util mcp search &lt;query&gt;`)</span>
+gptme-util<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>com.microsoft/microsoft-learn-mcp
+
+<span class="c1"># Any HTTP server; `--header NAME` asks for the value without echoing it</span>
+gptme-util<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>--from-url<span class="w"> </span>https://example.com/mcp<span class="w"> </span>--header<span class="w"> </span>Authorization
+
+<span class="c1"># Remove it again, along with its stored secrets</span>
+gptme-util<span class="w"> </span>mcp<span class="w"> </span>remove<span class="w"> </span>microsoft-learn-mcp
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">add</span></code> asks “Add and start &lt;command or URL&gt;?” before changing anything.
+Registry packages use only <code class="docutils literal notranslate"><span class="pre">npx</span></code> (npm) or <code class="docutils literal notranslate"><span class="pre">uvx</span></code> (PyPI), pinned to the
+package version declared by the registry; entries without an exact package
+version or with another runtime must be configured by hand.</p>
+<p>It then writes the server to your user <code class="docutils literal notranslate"><span class="pre">config.toml</span></code>, enables MCP if needed,
+and tests the connection. If user <code class="docutils literal notranslate"><span class="pre">config.toml</span></code>, <code class="docutils literal notranslate"><span class="pre">config.local.toml</span></code>, or
+operator <code class="docutils literal notranslate"><span class="pre">config.runtime.toml</span></code> defaults explicitly disable MCP, it asks
+separately before enabling it globally, including trusted project servers in
+other workspaces. Declining that prompt preserves the global disable and saves
+the new server without starting it, even if the current project enables MCP.
+The local name is derived from the ID or URL; pass <code class="docutils literal notranslate"><span class="pre">--name</span></code> to choose one.</p>
+<p>Some servers need an API key or token, and <code class="docutils literal notranslate"><span class="pre">add</span></code> asks for it. You get it from
+whoever runs the server, usually in the account settings on their website.
+Values you are asked for, and <code class="docutils literal notranslate"><span class="pre">--header</span></code> values, are stored in
+<code class="docutils literal notranslate"><span class="pre">~/.config/gptme/credentials.toml</span></code>, not in <code class="docutils literal notranslate"><span class="pre">config.toml</span></code>. They are only sent
+to the server definition they were entered for: if you change its URL, command
+or non-secret settings, remove and add it again. A server of the same name in a
+project’s <code class="docutils literal notranslate"><span class="pre">gptme.toml</span></code> does not receive them.</p>
+<p>Some registry entries need command arguments, or put a secret in the URL.
+<code class="docutils literal notranslate"><span class="pre">add</span></code> refuses those and you configure them by hand.</p>
+<section id="from-the-web-ui-or-the-server-api">
+<h4>From the web UI or the server API<a class="headerlink" href="#from-the-web-ui-or-the-server-api" title="Link to this heading">#</a></h4>
+<p>The web UI’s server settings (<strong>Global MCP settings</strong>) has an <strong>Add a server</strong>
+form for the same flow: enter a registry ID or a URL, review the command or URL
+it shows, fill in the values it asks for, then <strong>Add and test</strong>. Typed values
+go to the server’s <code class="docutils literal notranslate"><span class="pre">credentials.toml</span></code> as above. Removing a server in the
+editor and saving also deletes its stored values and OAuth token.</p>
+<p>Other clients can use the API behind it:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">POST</span> <span class="pre">/api/v2/user/config/mcp/servers</span></code> with <code class="docutils literal notranslate"><span class="pre">registry_id</span></code> or <code class="docutils literal notranslate"><span class="pre">url</span></code>
+(plus optional <code class="docutils literal notranslate"><span class="pre">headers</span></code>, <code class="docutils literal notranslate"><span class="pre">name</span></code>). Without <code class="docutils literal notranslate"><span class="pre">confirm:</span> <span class="pre">true</span></code> nothing is
+written: the response shows the command or URL and lists <code class="docutils literal notranslate"><span class="pre">inputs</span></code>. Send the
+answers as <code class="docutils literal notranslate"><span class="pre">values</span></code> (keyed by each input’s <code class="docutils literal notranslate"><span class="pre">key</span></code>) with <code class="docutils literal notranslate"><span class="pre">confirm:</span> <span class="pre">true</span></code>
+and the preview’s <code class="docutils literal notranslate"><span class="pre">preview_id</span></code> to add the server. Confirmation returns
+HTTP 409 with a new preview if the plan changed (including URL variables);
+review that preview and confirm again with its ID. If MCP was disabled on purpose, it is only enabled with
+<code class="docutils literal notranslate"><span class="pre">enable:</span> <span class="pre">true</span></code> (the preview reports <code class="docutils literal notranslate"><span class="pre">enable_needs_confirmation</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">POST</span> <span class="pre">/api/v2/user/config/mcp/servers/&lt;name&gt;/test</span></code> connects and lists the
+server’s tools. It uses only the user config, never a project’s servers.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">DELETE</span> <span class="pre">/api/v2/user/config/mcp/servers/&lt;name&gt;</span></code> is <code class="docutils literal notranslate"><span class="pre">mcp</span> <span class="pre">remove</span></code>.</p></li>
+</ul>
+</section>
+</section>
+<section id="checking-servers">
+<h3>Checking servers<a class="headerlink" href="#checking-servers" title="Link to this heading">#</a></h3>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># List all configured MCP servers and check their health</span>
+gptme-util<span class="w"> </span>mcp<span class="w"> </span>list
+
+<span class="c1"># JSON listing of configured and imported servers (no connection tests)</span>
+gptme-util<span class="w"> </span>mcp<span class="w"> </span>list<span class="w"> </span>--json
+
+<span class="c1"># Test connection to a specific server</span>
+gptme-util<span class="w"> </span>mcp<span class="w"> </span><span class="nb">test</span><span class="w"> </span>server-name
+
+<span class="c1"># Show detailed information about a server</span>
+gptme-util<span class="w"> </span>mcp<span class="w"> </span>info<span class="w"> </span>server-name
+</pre></div>
+</div>
+<p>These commands help you verify that your MCP servers are properly configured and accessible.</p>
+</section>
+</section>
 <section id="configuration">
 <h2>Configuration<a class="headerlink" href="#configuration" title="Link to this heading">#</a></h2>
 <p>You can configure MCP in your <a class="reference internal" href="config.html#global-config"><span class="std std-ref">Global config</span></a> (<code class="docutils literal notranslate"><span class="pre">~/.config/gptme/config.toml</span></code>) file:</p>
@@ -615,21 +781,173 @@ document.write(`
 <span class="n">auto_start</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
 
 <span class="k">[[mcp.servers]]</span>
-<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;my-server&quot;</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"my-server"</span>
 <span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
-<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;server-command&quot;</span>
-<span class="n">args</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;--arg1&quot;</span><span class="p">,</span><span class="w"> </span><span class="s2">&quot;--arg2&quot;</span><span class="p">]</span>
-<span class="n">env</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">API_KEY</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;your-key&quot;</span><span class="w"> </span><span class="p">}</span>
+<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"server-command"</span>
+<span class="n">args</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"--arg1"</span><span class="p">,</span><span class="w"> </span><span class="s2">"--arg2"</span><span class="p">]</span>
+<span class="n">env</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">API_KEY</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"your-key"</span><span class="w"> </span><span class="p">}</span>
 
 <span class="c1"># HTTP MCP Server example</span>
 <span class="k">[[mcp.servers]]</span>
-<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;http-server&quot;</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"http-server"</span>
 <span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
-<span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;https://example.com/mcp&quot;</span>
-<span class="n">headers</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">Authorization</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;Bearer your-token&quot;</span><span class="w"> </span><span class="p">}</span>
+<span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"https://example.com/mcp"</span>
+<span class="n">headers</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">Authorization</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"Bearer your-token"</span><span class="w"> </span><span class="p">}</span>
+
+<span class="c1"># Legacy SSE MCP server example (URL ends in /sse, so SSE is auto-detected)</span>
+<span class="k">[[mcp.servers]]</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"sse-server"</span>
+<span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
+<span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"https://example.com/sse"</span>
 </pre></div>
 </div>
-<p>We also intend to support specifying it in the <a class="reference internal" href="config.html#project-config"><span class="std std-ref">Project config</span></a>, and the ability to set it per-conversation.</p>
+<p>HTTP servers use the streamable-HTTP transport by default. A URL whose path ends
+in <code class="docutils literal notranslate"><span class="pre">/sse</span></code> (the conventional FastMCP SSE endpoint) is connected over the legacy
+SSE transport instead. For an SSE endpoint at any other path, set
+<code class="docutils literal notranslate"><span class="pre">transport</span> <span class="pre">=</span> <span class="pre">&quot;sse&quot;</span></code> explicitly; <code class="docutils literal notranslate"><span class="pre">transport</span></code> is ignored for stdio servers.</p>
+<p>The same <code class="docutils literal notranslate"><span class="pre">[mcp]</span></code> settings are supported in <a class="reference internal" href="config.html#project-config"><span class="std std-ref">Project config</span></a>
+(<code class="docutils literal notranslate"><span class="pre">gptme.toml</span></code> in your workspace) and per-conversation configuration.
+For example, a project’s <code class="docutils literal notranslate"><span class="pre">gptme.toml</span></code> can enable its own server:</p>
+<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[mcp]</span>
+<span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
+
+<span class="k">[[mcp.servers]]</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"project-server"</span>
+<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"server-command"</span>
+<span class="n">args</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"--arg1"</span><span class="p">]</span>
+</pre></div>
+</div>
+<p>Servers from all configuration layers are combined. For servers with the same
+name, conversation settings take precedence over project settings, which take
+precedence over global settings. The winning entry replaces the others whole:
+fields from a lower layer’s entry are not merged into it. <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">info</span></code>
+prints which layer supplied a server (<code class="docutils literal notranslate"><span class="pre">Source:</span></code>) and which layers it
+overrides. The <code class="docutils literal notranslate"><span class="pre">enabled</span></code> and <code class="docutils literal notranslate"><span class="pre">auto_start</span></code> settings follow the same precedence.</p>
+<p>Run <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">list</span></code>, <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">test</span> <span class="pre">project-server</span></code>, or
+<code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">info</span> <span class="pre">project-server</span></code> from the workspace directory to inspect
+and test the merged global and project configuration. Before connecting to a
+project-defined server, these commands ask for confirmation and show the target
+command or URL (credentials in an HTTP URL — userinfo and query/fragment
+parameter values — are redacted). Declining or
+supplying no input skips the connection; <code class="docutils literal notranslate"><span class="pre">mcp</span> <span class="pre">test</span></code> exits unsuccessfully. Connecting to a stdio server runs its configured command,
+so approve only project servers you trust.</p>
+<p>The <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">load</span></code> confirmation also shows which layer defines the server and the
+command (or URL) it would start, with the load’s overrides applied. Command
+arguments and environment values are masked by the rules in
+<a class="reference internal" href="#what-confirmations-mask">What confirmations mask</a>; a configured URL keeps its path, with userinfo and query/fragment
+values masked. A server that an earlier load added or changed with an override is
+labelled as such, not as coming from a config file. If the definition or the
+load’s override changes between that confirmation and the load, the load is
+refused and has to be requested again.</p>
+<section id="servers-from-other-mcp-clients">
+<h3>Servers from other MCP clients<a class="headerlink" href="#servers-from-other-mcp-clients" title="Link to this heading">#</a></h3>
+<p>If you already configured MCP servers in another client, gptme finds them
+without any extra setup. It reads:</p>
+<ul class="simple">
+<li><p><strong>Claude Code</strong>: user-scope servers in <code class="docutils literal notranslate"><span class="pre">~/.claude.json</span></code> (or
+<code class="docutils literal notranslate"><span class="pre">$CLAUDE_CONFIG_DIR/.claude.json</span></code>) and local-scope servers for the current
+workspace. Servers you disabled for the project in Claude Code’s <code class="docutils literal notranslate"><span class="pre">/mcp</span></code> are
+skipped. Project <code class="docutils literal notranslate"><span class="pre">.mcp.json</span></code> servers are discovered only if you enabled them
+in the matching project record in your user-owned <code class="docutils literal notranslate"><span class="pre">.claude.json</span></code>
+(<code class="docutils literal notranslate"><span class="pre">enabledMcpjsonServers</span></code> or <code class="docutils literal notranslate"><span class="pre">enableAllProjectMcpServers</span></code>). This only allows
+discovery; it does not approve starting them in gptme.
+Servers bundled with plugins you installed and enabled at user scope
+(<code class="docutils literal notranslate"><span class="pre">enabledPlugins</span></code> in <code class="docutils literal notranslate"><span class="pre">~/.claude/settings.json</span></code>) are listed as
+<code class="docutils literal notranslate"><span class="pre">plugin_&lt;plugin&gt;_&lt;server&gt;</span></code>. Plugins enabled only by a project’s
+<code class="docutils literal notranslate"><span class="pre">.claude/settings.json</span></code> are not imported, so a repository cannot add one.</p></li>
+<li><p><strong>Codex</strong>: <code class="docutils literal notranslate"><span class="pre">[mcp_servers]</span></code> in <code class="docutils literal notranslate"><span class="pre">~/.codex/config.toml</span></code> (or <code class="docutils literal notranslate"><span class="pre">$CODEX_HOME</span></code>),
+including <code class="docutils literal notranslate"><span class="pre">bearer_token_env_var</span></code> and <code class="docutils literal notranslate"><span class="pre">env_http_headers</span></code>.</p></li>
+<li><p><strong>Cursor</strong>: <code class="docutils literal notranslate"><span class="pre">~/.cursor/mcp.json</span></code>. <code class="docutils literal notranslate"><span class="pre">${workspaceFolder}</span></code> and
+<code class="docutils literal notranslate"><span class="pre">${workspaceFolderBasename}</span></code> refer to gptme’s workspace. They are not
+expanded in <code class="docutils literal notranslate"><span class="pre">command</span></code> (a server using them there is skipped), but they are
+in <code class="docutils literal notranslate"><span class="pre">args</span></code> and <code class="docutils literal notranslate"><span class="pre">env</span></code>: an entry such as
+<code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">${workspaceFolder}/server.py</span></code> runs a file from the workspace, so
+check the <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">load</span></code> confirmation before accepting it.</p></li>
+<li><p><strong>Claude Desktop</strong>: <code class="docutils literal notranslate"><span class="pre">claude_desktop_config.json</span></code> in the platform config
+directory.</p></li>
+</ul>
+<p>These servers are <strong>discovered, not started</strong>. They never connect when gptme
+starts; they are listed by <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">list</span></code> and <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">list</span></code> with the
+file they came from, and connect only when you load one with
+<code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">load</span> <span class="pre">&lt;name&gt;</span></code> (which also works when <code class="docutils literal notranslate"><span class="pre">[mcp]</span> <span class="pre">enabled</span> <span class="pre">=</span> <span class="pre">false</span></code>) or check
+it with <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">test</span> <span class="pre">&lt;name&gt;</span></code>. The <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">load</span></code> confirmation shows the
+file the server came from and the expanded command and arguments (or the URL’s
+origin). The preview is for the person approving the load, so values substituted
+from the environment are shown: any argument may be what an interpreter or
+package runner is asked to run. Credentials in arguments and other environment
+values are masked by the rules in <a class="reference internal" href="#what-confirmations-mask">What confirmations mask</a>.</p>
+<p>Generated Claude plugin paths stay readable before the directories exist.
+<code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">list</span> <span class="pre">--json</span></code> is
+the machine-readable form: names, types and sources only, no commands, env,
+headers or URLs, and it does not connect. A server defined in gptme’s own config
+always wins over one with the same name from another client, and gptme’s own
+MCP server is never imported into itself. Imported entries are kept in memory
+only: gptme does not copy them, or any secrets in their <code class="docutils literal notranslate"><span class="pre">env</span></code> or
+<code class="docutils literal notranslate"><span class="pre">headers</span></code>, into its config or conversation files.</p>
+<p>At session start the agent is told the <em>names</em> (and source client) of up to 20
+imported servers, so it knows it can <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">load</span></code> one on demand. These are
+serialized as untrusted JSON metadata in a separate user-role message, not as
+system instructions. Entries longer than 512 serialized characters are omitted
+rather than renamed; <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">list</span></code> shows the remaining servers. Commands, URLs
+and env are never included.</p>
+<p>Starting an imported server always takes a person. When the agent asks to load
+one, you are asked to approve it, and the load is <strong>refused</strong> when nobody
+answers: in non-interactive and <code class="docutils literal notranslate"><span class="pre">--no-confirm</span></code> runs, while auto-confirm is
+active, over ACP, and in subagents. Typing <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">load</span> <span class="pre">&lt;name&gt;</span></code> yourself counts
+as approval. <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">test</span> <span class="pre">&lt;name&gt;</span></code> shows the imported source and
+command (or redacted HTTP target), then asks before connecting; declining,
+pressing Enter or supplying no input does not start it. This requires an
+interactive terminal: piped input, even <code class="docutils literal notranslate"><span class="pre">y</span></code>, cannot approve an imported
+connection. To use such a server in unattended runs, define it in gptme’s own
+config.</p>
+<p>Repository <code class="docutils literal notranslate"><span class="pre">.mcp.json</span></code> servers require a separate human review of the raw
+repository definition before their first load. The review also shows the
+expanded launch command. Approval is pinned to the exact definition and its
+project directory; changing any definition field requires another review.
+A typed <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">load</span></code> or a prior server-client approval cannot skip this review.
+An override cannot grant trust to a repository definition: review it without
+overrides first. Even after review, every load still needs a person, so stored
+trust never enables auto-confirm or unattended execution. That per-load prompt
+also defaults to <strong>No</strong> for a repository server: trust covers the definition, not
+the scripts or packages it launches, which a <code class="docutils literal notranslate"><span class="pre">git</span> <span class="pre">pull</span></code> can change.
+gptme-server cannot show the repository review, so review the definition in a
+terminal before loading the server there. <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">test</span></code>
+also asks separately to trust the raw definition, after its terminal-only
+connection prompt.</p>
+<p>Only the <code class="docutils literal notranslate"><span class="pre">.mcp.json</span></code> in the directory named by the nearest matching Claude
+Code project record is read. A nested repository file cannot inherit a parent
+record’s approval. The file must be a regular file of at most 1 MiB; anything else
+is ignored. Unapproved, disabled or unsupported project entries do not
+hide your same-named user servers. Names must be 1–64 plain ASCII letters,
+digits, dots, underscores or hyphens, starting with a letter or digit. Environment
+references in repository commands, URLs or headers are rejected rather than
+expanded; args and env references are shown at review time. Relative paths run
+from the directory supplying the reviewed <code class="docutils literal notranslate"><span class="pre">.mcp.json</span></code>, including reconnects.
+Imported provenance
+and secret hiding remain in effect after unloading a server.</p>
+<p>Some things do not carry over:</p>
+<ul class="simple">
+<li><p><strong>Logins.</strong> An HTTP server that another client signed in to with OAuth
+(for example one added with <code class="docutils literal notranslate"><span class="pre">claude</span> <span class="pre">mcp</span> <span class="pre">add</span> <span class="pre">--transport</span> <span class="pre">http</span></code>) goes
+through gptme’s own OAuth flow (see <em>OAuth for HTTP servers</em> below) the first time it is loaded.
+gptme does not read other clients’ stored tokens.</p></li>
+<li><p><strong>claude.ai connectors</strong> (Gmail, Google Drive, …) belong to your claude.ai
+account rather than a local config file, so they cannot be imported.</p></li>
+<li><p><strong>Cursor project files</strong> (<code class="docutils literal notranslate"><span class="pre">.cursor/mcp.json</span></code>) are not imported. Use a
+<code class="docutils literal notranslate"><span class="pre">gptme.toml</span></code> <code class="docutils literal notranslate"><span class="pre">[mcp]</span></code> section, which goes through project trust.</p></li>
+<li><p>Plugin servers packaged as MCP bundles (<code class="docutils literal notranslate"><span class="pre">.mcpb</span></code>), or that need a plugin
+option (<code class="docutils literal notranslate"><span class="pre">${user_config.KEY}</span></code>), are skipped.</p></li>
+<li><p>WebSocket servers and <code class="docutils literal notranslate"><span class="pre">headersHelper</span></code> are not supported yet.</p></li>
+</ul>
+<p>Set <code class="docutils literal notranslate"><span class="pre">GPTME_MCP_IMPORT</span></code> (environment, or <code class="docutils literal notranslate"><span class="pre">MCP_IMPORT</span></code> under <code class="docutils literal notranslate"><span class="pre">[env]</span></code> in
+<code class="docutils literal notranslate"><span class="pre">config.toml</span></code>) to control this: <code class="docutils literal notranslate"><span class="pre">0</span></code> turns importing off, <code class="docutils literal notranslate"><span class="pre">1</span></code> (or unset)
+imports from every client, and a
+comma-separated list such as <code class="docutils literal notranslate"><span class="pre">claude-code,codex</span></code> limits it to those clients
+(<code class="docutils literal notranslate"><span class="pre">claude-code</span></code>, <code class="docutils literal notranslate"><span class="pre">codex</span></code>, <code class="docutils literal notranslate"><span class="pre">cursor</span></code>, <code class="docutils literal notranslate"><span class="pre">claude-desktop</span></code>).</p>
+<p>Note that the per-server <code class="docutils literal notranslate"><span class="pre">enabled</span> <span class="pre">=</span> <span class="pre">false</span></code> setting works the same way for
+gptme’s own servers: a disabled server does not connect at startup, and
+<code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">load</span> <span class="pre">&lt;name&gt;</span></code> starts it on demand.</p>
+</section>
 </section>
 <section id="management-tool">
 <h2>Management Tool<a class="headerlink" href="#management-tool" title="Link to this heading">#</a></h2>
@@ -638,12 +956,23 @@ document.write(`
 <h3>Commands<a class="headerlink" href="#commands" title="Link to this heading">#</a></h3>
 <p>The <code class="docutils literal notranslate"><span class="pre">mcp</span></code> tool provides the following slash-commands:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">/search</span> <span class="pre">[query]</span></code>: Search for MCP servers across registries</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">/info</span> <span class="pre">&lt;server-name&gt;</span></code>: Get detailed information about a specific server</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">/load</span> <span class="pre">&lt;server-name&gt;</span></code>: Dynamically load an MCP server into the current session</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">/unload</span> <span class="pre">&lt;server-name&gt;</span></code>: Unload a previously loaded MCP server</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">/list</span></code>: List all currently configured and loaded MCP servers</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">search</span> <span class="pre">[query]</span></code>: Search for MCP servers across registries</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">info</span> <span class="pre">&lt;server-name&gt;</span></code>: Get detailed information about a specific server</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">load</span> <span class="pre">&lt;server-name&gt;</span></code>: Dynamically load an MCP server into the current session</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">unload</span> <span class="pre">&lt;server-name&gt;</span></code>: Unload a previously loaded MCP server</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">list</span></code>: List all currently configured and loaded MCP servers</p></li>
 </ul>
+<p>When a registry remote needs a manual URL or HTTP headers, use its full
+registry ID (for example, <code class="docutils literal notranslate"><span class="pre">io.github.example/server</span></code>) with the JSON load
+override. Provide each required header that has no applicable default. Header
+names are matched case-insensitively, with explicit entries taking precedence.
+A URL that fills a registry hostname template may inherit static headers
+explicitly marked non-secret. Credential and variable-derived headers are not
+carried to a new origin. A URL outside the registered origin or hostname template
+inherits no headers. Use a standalone name for an independent URL, including
+when repointing an already loaded registry entry to another origin.</p>
+<p>It also exposes <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">resources</span> <span class="pre">list|read</span></code>, <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">templates</span> <span class="pre">list</span></code>,
+<code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">prompts</span> <span class="pre">list|get</span></code>, and <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">roots</span> <span class="pre">list|add|remove</span></code>.</p>
 <p>Once loaded, the server’s tools will be available as <code class="docutils literal notranslate"><span class="pre">&lt;server-name&gt;.&lt;tool-name&gt;</span></code> in the conversation.</p>
 </section>
 <section id="configuration-options">
@@ -659,28 +988,89 @@ document.write(`
 <li><p><code class="docutils literal notranslate"><span class="pre">args</span></code>: List of command-line arguments (for stdio servers)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">url</span></code>: HTTP endpoint URL (for HTTP servers)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">headers</span></code>: HTTP headers dictionary (for HTTP servers)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">transport</span></code>: <code class="docutils literal notranslate"><span class="pre">&quot;sse&quot;</span></code> to force the legacy SSE transport for an HTTP server (auto-detected for URLs ending in <code class="docutils literal notranslate"><span class="pre">/sse</span></code>); otherwise streamable HTTP is used</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">env</span></code>: Environment variables for the server</p></li>
 </ul>
 </li>
 </ul>
 </section>
+<section id="oauth-for-http-servers">
+<h3>OAuth for HTTP servers<a class="headerlink" href="#oauth-for-http-servers" title="Link to this heading">#</a></h3>
+<p>Some HTTP servers gate access with OAuth instead of a static token. When such a
+server answers <code class="docutils literal notranslate"><span class="pre">401</span></code> with a <code class="docutils literal notranslate"><span class="pre">resource_metadata</span></code> challenge, gptme runs the MCP
+authorization-code flow (PKCE) against the authorization server it advertises,
+including dynamic client registration and token refresh:</p>
+<ul class="simple">
+<li><p>the authorization URL is printed and opened in a browser when one is available,</p></li>
+<li><p>the redirect is captured on a loopback port (<code class="docutils literal notranslate"><span class="pre">127.0.0.1</span></code>), as RFC 8252
+requires for native clients; later sessions reuse the registered port, or
+register again when it is taken,</p></li>
+<li><p>the issued token and client registration are cached per server under
+<code class="docutils literal notranslate"><span class="pre">mcp-oauth/</span></code> in the config directory, in a <code class="docutils literal notranslate"><span class="pre">0600</span></code> file.</p></li>
+</ul>
+<p>An <code class="docutils literal notranslate"><span class="pre">Authorization</span></code> value in <code class="docutils literal notranslate"><span class="pre">[mcp.servers.headers]</span></code> always wins over the
+flow, so existing static-token setups keep working unchanged. Set
+<code class="docutils literal notranslate"><span class="pre">GPTME_MCP_OAUTH=0</span></code> to disable the flow entirely.</p>
+<p>A session that cannot open a browser (server mode, CI) fails with an actionable
+error instead of waiting for a redirect: authorize once interactively to fill the
+cache, or keep using static headers.</p>
+<p>Some servers do not support dynamic client registration and expect an OAuth app
+you create in their developer settings. Register it with the redirect URI
+<code class="docutils literal notranslate"><span class="pre">http://127.0.0.1:&lt;port&gt;/callback</span></code>, then configure it on the server:</p>
+<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[[mcp.servers]]</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"example"</span>
+<span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"https://mcp.example.com/mcp"</span>
+<span class="n">oauth_client_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"your-client-id"</span>
+<span class="n">oauth_redirect_port</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">33418</span>
+<span class="c1"># Optional, for confidential clients (user config only):</span>
+<span class="n">oauth_client_secret_env</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"EXAMPLE_OAUTH_CLIENT_SECRET"</span>
+</pre></div>
+</div>
+<p>gptme then uses that client instead of registering one. Cached access and refresh
+tokens work even when another session holds the redirect port; opening the browser
+for a new authorization requires that port to be free.</p>
+<p>For confidential clients, put the server definition in your <strong>user config</strong>. The
+URL, command, arguments, non-secret environment/header values, client id, redirect
+port and secret variable name must match that user entry before gptme reads the
+variable. A project or conversation definition cannot independently choose a
+process environment variable to transmit. The client secret is never cached on
+disk. Static-client tokens use a separate cache from dynamically registered
+clients, so removing <code class="docutils literal notranslate"><span class="pre">oauth_client_id</span></code> returns to dynamic registration.</p>
+</section>
+<section id="large-tool-results">
+<h3>Large tool results<a class="headerlink" href="#large-tool-results" title="Link to this heading">#</a></h3>
+<p>A tool result longer than 100,000 characters (about 25k tokens) is cut to its head and tail
+before it reaches the model. When a conversation directory is active, the full text is saved
+under <code class="docutils literal notranslate"><span class="pre">tool-outputs/</span></code> and the omission marker names the file. Set
+<code class="docutils literal notranslate"><span class="pre">GPTME_MCP_MAX_OUTPUT_CHARS</span></code> to change the limit. The limit counts the kept content; the
+omission notice and file path are added on top of it.</p>
+</section>
 </section>
 <section id="mcp-server-examples">
 <h2>MCP Server Examples<a class="headerlink" href="#mcp-server-examples" title="Link to this heading">#</a></h2>
+<p>The package examples below use <code class="docutils literal notranslate"><span class="pre">&lt;version&gt;</span></code> as a placeholder, not a recommended
+release. Replace it with an exact version you have reviewed before running them.
+For an <code class="docutils literal notranslate"><span class="pre">npx</span></code> package, <code class="docutils literal notranslate"><span class="pre">npm</span> <span class="pre">view</span> <span class="pre">&lt;package&gt;</span> <span class="pre">versions</span></code> lists the published ones; for a
+<code class="docutils literal notranslate"><span class="pre">uvx</span></code> package, look them up on <a class="reference external" href="https://pypi.org/">PyPI</a>;
+see <a class="reference internal" href="#pinning-and-updating-servers">Pinning and updating servers</a> for the limits of this protection.</p>
 <section id="sqlite-server">
 <h3>SQLite Server<a class="headerlink" href="#sqlite-server" title="Link to this heading">#</a></h3>
 <p>The SQLite server provides database interaction and business intelligence capabilities through SQLite. It enables running SQL queries, analyzing business data, and automatically generating business insight memos:</p>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[[mcp.servers]]</span>
-<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;sqlite&quot;</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"sqlite"</span>
 <span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
-<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;uvx&quot;</span>
+<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"uvx"</span>
 <span class="n">args</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span>
-<span class="w">    </span><span class="s2">&quot;mcp-server-sqlite&quot;</span><span class="p">,</span>
-<span class="w">    </span><span class="s2">&quot;--db-path&quot;</span><span class="p">,</span>
-<span class="w">    </span><span class="s2">&quot;/path/to/sqlitemcp-store.sqlite&quot;</span>
+<span class="w">    </span><span class="s2">"--with"</span><span class="p">,</span><span class="w"> </span><span class="s2">"mcp&lt;2"</span><span class="p">,</span>
+<span class="w">    </span><span class="s2">"mcp-server-sqlite==&lt;version&gt;"</span><span class="p">,</span>
+<span class="w">    </span><span class="s2">"--db-path"</span><span class="p">,</span>
+<span class="w">    </span><span class="s2">"/path/to/sqlitemcp-store.sqlite"</span>
 <span class="p">]</span>
 </pre></div>
 </div>
+<p><code class="docutils literal notranslate"><span class="pre">--with</span> <span class="pre">&quot;mcp&lt;2&quot;</span></code> is needed because the last release of this server
+(2025.4.25) does not start with version 2 of the MCP library, which <code class="docutils literal notranslate"><span class="pre">uvx</span></code> would
+otherwise install.</p>
 <p>The server provides these core tools:</p>
 <p>Query Tools:</p>
 <ul class="simple">
@@ -708,10 +1098,10 @@ document.write(`
 <p>The <a class="reference external" href="https://github.com/ChromeDevTools/chrome-devtools-mcp">Chrome DevTools MCP server</a> exposes Chrome DevTools Protocol capabilities — DOM inspection, network traffic analysis, JavaScript console, performance profiling, and Lighthouse audits — directly as MCP tools.</p>
 <p>Requires Node.js and <code class="docutils literal notranslate"><span class="pre">npx</span></code>.</p>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[[mcp.servers]]</span>
-<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;chrome-devtools&quot;</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"chrome-devtools"</span>
 <span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
-<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;npx&quot;</span>
-<span class="n">args</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;-y&quot;</span><span class="p">,</span><span class="w"> </span><span class="s2">&quot;chrome-devtools-mcp@latest&quot;</span><span class="p">]</span>
+<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"npx"</span>
+<span class="n">args</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"-y"</span><span class="p">,</span><span class="w"> </span><span class="s2">"chrome-devtools-mcp@&lt;version&gt;"</span><span class="p">]</span>
 </pre></div>
 </div>
 <p>The server provides tools across several categories:</p>
@@ -731,12 +1121,34 @@ document.write(`
 </ul>
 <p>For example, to run headless with an isolated browser profile:</p>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[[mcp.servers]]</span>
-<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;chrome-devtools&quot;</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"chrome-devtools"</span>
 <span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
-<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;npx&quot;</span>
-<span class="n">args</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;-y&quot;</span><span class="p">,</span><span class="w"> </span><span class="s2">&quot;chrome-devtools-mcp@latest&quot;</span><span class="p">,</span><span class="w"> </span><span class="s2">&quot;--headless&quot;</span><span class="p">,</span><span class="w"> </span><span class="s2">&quot;--isolated&quot;</span><span class="p">]</span>
+<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"npx"</span>
+<span class="n">args</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"-y"</span><span class="p">,</span><span class="w"> </span><span class="s2">"chrome-devtools-mcp@&lt;version&gt;"</span><span class="p">,</span><span class="w"> </span><span class="s2">"--headless"</span><span class="p">,</span><span class="w"> </span><span class="s2">"--isolated"</span><span class="p">]</span>
 </pre></div>
 </div>
+</section>
+<section id="kling-ai-server-remote-oauth">
+<h3>Kling AI Server (remote, OAuth)<a class="headerlink" href="#kling-ai-server-remote-oauth" title="Link to this heading">#</a></h3>
+<p><a class="reference external" href="https://kling.ai/">Kling AI</a> runs an official remote MCP server for its video and
+image generation (Official MCP Registry ID: <code class="docutils literal notranslate"><span class="pre">io.github.klingai-dev/kling-ai</span></code>). It is a
+streamable-HTTP server protected by OAuth 2.1, so it needs no local install and no static
+API key:</p>
+<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[[mcp.servers]]</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"kling"</span>
+<span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
+<span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"https://kling.ai/mcp/plugin"</span>
+</pre></div>
+</div>
+<p>An unauthenticated request to this endpoint returns <code class="docutils literal notranslate"><span class="pre">401</span></code> with a <code class="docutils literal notranslate"><span class="pre">resource_metadata</span></code>
+challenge, which starts the flow described in <a class="reference internal" href="#oauth-for-http-servers">OAuth for HTTP servers</a> above: on first
+use gptme prints the authorization URL (and opens it in a browser when it can), you sign in
+to your Kling account, and the token is cached for later sessions. Run the first
+connection from an interactive session, then check it with <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">test</span> <span class="pre">kling</span></code>.</p>
+<p>Do not set an <code class="docutils literal notranslate"><span class="pre">Authorization</span></code> header for this server, since a header overrides the OAuth
+flow. Generation uses your Kling account’s credits. Kling also publishes a
+<a class="reference external" href="https://github.com/klingai-tech/claude-plugin">Claude plugin with a SKILL.md pack</a> and a
+<a class="reference external" href="https://kling.ai/app/mcp/guide">setup guide</a>; see <a class="reference internal" href="skills.html"><span class="doc">Skills</span></a> for how gptme loads skills.</p>
 </section>
 </section>
 <section id="running-mcp-servers">
@@ -753,31 +1165,172 @@ document.write(`
 <p>Be cautious when using MCP servers from unknown sources, as they run with the same privileges as your user.</p>
 </div>
 <p>You can find a list of available MCP servers in the <a class="reference external" href="https://modelcontextprotocol.io/examples">example servers</a> and MCP directories like <a class="reference external" href="https://mcp.so/">MCP.so</a>.</p>
-</section>
-<section id="managing-mcp-servers">
-<h2>Managing MCP Servers<a class="headerlink" href="#managing-mcp-servers" title="Link to this heading">#</a></h2>
-<p>gptme provides CLI commands to manage and test your MCP servers:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># List all configured MCP servers and check their health</span>
-gptme-util<span class="w"> </span>mcp<span class="w"> </span>list
+<section id="pinning-and-updating-servers">
+<h3>Pinning and updating servers<a class="headerlink" href="#pinning-and-updating-servers" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">npx</span></code>, <code class="docutils literal notranslate"><span class="pre">uvx</span></code>, <code class="docutils literal notranslate"><span class="pre">uv</span> <span class="pre">tool</span> <span class="pre">run</span></code>, <code class="docutils literal notranslate"><span class="pre">pipx</span> <span class="pre">run</span></code>, <code class="docutils literal notranslate"><span class="pre">pnpm</span> <span class="pre">dlx</span></code>, and <code class="docutils literal notranslate"><span class="pre">docker</span> <span class="pre">run</span></code>
+(or <code class="docutils literal notranslate"><span class="pre">podman</span></code>/<code class="docutils literal notranslate"><span class="pre">nerdctl</span></code>) install a package or image into a local cache when it
+is first needed, and may refresh that cache later. An unversioned or <code class="docutils literal notranslate"><span class="pre">&#64;latest</span></code>
+spec, an empty cache, or a re-pulled tag can bring in a newer release, which then
+runs with your user’s privileges. Review the source and release before allowing
+it to execute; pinning does not protect against a release that is already unsafe.</p>
+<p>Pin an exact version in hand-written entries, and update it deliberately. The
+examples below are placeholders, not recommendations: replace <code class="docutils literal notranslate"><span class="pre">&lt;version&gt;</span></code> and
+<code class="docutils literal notranslate"><span class="pre">&lt;digest&gt;</span></code> with a release you have reviewed.</p>
+<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[[mcp.servers]]</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"sqlite"</span>
+<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"uvx"</span>
+<span class="n">args</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"--with"</span><span class="p">,</span><span class="w"> </span><span class="s2">"mcp&lt;2"</span><span class="p">,</span><span class="w"> </span><span class="s2">"mcp-server-sqlite==&lt;version&gt;"</span><span class="p">,</span><span class="w"> </span><span class="s2">"--db-path"</span><span class="p">,</span><span class="w"> </span><span class="s2">"/path/to/store.sqlite"</span><span class="p">]</span>
 
-<span class="c1"># Test connection to a specific server</span>
-gptme-util<span class="w"> </span>mcp<span class="w"> </span><span class="nb">test</span><span class="w"> </span>server-name
+<span class="k">[[mcp.servers]]</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"chrome-devtools"</span>
+<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"npx"</span>
+<span class="n">args</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"-y"</span><span class="p">,</span><span class="w"> </span><span class="s2">"chrome-devtools-mcp@&lt;version&gt;"</span><span class="p">]</span>
 
-<span class="c1"># Show detailed information about a server</span>
-gptme-util<span class="w"> </span>mcp<span class="w"> </span>info<span class="w"> </span>server-name
+<span class="k">[[mcp.servers]]</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"tool"</span>
+<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"docker"</span>
+<span class="n">args</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"run"</span><span class="p">,</span><span class="w"> </span><span class="s2">"-i"</span><span class="p">,</span><span class="w"> </span><span class="s2">"--rm"</span><span class="p">,</span><span class="w"> </span><span class="s2">"ghcr.io/example/server@sha256:&lt;digest&gt;"</span><span class="p">]</span>
 </pre></div>
 </div>
-<p>These commands help you verify that your MCP servers are properly configured and accessible.</p>
+<p>An exact top-level version (<code class="docutils literal notranslate"><span class="pre">==1.2.3</span></code> or <code class="docutils literal notranslate"><span class="pre">&#64;1.2.3</span></code>) pins only the package you
+name. Its transitive dependencies are not locked, and an exact version does not
+guarantee trust or reproducibility. Docker tags are mutable, even version-like
+ones; only a full <code class="docutils literal notranslate"><span class="pre">&#64;sha256:</span></code> digest is immutable. Git sources should name a full
+commit hash, not a branch.</p>
+<p><code class="docutils literal notranslate"><span class="pre">gptme-doctor</span></code> checks stdio servers launched with <code class="docutils literal notranslate"><span class="pre">npx</span></code>, <code class="docutils literal notranslate"><span class="pre">uvx</span></code>,
+<code class="docutils literal notranslate"><span class="pre">uv</span> <span class="pre">tool</span> <span class="pre">run</span></code>, <code class="docutils literal notranslate"><span class="pre">pipx</span> <span class="pre">run</span></code>, <code class="docutils literal notranslate"><span class="pre">pnpm</span> <span class="pre">dlx</span></code>, or <code class="docutils literal notranslate"><span class="pre">docker</span></code>/<code class="docutils literal notranslate"><span class="pre">podman</span></code>/<code class="docutils literal notranslate"><span class="pre">nerdctl</span></code>
+<code class="docutils literal notranslate"><span class="pre">run</span></code> or <code class="docutils literal notranslate"><span class="pre">create</span></code>. It warns about unpinned launches: <code class="docutils literal notranslate"><span class="pre">&#64;latest</span></code>, no version,
+ranges such as <code class="docutils literal notranslate"><span class="pre">^1.2</span></code> or <code class="docutils literal notranslate"><span class="pre">&gt;=</span></code>, branch refs, and all image tags (including
+numeric tags). The check is offline and best-effort: only known options before
+the server command are parsed; server arguments are not launcher options.
+Other recognized launcher syntax gets a warning that the launch cannot be
+verified. Local package inputs and requirements files are not verified either.
+Ordinary local binaries, <code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">-m</span></code>, HTTP servers, and recognized local-project
+<code class="docutils literal notranslate"><span class="pre">run</span></code> commands (<code class="docutils literal notranslate"><span class="pre">uv</span> <span class="pre">run</span></code>, <code class="docutils literal notranslate"><span class="pre">npm</span> <span class="pre">run</span></code>, <code class="docutils literal notranslate"><span class="pre">pnpm</span> <span class="pre">run</span></code>, <code class="docutils literal notranslate"><span class="pre">yarn</span> <span class="pre">run</span></code>, <code class="docutils literal notranslate"><span class="pre">bun</span> <span class="pre">run</span></code>)
+are out of scope and are not checked. For <code class="docutils literal notranslate"><span class="pre">uv</span> <span class="pre">run</span></code>, this exemption requires a
+direct local command operand; remote script URLs and options after <code class="docutils literal notranslate"><span class="pre">run</span></code> remain
+unverified and warn. Project dependencies, lockfiles and inline script metadata
+are not inspected; no warning for these commands does not establish that their
+dependencies are pinned.</p>
+<p><code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">add</span></code> pins registry packages to the version the registry declares.
+The examples elsewhere on this page use the same <code class="docutils literal notranslate"><span class="pre">&lt;version&gt;</span></code> placeholders; pin
+them before use.</p>
+<p>Pinning stabilizes explicit source selection; review updates deliberately and
+use a lockfile or a reviewed immutable environment when you need dependency
+reproducibility. The diagnostic never starts a server and changes no MCP
+approval policy. Server output is still untrusted input; see <a class="reference internal" href="security.html"><span class="doc">Security</span></a>.</p>
+</section>
+</section>
+<section id="what-confirmations-mask">
+<h2>What confirmations mask<a class="headerlink" href="#what-confirmations-mask" title="Link to this heading">#</a></h2>
+<p>This is the reference for which arguments and environment values the <code class="docutils literal notranslate"><span class="pre">/mcp</span> <span class="pre">load</span></code>
+confirmation hides. As a rule, a value that could be code about to run is shown, even
+if it may also be a secret. <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">list</span></code>, <code class="docutils literal notranslate"><span class="pre">test</span></code> and <code class="docutils literal notranslate"><span class="pre">info</span></code> do not follow
+these rules: they show the arguments of a configured server as they are.</p>
+<section id="arguments">
+<h3>Arguments<a class="headerlink" href="#arguments" title="Link to this heading">#</a></h3>
+<p>In the arguments it masks only credentials: the
+value of a credential flag, the value in a whole argument such as
+<code class="docutils literal notranslate"><span class="pre">API_KEY=...</span></code> or <code class="docutils literal notranslate"><span class="pre">Authorization:</span> <span class="pre">...</span></code>, the password fields of a connection
+string (see below), and URL userinfo and credential-named query parameters.</p>
+<p>Without a space after the colon, a <code class="docutils literal notranslate"><span class="pre">name:value</span></code> argument is
+masked only if the last word of the name is such a word or <code class="docutils literal notranslate"><span class="pre">auth</span></code>, so the tag
+of an image like <code class="docutils literal notranslate"><span class="pre">vault-token-mcp:2.1.0</span></code> stays visible.</p>
+<p>A credential flag has a word such as <code class="docutils literal notranslate"><span class="pre">token</span></code>, <code class="docutils literal notranslate"><span class="pre">key</span></code>,
+<code class="docutils literal notranslate"><span class="pre">secret</span></code>, <code class="docutils literal notranslate"><span class="pre">password</span></code>, <code class="docutils literal notranslate"><span class="pre">cookie</span></code> or <code class="docutils literal notranslate"><span class="pre">authorization</span></code> in its name, or ends
+in <code class="docutils literal notranslate"><span class="pre">auth</span></code> (<code class="docutils literal notranslate"><span class="pre">--github-token</span> <span class="pre">x</span></code>, <code class="docutils literal notranslate"><span class="pre">--openai-api-key=x</span></code>, <code class="docutils literal notranslate"><span class="pre">--basic-auth</span> <span class="pre">x</span></code>).
+It also does not end in a word such as <code class="docutils literal notranslate"><span class="pre">file</span></code>, <code class="docutils literal notranslate"><span class="pre">path</span></code>, <code class="docutils literal notranslate"><span class="pre">command</span></code>,
+<code class="docutils literal notranslate"><span class="pre">script</span></code>, <code class="docutils literal notranslate"><span class="pre">process</span></code>, <code class="docutils literal notranslate"><span class="pre">stdin</span></code> or <code class="docutils literal notranslate"><span class="pre">id</span></code>, and does not start with <code class="docutils literal notranslate"><span class="pre">no</span></code>,
+<code class="docutils literal notranslate"><span class="pre">skip</span></code>, <code class="docutils literal notranslate"><span class="pre">disable</span></code>, <code class="docutils literal notranslate"><span class="pre">require</span></code>, <code class="docutils literal notranslate"><span class="pre">use</span></code>, <code class="docutils literal notranslate"><span class="pre">enable</span></code>, <code class="docutils literal notranslate"><span class="pre">without</span></code>,
+<code class="docutils literal notranslate"><span class="pre">allow</span></code>, <code class="docutils literal notranslate"><span class="pre">with</span></code> or <code class="docutils literal notranslate"><span class="pre">ask</span></code>. <code class="docutils literal notranslate"><span class="pre">auth</span></code> anywhere else does not count
+(<code class="docutils literal notranslate"><span class="pre">--auth-hook</span></code> is shown). Words are matched whole, so fused names count only
+if gptme lists them (<code class="docutils literal notranslate"><span class="pre">--apitoken</span></code>, <code class="docutils literal notranslate"><span class="pre">--secretkey</span></code>, <code class="docutils literal notranslate"><span class="pre">--dbpassword</span></code>).</p>
+<p>Nothing else inside a longer argument is masked, and neither is the command
+itself, the operand of a code flag such as <code class="docutils literal notranslate"><span class="pre">-c</span></code> or <code class="docutils literal notranslate"><span class="pre">-e</span></code>, or a value that
+starts with <code class="docutils literal notranslate"><span class="pre">-</span></code> or contains whitespace (other than after <code class="docutils literal notranslate"><span class="pre">Bearer</span></code>,
+<code class="docutils literal notranslate"><span class="pre">Basic</span></code> or <code class="docutils literal notranslate"><span class="pre">Token</span></code>), a backtick or one of <code class="docutils literal notranslate"><span class="pre">(</span> <span class="pre">)</span> <span class="pre">;</span> <span class="pre">{</span> <span class="pre">}</span> <span class="pre">|</span> <span class="pre">&amp;</span> <span class="pre">$</span> <span class="pre">&lt;</span> <span class="pre">&gt;</span></code>. A
+<code class="docutils literal notranslate"><span class="pre">-D</span></code> system property is masked only in its <code class="docutils literal notranslate"><span class="pre">-Dname=value</span></code> form. A
+<code class="docutils literal notranslate"><span class="pre">NAME=value</span></code> argument is masked if any word of the name is a credential word
+or <code class="docutils literal notranslate"><span class="pre">auth</span></code> (<code class="docutils literal notranslate"><span class="pre">AUTH_HEADER=...</span></code>), unless the last word says the value is
+something else (<code class="docutils literal notranslate"><span class="pre">TOKEN_COMMAND</span></code>; not <code class="docutils literal notranslate"><span class="pre">url</span></code>, <code class="docutils literal notranslate"><span class="pre">uri</span></code> or <code class="docutils literal notranslate"><span class="pre">header</span></code>). An
+upper-case name whose last word ends in <code class="docutils literal notranslate"><span class="pre">PASSWORD</span></code>, <code class="docutils literal notranslate"><span class="pre">PASSWD</span></code>, <code class="docutils literal notranslate"><span class="pre">TOKEN</span></code> or
+<code class="docutils literal notranslate"><span class="pre">SECRET</span></code> also counts (<code class="docutils literal notranslate"><span class="pre">PGPASSWORD=...</span></code>), as do a few short ones such as
+<code class="docutils literal notranslate"><span class="pre">DBPASS</span></code>.</p>
+<p>A private key is masked only as the value of such a flag or name: on
+its own, or under any other name, it is shown, since a key block has room for
+text that is not part of the key. The preview can therefore show a secret rather than hide code.</p>
+</section>
+<section id="environment-values">
+<h3>Environment values<a class="headerlink" href="#environment-values" title="Link to this heading">#</a></h3>
+<p>Environment settings
+that make a process load or execute code, such as <code class="docutils literal notranslate"><span class="pre">NODE_OPTIONS</span></code>,
+<code class="docutils literal notranslate"><span class="pre">JAVA_TOOL_OPTIONS</span></code>, <code class="docutils literal notranslate"><span class="pre">PYTHONPATH</span></code>, <code class="docutils literal notranslate"><span class="pre">BASH_ENV</span></code>, <code class="docutils literal notranslate"><span class="pre">LD_*</span></code>, <code class="docutils literal notranslate"><span class="pre">DYLD_*</span></code> and
+askpass programs, are never masked, including any credentials inside them,
+whether they are set in <code class="docutils literal notranslate"><span class="pre">env</span></code> or as a <code class="docutils literal notranslate"><span class="pre">NAME=value</span></code> argument.</p>
+<p>Package sources
+(<code class="docutils literal notranslate"><span class="pre">NPM_CONFIG_REGISTRY</span></code>, <code class="docutils literal notranslate"><span class="pre">UV_INDEX</span></code>, <code class="docutils literal notranslate"><span class="pre">UV_DEFAULT_INDEX</span></code>, <code class="docutils literal notranslate"><span class="pre">UV_INDEX_URL</span></code>,
+<code class="docutils literal notranslate"><span class="pre">UV_EXTRA_INDEX_URL</span></code>, <code class="docutils literal notranslate"><span class="pre">UV_FIND_LINKS</span></code>, <code class="docutils literal notranslate"><span class="pre">PIP_INDEX_URL</span></code>,
+<code class="docutils literal notranslate"><span class="pre">PIP_EXTRA_INDEX_URL</span></code>, <code class="docutils literal notranslate"><span class="pre">PIP_FIND_LINKS</span></code>, <code class="docutils literal notranslate"><span class="pre">BUN_CONFIG_REGISTRY</span></code>,
+<code class="docutils literal notranslate"><span class="pre">YARN_NPM_REGISTRY_SERVER</span></code>) are shown
+with only URL userinfo and credential-named query parameters masked.</p>
+<p>Other
+<code class="docutils literal notranslate"><span class="pre">env</span></code> values are hidden unless they may be code by the same rule as above,
+they are the workspace path or a path below it (then shown even under
+credential-like names) or the load overrides <code class="docutils literal notranslate"><span class="pre">env</span></code>. A credential-like name
+whose last word says the value is something else, as for flags
+(<code class="docutils literal notranslate"><span class="pre">TOKEN_COMMAND</span></code>, <code class="docutils literal notranslate"><span class="pre">KEY_FILE</span></code>, <code class="docutils literal notranslate"><span class="pre">API_KEY_HELPER</span></code>), is shown too, except when
+that word is <code class="docutils literal notranslate"><span class="pre">url</span></code>, <code class="docutils literal notranslate"><span class="pre">uri</span></code> or <code class="docutils literal notranslate"><span class="pre">header</span></code>, whose value can be the secret
+itself.</p>
+</section>
+<section id="private-keys-and-connection-strings">
+<h3>Private keys and connection strings<a class="headerlink" href="#private-keys-and-connection-strings" title="Link to this heading">#</a></h3>
+<p>Two secret shapes are recognised before these <code class="docutils literal notranslate"><span class="pre">env</span></code> rules, but never in a
+code-loading or package-source key:</p>
+<ul class="simple">
+<li><p><strong>Private keys.</strong> Under a credential-like name, a value that consists only of
+well-formed PEM blocks (the <code class="docutils literal notranslate"><span class="pre">-----BEGIN</span></code> line, optional <code class="docutils literal notranslate"><span class="pre">Proc-Type</span></code> and
+<code class="docutils literal notranslate"><span class="pre">DEK-Info</span></code> lines, base64 lines and the matching <code class="docutils literal notranslate"><span class="pre">-----END</span></code> line; newlines
+may be written as a literal <code class="docutils literal notranslate"><span class="pre">\n</span></code>) is hidden. If the last word says the value
+is something else (<code class="docutils literal notranslate"><span class="pre">KEY_FILE</span></code>, <code class="docutils literal notranslate"><span class="pre">GOOGLE_APPLICATION_CREDENTIALS</span></code>), it is
+hidden only if it parses as a private key, and it is always shown if that word
+says the value is run (<code class="docutils literal notranslate"><span class="pre">TOKEN_COMMAND</span></code>, <code class="docutils literal notranslate"><span class="pre">AUTH_HOOK</span></code>, <code class="docutils literal notranslate"><span class="pre">AUTH_PLUGIN</span></code>).</p></li>
+<li><p><strong>Connection strings.</strong> The value of a <code class="docutils literal notranslate"><span class="pre">password</span></code>, <code class="docutils literal notranslate"><span class="pre">sslpassword</span></code>, <code class="docutils literal notranslate"><span class="pre">pwd</span></code>,
+<code class="docutils literal notranslate"><span class="pre">accountkey</span></code>, <code class="docutils literal notranslate"><span class="pre">sharedaccesskey</span></code>, <code class="docutils literal notranslate"><span class="pre">secret</span></code> or <code class="docutils literal notranslate"><span class="pre">token</span></code> field is masked,
+under a credential-like name or a key with a word such as <code class="docutils literal notranslate"><span class="pre">DSN</span></code>,
+<code class="docutils literal notranslate"><span class="pre">CONNECTION</span></code> or <code class="docutils literal notranslate"><span class="pre">DB</span></code>, unless the last word says the value is something
+else. The whole value has to be <code class="docutils literal notranslate"><span class="pre">name=value</span></code> fields, separated either by
+<code class="docutils literal notranslate"><span class="pre">;</span></code> (<code class="docutils literal notranslate"><span class="pre">Server=db;Password=...</span></code>) or by spaces (<code class="docutils literal notranslate"><span class="pre">host=db</span> <span class="pre">password=...</span></code>),
+with no newline, backtick or one of <code class="docutils literal notranslate"><span class="pre">|</span> <span class="pre">&amp;</span> <span class="pre">$</span> <span class="pre">(</span> <span class="pre">)</span> <span class="pre">&lt;</span> <span class="pre">&gt;</span></code>. A quoted or braced
+password is shown if it may be code: if it holds a character other than
+letters, digits and <code class="docutils literal notranslate"><span class="pre">.</span> <span class="pre">_</span> <span class="pre">-</span> <span class="pre">+</span> <span class="pre">/</span> <span class="pre">=</span> <span class="pre">&#64;</span> <span class="pre">:</span> <span class="pre">!</span> <span class="pre">%</span> <span class="pre">^</span> <span class="pre">*</span> <span class="pre">~</span> <span class="pre">#</span> <span class="pre">,</span> <span class="pre">?</span> <span class="pre">[</span> <span class="pre">]</span></code> (spaces are allowed
+inside quotes, <code class="docutils literal notranslate"><span class="pre">,</span></code> is not allowed inside braces). A single word is also
+shown if it starts with <code class="docutils literal notranslate"><span class="pre">-</span></code> or looks like a path a shell would run: it
+starts with <code class="docutils literal notranslate"><span class="pre">./</span></code>, <code class="docutils literal notranslate"><span class="pre">/</span></code> or <code class="docutils literal notranslate"><span class="pre">~/</span></code> (<code class="docutils literal notranslate"><span class="pre">password=&quot;./run.sh&quot;</span></code>), except an
+absolute value holding <code class="docutils literal notranslate"><span class="pre">+</span></code> or <code class="docutils literal notranslate"><span class="pre">=</span></code>, which is taken as base64.
+<code class="docutils literal notranslate"><span class="pre">password=&quot;abc/def&quot;</span></code> and <code class="docutils literal notranslate"><span class="pre">password=&quot;secret.txt&quot;</span></code> are masked. A quoted
+value with several words is shown if any word starts with <code class="docutils literal notranslate"><span class="pre">-</span></code>, contains a
+<code class="docutils literal notranslate"><span class="pre">/</span></code> or ends in a short file extension (<code class="docutils literal notranslate"><span class="pre">password=&quot;sh</span> <span class="pre">evil.sh&quot;</span></code>); other
+passphrases are masked (<code class="docutils literal notranslate"><span class="pre">password=&quot;sek</span> <span class="pre">rit&quot;</span></code>). With <code class="docutils literal notranslate"><span class="pre">;</span></code>, an unquoted
+password is masked whatever characters it holds (<code class="docutils literal notranslate"><span class="pre">Password=p#ss,word</span></code>) and
+shown if it contains whitespace. Quotes in any other field leave the whole
+string visible, password included, if they hold anything outside that set
+(<code class="docutils literal notranslate"><span class="pre">Server=&quot;it's&quot;;Password=...</span></code>); <code class="docutils literal notranslate"><span class="pre">Server=&quot;my</span> <span class="pre">db&quot;;Password=...</span></code> is masked.</p></li>
+</ul>
+<p>An argument that is a connection string as a whole is masked too, whatever its
+name, unless the name says the value is run or it is the operand of a code flag.
+<code class="docutils literal notranslate"><span class="pre">password=x</span> <span class="pre">./run.sh</span></code> is not a connection string: it may be a command line, so
+all of it is shown.</p>
+</section>
 </section>
 <section id="gptme-as-an-mcp-server">
 <h2>gptme as an MCP Server<a class="headerlink" href="#gptme-as-an-mcp-server" title="Link to this heading">#</a></h2>
 <p>gptme can expose its own tools (shell, Python REPL, file read/save, browser, etc.) as an MCP server so that Claude Desktop, Cursor, and other MCP clients can use them directly.</p>
-<p>Quick start for Claude Desktop — add to <code class="docutils literal notranslate"><span class="pre">~/.claude/claude_desktop_config.json</span></code>:</p>
+<p>Quick start for Claude Desktop — add to <code class="docutils literal notranslate"><span class="pre">claude_desktop_config.json</span></code> (<code class="docutils literal notranslate"><span class="pre">~/Library/Application</span> <span class="pre">Support/Claude/</span></code> on macOS, <code class="docutils literal notranslate"><span class="pre">%APPDATA%\Claude</span></code> on Windows):</p>
 <div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span>
-<span class="w">  </span><span class="nt">&quot;mcpServers&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
-<span class="w">    </span><span class="nt">&quot;gptme&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
-<span class="w">      </span><span class="nt">&quot;command&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;gptme-mcp-server&quot;</span><span class="p">,</span>
-<span class="w">      </span><span class="nt">&quot;args&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;--tools&quot;</span><span class="p">,</span><span class="w"> </span><span class="s2">&quot;shell,ipython,save,read&quot;</span><span class="p">]</span>
+<span class="w">  </span><span class="nt">"mcpServers"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"gptme"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"command"</span><span class="p">:</span><span class="w"> </span><span class="s2">"gptme-mcp-server"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"args"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"--tools"</span><span class="p">,</span><span class="w"> </span><span class="s2">"shell,ipython,save,read"</span><span class="p">]</span>
 <span class="w">    </span><span class="p">}</span>
 <span class="w">  </span><span class="p">}</span>
 <span class="p">}</span>
@@ -794,9 +1347,47 @@ gptme-util<span class="w"> </span>mcp<span class="w"> </span>serve<span class="w
 </div>
 <p>Options:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">--tools</span></code>: Comma-separated tool names to expose. Default: <code class="docutils literal notranslate"><span class="pre">shell,ipython,save,append,read</span></code>. <code class="docutils literal notranslate"><span class="pre">subagent</span></code> and <code class="docutils literal notranslate"><span class="pre">mcp</span></code> are always excluded.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--profile</span></code>: Tool preset. <code class="docutils literal notranslate"><span class="pre">default</span></code> exposes <code class="docutils literal notranslate"><span class="pre">shell,ipython,save,append,read</span></code>, which suits clients without a shell such as Claude Desktop. <code class="docutils literal notranslate"><span class="pre">agent</span></code> exposes <code class="docutils literal notranslate"><span class="pre">ask_model,search_chats</span></code> for coding agents (Claude Code, Codex, Cursor), which already have their own shell and file tools; see below.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--tools</span></code>: Comma-separated tool names to expose; overrides <code class="docutils literal notranslate"><span class="pre">--profile</span></code>. <code class="docutils literal notranslate"><span class="pre">subagent</span></code> and <code class="docutils literal notranslate"><span class="pre">mcp</span></code> are always excluded.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--workspace</span> <span class="pre">DIR</span></code>: Working directory for all tool operations (default: current directory).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--log-level</span></code>: Log level sent to stderr (<code class="docutils literal notranslate"><span class="pre">DEBUG</span></code>, <code class="docutils literal notranslate"><span class="pre">INFO</span></code>, <code class="docutils literal notranslate"><span class="pre">WARNING</span></code>, <code class="docutils literal notranslate"><span class="pre">ERROR</span></code>).</p></li>
+</ul>
+<p><strong>Registering it in a client.</strong> <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">install</span></code> adds the server to Claude Code, Codex,
+Cursor or Claude Desktop, with an absolute path so that GUI clients find it:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme-util<span class="w"> </span>mcp<span class="w"> </span>install<span class="w"> </span>--client<span class="w"> </span>claude-code
+gptme-util<span class="w"> </span>mcp<span class="w"> </span>install<span class="w"> </span>--client<span class="w"> </span>codex<span class="w"> </span>--client<span class="w"> </span>cursor
+</pre></div>
+</div>
+<p>Coding agents get the <code class="docutils literal notranslate"><span class="pre">agent</span></code> profile described below and Claude Desktop the default tools; pass
+<code class="docutils literal notranslate"><span class="pre">--tools</span></code> to choose others. For Claude Code the server is registered for all projects and can be
+turned off per project in <code class="docutils literal notranslate"><span class="pre">/mcp</span></code>; use <code class="docutils literal notranslate"><span class="pre">--scope</span> <span class="pre">local</span></code> for the current project only. Running the
+command again updates the executable but keeps the existing tool/profile selection unless you
+pass <code class="docutils literal notranslate"><span class="pre">--tools</span></code> explicitly. <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">mcp</span> <span class="pre">uninstall</span> <span class="pre">--client</span> <span class="pre">...</span></code> removes it. Only a server
+named <code class="docutils literal notranslate"><span class="pre">gptme</span></code> that runs gptme is changed. If you added server arguments such as <code class="docutils literal notranslate"><span class="pre">--workspace</span></code>
+or <code class="docutils literal notranslate"><span class="pre">--log-level</span></code>, or launcher options such as <code class="docutils literal notranslate"><span class="pre">--with</span></code>, <code class="docutils literal notranslate"><span class="pre">--python</span></code> or a pinned package
+version, install refuses to overwrite them; update that entry in the client’s configuration instead.
+Other entry fields are preserved. Restart Claude Desktop to pick up a change.</p>
+<p><strong>For coding agents.</strong> Claude Code, Codex and Cursor already have a shell and file tools, so
+the default set would only add a second shell that bypasses the host’s permission rules. Use the
+<code class="docutils literal notranslate"><span class="pre">agent</span></code> profile instead, which exposes things they cannot do (<code class="docutils literal notranslate"><span class="pre">mcp</span> <span class="pre">install</span></code> does this for you):</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>claude<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>gptme<span class="w"> </span>--<span class="w"> </span>gptme-mcp-server<span class="w"> </span>--profile<span class="w"> </span>agent
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">ask_model</span></code>: run one prompt through any model gptme is configured for (<code class="docutils literal notranslate"><span class="pre">model</span></code> as
+<code class="docutils literal notranslate"><span class="pre">provider/model</span></code>) and return the answer, for a second opinion, a cross-check or cheap fan-out.
+The model has no tools and cannot see your files, and the prompt is sent to that provider.
+Bounded: prompt up to 100,000 characters, <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> up to 8,000 (default 2,000),
+<code class="docutils literal notranslate"><span class="pre">timeout</span></code> up to 600 s (default 120 s), answer truncated at 20,000 characters with the model’s
+reasoning left out, and at most 4 timed-out calls still running in the background.
+A reasoning model spends <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> on thinking too, so keep the default even when you want
+a one-word answer; a small cap can leave no room for the answer. Asking costs a round trip, so it
+pays off when the other model is the point (a different family, a local or custom model), not for
+a decision the calling agent can make itself. The prompt must carry everything the model needs,
+so for decisions that need files, tools or follow-up, use your client’s own subagent instead.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">search_chats</span></code>: search past gptme conversation logs and return the matching excerpts. Bounded:
+up to 20 conversations, output truncated at 20,000 characters. The scan goes newest first and stops
+after 30 s, returning what it found and saying that older conversations were not searched.</p></li>
 </ul>
 <p>The server is <strong>session-backed</strong>: one persistent gptme session per MCP connection, so the bash shell
 retains state, the Python REPL keeps variables, and file operations share a consistent working directory
@@ -816,12 +1407,12 @@ across multiple tool calls.</p>
                   
 <div class="prev-next-area">
     <a class="left-prev"
-       href="hooks.html"
+       href="guards.html"
        title="previous page">
       <i class="fa-solid fa-angle-left"></i>
       <div class="prev-next-info">
         <p class="prev-next-subtitle">previous</p>
-        <p class="prev-next-title">Hooks</p>
+        <p class="prev-next-title">Command Guards</p>
       </div>
     </a>
     <a class="right-next"
@@ -840,28 +1431,53 @@ across multiple tool calls.</p>
             
             
               
-                <div class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
 
 
-  <div class="sidebar-secondary-item">
-  <div class="page-toc tocsection onthispage">
+  <div class="sidebar-secondary-item"><div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
     <i class="fa-solid fa-list"></i> Contents
   </div>
-  <nav class="bd-toc-nav page-toc">
-    <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#management-tool">Management Tool</a><ul class="visible nav section-nav flex-column">
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#your-first-server">Your first server</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#managing-mcp-servers">Managing MCP Servers</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#adding-and-removing-servers">Adding and removing servers</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#from-the-web-ui-or-the-server-api">From the web UI or the server API</a></li>
+</ul>
+</li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#checking-servers">Checking servers</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#servers-from-other-mcp-clients">Servers from other MCP clients</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#management-tool">Management Tool</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#commands">Commands</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration-options">Configuration Options</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#oauth-for-http-servers">OAuth for HTTP servers</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#large-tool-results">Large tool results</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mcp-server-examples">MCP Server Examples</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mcp-server-examples">MCP Server Examples</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#sqlite-server">SQLite Server</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#chrome-devtools-server">Chrome DevTools Server</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#kling-ai-server-remote-oauth">Kling AI Server (remote, OAuth)</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#running-mcp-servers">Running MCP Servers</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#managing-mcp-servers">Managing MCP Servers</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#running-mcp-servers">Running MCP Servers</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pinning-and-updating-servers">Pinning and updating servers</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#what-confirmations-mask">What confirmations mask</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#arguments">Arguments</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#environment-values">Environment values</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#private-keys-and-connection-strings">Private keys and connection strings</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-as-an-mcp-server">gptme as an MCP Server</a></li>
 </ul>
   </nav></div>
@@ -911,8 +1527,8 @@ By Erik Bjäreholt
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script src="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b"></script>
-<script src="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <script defer src="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9"></script>
 
   <footer class="bd-footer">
   </footer>

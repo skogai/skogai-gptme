@@ -13,15 +13,18 @@ Add extras in brackets when installing:
 
 .. code-block:: bash
 
-    # Specific extras
-    pipx install "gptme[server,tui]"
+    # Specific extras (pipx needs --force if gptme is already installed)
+    pipx install --force "gptme[server,tui]"
     uv tool install "gptme[browser]"
 
     # Everything commonly needed (see below for what "all" covers)
-    pipx install "gptme[all]"
+    pipx install --force "gptme[all]"
 
     # With the one-line installer (default extras: browser)
     curl -sSf https://gptme.ai/install.sh | sh -s -- --extras browser,tui
+
+Name every extra you want in one command, because a second one replaces the list:
+uv drops the other extras at once, pipx the next time it reinstalls gptme.
 
 .. list-table::
    :header-rows: 1
@@ -37,15 +40,14 @@ Add extras in brackets when installing:
      - Textual-based terminal UI (``gptme-tui``)
      - :doc:`tui`
    * - ``acp``
-     - Agent Client Protocol server for editors such as Zed
+     - Agent Client Protocol agent and Python client
      - :doc:`acp`
    * - ``browser``
      - Playwright for the browser tool (browser binaries are installed
        separately, see `Browser binaries`_)
      - :doc:`tools/browser`
    * - ``docs``
-     - ``lxml`` and ``pypdf`` for more robust XML/HTML parsing and PDF text
-       extraction
+     - ``lxml`` for more robust XML/HTML parsing
      -
    * - ``datascience``
      - matplotlib, pandas, and numpy for the Python tool
@@ -84,17 +86,15 @@ Add extras in brackets when installing:
 Browser binaries
 ----------------
 
-The ``browser`` extra installs the Playwright library, but not the browsers it
-drives. gptme tries to download them automatically; to do it yourself, use the
-same Playwright version that gptme installed:
+The ``browser`` extra installs the Playwright library, but not the browser it
+drives (about 110 MB). ``gptme-doctor`` prints the command that downloads the right
+version, for example:
 
 .. code-block:: bash
 
-    PW_VERSION=$(pipx runpip gptme show playwright | grep Version | cut -d' ' -f2)
-    pipx run playwright==$PW_VERSION install chromium-headless-shell
+    ~/.local/share/uv/tools/gptme/bin/python -m playwright install chromium-headless-shell
 
-    # or Firefox, for pages that block headless Chromium
-    pipx run playwright==$PW_VERSION install firefox
+For Firefox, which some pages block less often, put ``firefox`` at the end instead.
 
 See :doc:`tools/browser` for engine options.
 
@@ -106,13 +106,13 @@ To install the latest development version from git:
 .. code-block:: bash
 
     # Using pipx
-    pipx install "git+https://github.com/gptme/gptme.git"
+    pipx install --force "git+https://github.com/gptme/gptme.git"
 
     # Using uv
     uv tool install "git+https://github.com/gptme/gptme.git"
 
     # With extras
-    pipx install "gptme[server,browser] @ git+https://github.com/gptme/gptme.git"
+    pipx install --force "gptme[server,browser] @ git+https://github.com/gptme/gptme.git"
 
 If you have cloned the repository locally and want an editable install (changes to code take effect immediately):
 
@@ -123,13 +123,13 @@ If you have cloned the repository locally and want an editable install (changes 
     cd gptme
 
     # Using pipx (editable)
-    pipx install -e .
+    pipx install --force -e .
 
     # Using uv (editable)
     uv tool install -e .
 
     # Editable with extras
-    pipx install -e ".[server,browser]"
+    pipx install --force -e ".[server,browser]"
 
 System packages
 ---------------
@@ -150,7 +150,7 @@ These are picked up automatically when present on your ``PATH``.
      - The gh tool, for GitHub issues, PRs, and CI
      - See `GitHub CLI installation <https://cli.github.com/>`_
    * - ``shellcheck``
-     - Linting shell commands before the shell tool runs them
+     - Refusing broken shell commands (e.g. unclosed quotes) before the shell tool runs them
      - ``apt install shellcheck`` / ``brew install shellcheck``
    * - Playwright browsers
      - The browser tool's Playwright backend (requires the ``browser`` extra)
@@ -159,7 +159,7 @@ These are picked up automatically when present on your ``PATH``.
      - Text-only browser fallback when Playwright is not installed
      - ``apt install lynx`` / ``brew install lynx``
    * - ``pdftotext``
-     - PDF text extraction when ``pypdf`` (``docs`` extra) is not installed
+     - Second try when ``convert`` finds no text in a PDF
      - ``apt install poppler-utils`` / ``brew install poppler``
    * - ``wl-clipboard`` or ``xclip``
      - Clipboard support on Linux (Wayland or X11)

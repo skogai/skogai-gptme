@@ -45,10 +45,29 @@ Plugins can be configured at two levels:
        "./plugins",  # Project-local plugins
    ]
 
-   # Optional: only enable specific plugins (empty = all discovered)
+   # Optional: only enable specific plugins
+   # (omit to load all discovered plugins, [] to load none)
    enabled = ["my_plugin", "another_plugin"]
 
-Project-level plugin paths are relative to the workspace root.
+.. note::
+
+   Leave ``enabled`` out to load **all** discovered plugins. ``enabled = []``
+   loads **none**. ``paths = []`` does not turn plugins off: plugins from
+   installed packages are still loaded.
+
+   The user and project lists are combined, so a trusted project that lists
+   plugins can load them even if your user config has ``enabled = []``.
+
+   Up to gptme 0.39, ``enabled = []`` meant all plugins, and gptme wrote
+   ``paths = []`` and ``enabled = []`` into new ``config.toml`` files
+   (``gptme-agent create`` did the same in ``gptme.toml``). If a config has those
+   lines, remove ``enabled`` to keep loading all plugins. While both lines are
+   present, gptme names the plugins it doesn't load at startup.
+
+Project-level plugin paths are relative to the workspace root. gptme
+asks once, in an interactive session, before it loads plugins from a project's
+``gptme.toml``. Until you approve the project, ``gptme-util tools list`` does not
+show them.
 
 Plugin-owned config lives under ``[plugin.<name>]``. For example:
 
@@ -132,7 +151,15 @@ Creating a Plugin
 3. Use Your Plugin
 ^^^^^^^^^^^^^^^^^^
 
-Start gptme and your plugin tools will be automatically discovered and available:
+Add the plugin directory to ``~/.config/gptme/config.toml``. gptme does not search it
+by default:
+
+.. code-block:: toml
+
+   [plugins]
+   paths = ["~/.config/gptme/plugins"]
+
+Check that gptme finds the tool with ``gptme-util tools list``, then use it:
 
 .. code-block:: bash
 
@@ -231,12 +258,12 @@ Create individual hook modules without ``hooks/__init__.py``:
 
    # my_plugin/hooks/logging_hook.py
    from gptme.hooks import HookType, register_hook
-   from gptme.message import Message
+   from gptme.hooks.types import ToolExecutePreData
 
-   def log_tool_execution(log, workspace, tool_use):
+   def log_tool_execution(data: ToolExecutePreData):
        """Log tool executions."""
-       print(f"Executing tool: {tool_use.tool}")
-       yield  # Hooks must be generators
+       if data.tool_use:
+           print(f"Executing tool: {data.tool_use.tool}")
 
    def register():
        """Register hooks from this module."""
@@ -358,19 +385,20 @@ A complete example of a plugin that logs tool executions:
 
    # my_logging_plugin/hooks/tool_logger.py
    from gptme.hooks import HookType, register_hook
+   from gptme.hooks.types import ToolExecutePostData, ToolExecutePreData
    import logging
 
    logger = logging.getLogger(__name__)
 
-   def log_tool_pre(log, workspace, tool_use):
+   def log_tool_pre(data: ToolExecutePreData):
        """Log before tool execution."""
-       logger.info(f"Executing tool: {tool_use.tool} with args: {tool_use.args}")
-       yield  # Hooks must be generators
+       if data.tool_use:
+           logger.info(f"Executing tool: {data.tool_use.tool} with args: {data.tool_use.args}")
 
-   def log_tool_post(log, workspace, tool_use, result):
+   def log_tool_post(data: ToolExecutePostData):
        """Log after tool execution."""
-       logger.info(f"Tool {tool_use.tool} completed")
-       yield
+       if data.tool_use:
+           logger.info(f"Tool {data.tool_use.tool} completed")
 
    def register():
        register_hook("tool_logger.pre", HookType.TOOL_EXECUTE_PRE, log_tool_pre)
@@ -380,9 +408,16 @@ Example: Guardrail Plugin
 -------------------------
 
 A complete example of a plugin that blocks dangerous shell commands using the
-``TOOL_CONFIRM`` hook. ``TOOL_CONFIRM`` is the canonical hook for deny decisions
-— returning ``ConfirmationResult.skip()`` prevents the tool from executing at all.
-This is the right hook for deterministic, below-the-model guardrails.
+``TOOL_CONFIRM`` hook. Returning ``ConfirmationResult.skip()`` prevents the tool
+from executing at all. ``TOOL_CONFIRM`` owns *consent*, and it is the right hook
+for tools that route through the confirmation chain (``shell``, ``save``,
+``patch``, …).
+
+If the policy must cover **every** tool — including ``read``, ``gh``, ``browser``
+and ``convert``, which never confirm — register at ``TOOL_EXECUTE_PRE`` instead
+and call ``data.deny(reason)``. That seam runs before any confirmation, so the
+denial neither prompts nor consumes the user's decision. See
+``docs/hooks.rst`` → "The Pre-Execution Deny Seam".
 
 .. code-block:: python
 
@@ -438,6 +473,47 @@ that lower-priority hooks — including the normal user confirmation prompt — 
 run. Returning ``confirm()`` from a high-priority hook bypasses those prompts
 entirely. The hook is **blocking** — gptme waits for the result before proceeding.
 
+Example: Opt-in HOL Guard Shell Classification
+----------------------------------------------
+
+Users who already run `HOL Guard <https://github.com/hashgraph-online/hol-guard>`_
+can classify shell command text before gptme continues through its configured
+confirmation hooks. This is an **opt-in documentation example**, not a gptme
+built-in: copy it into a plugin only if you already use Guard. It does not
+auto-approve commands, change gptme's core, or protect non-shell tools.
+
+The example invokes the official CLI as an argv list (no shell)::
+
+    hol-guard command test <command> --json
+
+``command test`` reports ``policy_evaluation: "not_run"``. That is command
+classification, not final policy enforcement, approval creation, receipts, or
+protection of other tools. The CLI can attempt daemon startup as a side effect
+of inspection.
+
+Behavior:
+
+- Non-shell tools are left unchanged (the hook returns ``None`` immediately).
+- For the ``shell`` tool, the hook returns ``None`` only for an explicitly
+  benign classification whose ``minimum_action`` is ``"allow"``, so remaining
+  confirmation hooks still run.
+- Any other classification, timeout, missing executable, or invalid output
+  returns ``ConfirmationResult.skip()`` and the shell action does not run.
+
+Register above every built-in ``TOOL_CONFIRM`` hook that can return a non-None
+result (see :ref:`confirmation-hooks-and-deny-decisions`). The example uses
+priority ``250``, which out-ranks ``guardrails`` (200),
+``watch.sleep_poll_guard`` (150),
+``server_confirm`` / ``tui_confirm`` (100), ``shell.allowlist`` /
+``watch.allowlist`` (10), and ``cli_confirm`` / ``auto_confirm`` (0). Verify
+those priorities against the built-ins in your gptme version rather than
+assuming the hook runs first.
+
+The tested copy of this example is ``tests/fixtures/hol_guard_shell_hook.py``.
+
+.. literalinclude:: ../tests/fixtures/hol_guard_shell_hook.py
+   :language: python
+
 Example: Weather Plugin
 -----------------------
 
@@ -447,8 +523,7 @@ A complete example of a weather information plugin:
 
 .. code-block:: python
 
-   from gptme.tools.base import ToolSpec, ToolUse
-   import requests
+   from gptme.tools.base import ToolSpec
 
    def get_weather(location: str) -> str:
        """Get weather for a location."""
@@ -500,6 +575,37 @@ Plugins can be distributed as:
    .. code-block:: bash
 
       cp -r my_plugin ~/.config/gptme/plugins/
+
+.. _plugin-registry:
+
+Plugin Registry
+---------------
+
+Community plugins, skills, and MCP servers are discovered through GitHub
+topics. The live catalog is `gptme-contrib
+<https://github.com/gptme/gptme-contrib>`_ — see its `Community Extensions
+<https://gptme.github.io/gptme-contrib/#community-plugins>`_ dashboard.
+
+To get listed:
+
+1. **Add the appropriate GitHub topic** to your repository:
+
+   - ``gptme-plugin`` — Python plugin packages (tools, hooks, commands)
+   - ``gptme-skill`` — SKILL.md skill bundles
+   - ``gptme-mcp-server`` — MCP servers designed for or compatible with gptme
+
+   On GitHub: open your repository → click the ⚙ gear icon next to "About" →
+   add topics. From the CLI:
+
+   .. code-block:: bash
+
+      gh repo edit owner/your-repo --add-topic gptme-plugin
+
+2. **Browse** existing work on the topic pages (`gptme-plugin
+   <https://github.com/topics/gptme-plugin>`_, `gptme-skill
+   <https://github.com/topics/gptme-skill>`_, `gptme-mcp-server
+   <https://github.com/topics/gptme-mcp-server>`_). A curated skill starting
+   set is in the :doc:`skills-gallery`.
 
 .. _unified-plugins:
 
@@ -619,10 +725,18 @@ A plugin that provides a tool, a hook, a command, and an LLM provider:
    # LLM provider (optional)
    my_provider = ProviderPlugin(
        name="my_llm",
-       api_key_env="MY_LLM_API_KEY",
        base_url="https://api.example.com/v1",
+       api_key_env="MY_LLM_API_KEY",
        models=[ModelMeta(provider="unknown", model="my_llm/fast", context=128_000)],
    )
+
+   # Keyless provider — omit api_key_env for payment-based or custom-auth endpoints
+   # my_provider = ProviderPlugin(
+   #     name="my_llm",
+   #     base_url="https://api.example.com/v1",
+   #     # api_key_env omitted — this provider authenticates per-request
+   #     models=[...],
+   # )
 
    # Plugin initialization (optional)
    def _init(config):
@@ -649,6 +763,14 @@ The plugin registry merges three sources in order:
 3. **Legacy provider plugins** — from the ``gptme.providers`` group (backward compat)
 
 If the same plugin name appears in multiple sources, folder plugins take precedence over entry-point plugins (to support editable installs where both are present). The ``plugins.enabled`` allowlist in ``gptme.toml`` can filter which plugins are loaded.
+
+.. rubric:: Pre-import Security Scan
+
+Before importing an entry-point or legacy provider plugin, gptme scans the installed package's source for high-confidence malicious patterns, such as reading SSH keys or writing to shell startup files. A package with a finding is skipped with a warning. ``gptme-doctor`` reports blocked plugins registered under ``gptme.plugins``, but does not check legacy-only providers registered under ``gptme.providers``.
+
+The scan has a fixed work budget per package. A package whose source is too large or too repetitive to inspect within it is skipped too. There is no setting to raise the budget or to trust a blocked package.
+
+Folder plugins are not scanned. A path in ``[plugins] paths`` is code you chose to load, so it gets the same trust as the rest of your configuration.
 
 .. rubric:: Factory Functions
 
@@ -702,11 +824,12 @@ Troubleshooting
 
 - Check ``tools/`` directory exists and has proper structure (for folder plugins)
 - Verify tool modules define ``ToolSpec`` instances
-- Look for import errors in gptme logs (``GPTME_LOG_LEVEL=debug gptme``)
+- Look for import errors in gptme logs (``gptme -v``)
 
 **Plugin not enabled:**
 
-- If using ``plugins.enabled`` allowlist, ensure plugin name is included
+- If using ``plugins.enabled`` allowlist, ensure plugin name is included (case and hyphen/underscore differences are ignored, so ``gptme_tts`` also enables the folder ``gptme-tts``)
+- If ``plugins.paths`` points directly at a ``src/``-layout project, list the package name (``gptme_warp_grep``), not the directory name (``gptme-warpgrep``)
 - Remove ``enabled`` list to load all discovered plugins
 
 **Entry-point plugin not found:**

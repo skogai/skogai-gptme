@@ -2,84 +2,88 @@
 <!DOCTYPE html>
 
 
-<html lang="en" data-content_root="./" >
+<html lang="en" data-content_root="./" data-theme="auto">
 
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta property="og:title" content="Hooks" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://gptme.org/docs/hooks.html" />
+<meta property="og:site_name" content="gptme" />
+<meta property="og:description" content="The hook system allows tools and plugins to register callbacks that execute at various points in gptme’s lifecycle. This enables powerful extensions like automatic linting, memory management, pre-c..." />
+<meta property="og:image" content="https://gptme.org/media/logo.png" />
+<meta property="og:image:alt" content="gptme logo" />
+<meta name="description" content="The hook system allows tools and plugins to register callbacks that execute at various points in gptme’s lifecycle. This enables powerful extensions like automatic linting, memory management, pre-c..." />
 
     <title>Hooks &#8212; gptme</title>
+
   
   
   
   <script data-cfasync="false">
-    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
-    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "auto";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "auto";
   </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="_static/styles/theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/bootstrap.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/pydata-sphinx-theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-
-  
-  <link href="_static/vendor/fontawesome/6.5.2/css/all.min.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-  <link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-solid-900.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-brands-400.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-regular-400.woff2" />
+  <link href="_static/styles/theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
-    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=eba8b062" />
+    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=4418a689" />
     <link rel="stylesheet" type="text/css" href="_static/asciinema-player_3.12.1.css" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=3a28e17f" />
+    <link rel="stylesheet" type="text/css" href="_static/tokens.css?v=c7a7eccf" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=4d08ded9" />
   
+  <!-- So that users can add custom icons -->
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b" />
-<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b" />
-  <script src="_static/vendor/fontawesome/6.5.2/js/all.min.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9" />
 
     <script src="_static/documentation_options.js?v=9eb32ce0"></script>
     <script src="_static/doctools.js?v=9bcbadda"></script>
     <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/asciinema-player_3.12.1.js"></script>
-    <script src="_static/scripts/sphinx-book-theme.js?v=887ef09a"></script>
+    <script src="_static/scripts/sphinx-book-theme.js?v=fab101a9"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'hooks';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <script data-cf-beacon="{&quot;token&quot;: &quot;eda0bf4f83cc4d48817a028cdede9a51&quot;}" defer="defer" src="https://static.cloudflareinsights.com/beacon.min.js"></script>
     <link rel="canonical" href="https://gptme.org/docs/hooks.html" />
-    <link rel="icon" href="_static/logo.png"/>
+    <link rel="icon" href="_static/icon.svg"/>
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
-    <link rel="next" title="MCP" href="mcp.html" />
+    <link rel="next" title="Command Guards" href="guards.html" />
     <link rel="prev" title="Custom Tools" href="custom_tool.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
   </head>
-  
-  
-  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
-
+  <body data-default-mode="auto">
   
   
   <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
   
   <div id="pst-scroll-pixel-helper"></div>
   
   <button type="button" class="btn rounded-pill" id="pst-back-to-top">
     <i class="fa-solid fa-arrow-up"></i>Back to top</button>
-
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-primary-sidebar-checkbox"/>
-  <label class="overlay overlay-primary" for="pst-primary-sidebar-checkbox"></label>
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-secondary-sidebar-checkbox"/>
-  <label class="overlay overlay-secondary" for="pst-secondary-sidebar-checkbox"></label>
   
-  <div class="search-button__wrapper">
-    <div class="search-button__overlay"></div>
-    <div class="search-button__search-container">
+  
+  <dialog id="pst-search-dialog">
+    
 <form class="bd-search d-flex align-items-center"
       action="search.html"
       method="get">
@@ -87,7 +91,6 @@
   <input type="search"
          class="form-control"
          name="q"
-         id="search-input"
          placeholder="Search..."
          aria-label="Search..."
          autocomplete="off"
@@ -95,15 +98,15 @@
          autocapitalize="off"
          spellcheck="false"/>
   <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
-</form></div>
-  </div>
+</form>
+  </dialog>
 
   <div class="pst-async-banner-revealer d-none">
   <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
 </div>
 
   
-    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
     </header>
   
 
@@ -112,7 +115,8 @@
       
       
       
-      <div class="bd-sidebar-primary bd-sidebar">
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
         
 
   
@@ -141,22 +145,34 @@
       
     
     
-    <img src="_static/logo.png" class="logo__image only-light" alt="gptme - Home"/>
-    <script>document.write(`<img src="_static/logo.png" class="logo__image only-dark" alt="gptme - Home"/>`);</script>
+    <img src="_static/icon.svg" class="logo__image only-light" alt=""/>
+    <img src="_static/icon.svg" class="logo__image only-dark pst-js-only" alt=""/>
   
+  
+    <p class="title logo__title">gptme</p>
   
 </a></div>
+        <div class="sidebar-primary-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://gptme.org/" title="gptme.org" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-solid fa-house fa-lg" aria-hidden="true"></i><span class="visually-hidden">gptme.org</span></a>
+        </li>
+</ul></div>
         <div class="sidebar-primary-item">
 
- <script>
- document.write(`
-   <button class="btn search-button-field search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="fa-solid fa-magnifying-glass"></i>
-    <span class="search-button__default-text">Search</span>
-    <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
-   </button>
- `);
- </script></div>
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button></div>
         <div class="sidebar-primary-item"><nav class="bd-links bd-docs-nav" aria-label="Main">
     <div class="bd-toc-item navbar-nav active">
         <p aria-level="2" class="caption" role="heading"><span class="caption-text">Introduction</span></p>
@@ -201,6 +217,8 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/patch.html">Patch</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/morph.html">Morph</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/hashline-edit.html">Hashline Edit</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/patch-many.html">Patch many</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/convert.html">Convert</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/python.html">Python</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/shell.html">Shell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/gh.html">GitHub (gh)</a></li>
@@ -215,19 +233,26 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/choice.html">Choice</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/elicit.html">Elicit</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/form.html">Form</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/feedback.html">Feedback</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/tmux.html">Tmux</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/subagent.html">Subagent</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/jobs.html">Jobs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/complete.html">Complete</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/restart.html">Restart</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/vent.html">Vent</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/request-tool-change.html">Request Tool Change</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/watch.html">Watch</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/progress.html">Progress</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/clarify.html">Clarify</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/lessons.html">Lessons</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/todo.html">Todo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/memory.html">Memory</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/mcp.html">MCP</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Commands</a></li>
 <li class="toctree-l1"><a class="reference internal" href="automation.html">Automation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="docker.html">Docker</a></li>
 <li class="toctree-l1"><a class="reference internal" href="security.html">Security</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Interfaces</span></p>
@@ -236,7 +261,7 @@
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme.html">gptme</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-server.html">gptme-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-tui.html">gptme-tui</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">gptme-util</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">Recovering chat message content</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/agents.html">Agent Commands</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-mcp-server.html">gptme-mcp-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/setup.html">Setup and Diagnostics</a></li>
@@ -280,6 +305,7 @@
 <li class="toctree-l1"><a class="reference internal" href="plugins.html">Plugin System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="custom_tool.html">Custom Tools</a></li>
 <li class="toctree-l1 current active"><a class="current reference internal" href="#">Hooks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="guards.html">Command Guards</a></li>
 <li class="toctree-l1"><a class="reference internal" href="mcp.html">MCP</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
@@ -301,6 +327,7 @@
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="context-compression.html">Context Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="transport-recovery.html">Transport recovery boundaries</a></li>
 <li class="toctree-l1"><a class="reference internal" href="evals.html">Evals</a></li>
 <li class="toctree-l1"><a class="reference internal" href="finetuning.html">Finetuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="glossary.html">Glossary</a></li>
@@ -309,17 +336,26 @@
 <li class="toctree-l2"><a class="reference internal" href="design/elicitation.html">Generalized Elicitation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/ptc-tool-interface.html">Programmatic Tool Calling (PTC)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/transcript-persistence.html">Transcript Persistence</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/file-backed-output.html">File-Backed Tool Output (proposed)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/conversation-workers.html">Conversation Workers and Wake Delivery (research)</a></li>
 </ul>
 </details></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="philosophy.html">Philosophy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="alternatives.html">Alternatives</a></li>
 <li class="toctree-l1"><a class="reference internal" href="projects.html">Projects</a></li>
 <li class="toctree-l1"><a class="reference internal" href="arewetiny.html">Are we tiny?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="misc/acronyms.html">What does “gptme” stand for?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="timeline.html">Timeline</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="changelog.html">Changelog</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.39.0.html">v0.39.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.38.0.html">v0.38.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.37.0.html">v0.37.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.36.0.html">v0.36.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.1.html">v0.35.1</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.0.html">v0.35.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.34.0.html">v0.34.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.33.0.html">v0.33.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.32.1.html">v0.32.1</a></li>
@@ -392,9 +428,14 @@
   
   
   <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
   </div>
-  
-  <div id="rtd-footer-container"></div>
 
 
       </div>
@@ -455,7 +496,7 @@
       
       
       
-      <li><a href="https://github.com/gptme/gptme/edit/main/docs/hooks.rst" target="_blank"
+      <li><a href="https://github.com/gptme/gptme/edit/master/docs/hooks.rst" target="_blank"
    class="btn btn-sm btn-source-edit-button dropdown-item"
    title="Suggest edit"
    data-bs-placement="left" data-bs-toggle="tooltip"
@@ -524,7 +565,7 @@
 
 
 <button onclick="toggleFullScreen()"
-  class="btn btn-sm btn-fullscreen-button"
+  class="btn btn-sm btn-fullscreen-button pst-navbar-icon"
   title="Fullscreen mode"
   data-bs-placement="bottom" data-bs-toggle="tooltip"
 >
@@ -538,25 +579,24 @@
 
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button" title="light/dark" aria-label="light/dark" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light"></i>
-    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark"></i>
-    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"></i>
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
   </button>
-`);
-</script>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div>
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm pst-navbar-icon search-button search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button class="btn btn-sm pst-navbar-icon search-button search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <i class="fa-solid fa-magnifying-glass fa-lg"></i>
-  </button>
-`);
-</script>
-<button class="sidebar-toggle secondary-toggle btn btn-sm" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
+</button>
+<button class="sidebar-toggle secondary-toggle btn btn-sm pst-navbar-icon" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <span class="fa-solid fa-list"></span>
 </button>
 </div></div>
@@ -578,29 +618,35 @@ document.write(`
                 <h2> Contents </h2>
             </div>
             <nav aria-label="Page">
-                <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#hook-types">Hook Types</a><ul class="visible nav section-nav flex-column">
+                <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#hook-types">Hook Types</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#turn-and-step-lifecycle-hooks">Turn And Step Lifecycle Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tool-lifecycle-hooks">Tool Lifecycle Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#file-operation-hooks">File Operation Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#session-lifecycle-hooks">Session Lifecycle Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#generation-hooks">Generation Hooks</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#migrating-deprecated-hooks">Migrating deprecated hooks</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#usage">Usage</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#usage">Usage</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#registering-hooks-from-tools">Registering Hooks from Tools</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#registering-hooks-programmatically">Registering Hooks Programmatically</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#hook-function-signatures">Hook Function Signatures</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#confirmation-hooks-and-deny-decisions">Confirmation Hooks and Deny Decisions</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#the-pre-execution-deny-seam">The Pre-Execution Deny Seam</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#built-in-credential-output-policy">Built-in Credential-Output Policy</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#secret-paths-reached-indirectly">Secret paths reached indirectly</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#managing-hooks">Managing Hooks</a><ul class="visible nav section-nav flex-column">
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#managing-hooks">Managing Hooks</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#query-hooks">Query Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#enable-disable-hooks">Enable/Disable Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#unregister-hooks">Unregister Hooks</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#examples">Examples</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#examples">Examples</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pre-commit-hook">Pre-commit Hook</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#memory-context-hook">Memory/Context Hook</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#linting-hook">Linting Hook</a></li>
@@ -610,14 +656,14 @@ document.write(`
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#best-practices">Best Practices</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#thread-safety">Thread Safety</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#migration-guide">Migration Guide</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#migration-guide">Migration Guide</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#converting-existing-features-to-hooks">Converting Existing Features to Hooks</a><ul class="nav section-nav flex-column">
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#example-converting-pre-commit-checks-to-a-hook">Example: Converting pre-commit checks to a hook</a></li>
 </ul>
 </li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#module-gptme.hooks">API Reference</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#module-gptme.hooks">API Reference</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme.hooks.init_hooks"><code class="docutils literal notranslate"><span class="pre">init_hooks()</span></code></a></li>
 </ul>
 </li>
@@ -648,9 +694,18 @@ document.write(`
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">TURN_PRE</span></code>: Once per submitted user prompt, before the turn starts</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">STEP_PRE</span></code>: Before each generation/tool-execution step within a turn</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">STEP_POST</span></code>: After each step completes</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">STEP_POST</span></code>: After a completed step, with <code class="docutils literal notranslate"><span class="pre">manager</span></code> containing the reply
+and any tool results. Yielded messages are appended before the next step.
+A tool-free reply fires immediately. For automatic or manual tool batches
+the server fires once when the continuation is reserved, including a final
+skip, never while approvals are outstanding. A queued continuation fires
+when dispatched. A tool error returned as a result counts as resolved.
+Aborted generation, interruptions, CLI declines that stop the turn and
+exceptions that prevent completion do not fire this hook.
+Keep <code class="docutils literal notranslate"><span class="pre">STEP_POST</span></code> hooks fast. When a user skips the final tool, the server
+runs these hooks on the request thread before returning the confirmation.
+A stop here also runs <code class="docutils literal notranslate"><span class="pre">TURN_POST</span></code> on that thread, outside the conversation lock.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">TURN_POST</span></code>: After the whole turn completes</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">MESSAGE_TRANSFORM</span></code>: Rewrite assistant message content before persistence/display</p></li>
 </ul>
 <p><code class="docutils literal notranslate"><span class="pre">TURN_PRE</span></code> is the clean “user prompt submitted” surface. <code class="docutils literal notranslate"><span class="pre">STEP_PRE</span></code> may run
 multiple times inside one turn if the assistant keeps calling tools.</p>
@@ -658,21 +713,51 @@ multiple times inside one turn if the assistant keeps calling tools.</p>
 <section id="tool-lifecycle-hooks">
 <h3>Tool Lifecycle Hooks<a class="headerlink" href="#tool-lifecycle-hooks" title="Link to this heading">#</a></h3>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_PRE</span></code>: Before executing any tool</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_POST</span></code>: After executing any tool</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">TOOL_TRANSFORM</span></code>: Transform tool execution</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_PRE</span></code>: Before executing any tool; a hook can deny the call
+(see <a class="reference internal" href="#pre-execution-deny-seam"><span class="std std-ref">The Pre-Execution Deny Seam</span></a>)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_POST</span></code>: After a tool call returns normally. It does not run
+for a call that was denied at <code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_PRE</span></code>, that raised, or that was
+interrupted, so a <code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_PRE</span></code> is not always followed by a
+<code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_POST</span></code>. Hooks that pair the two (timers, cwd snapshots) must
+tolerate an unmatched pre</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">TOOL_CONFIRM</span></code>: Blocking confirmation/deny decision before execution
 (see <a class="reference internal" href="#confirmation-hooks-and-deny-decisions"><span class="std std-ref">Confirmation Hooks and Deny Decisions</span></a>)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TURN_BLOCKED</span></code>: Observation event fired just <em>before</em> the agent blocks on
+human input (a tool confirmation or an elicitation). Hooks must not answer
+the prompt; use it to raise attention out of band, e.g. a phone notification.
+Emission always runs in a background thread, so a slow sink never delays the
+prompt. The elicitation event’s <code class="docutils literal notranslate"><span class="pre">summary</span></code> is the model-written
+<code class="docutils literal notranslate"><span class="pre">request.prompt</span></code> and is forwarded to sinks as-is.</p></li>
 </ul>
 </section>
 <section id="file-operation-hooks">
 <h3>File Operation Hooks<a class="headerlink" href="#file-operation-hooks" title="Link to this heading">#</a></h3>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">FILE_SAVE_PRE</span></code>: Before saving a file</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">FILE_SAVE_POST</span></code>: After saving a file</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">FILE_PATCH_PRE</span></code>: Before patching a file</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">FILE_PATCH_POST</span></code>: After patching a file</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">FILE_SAVE_PRE</span></code>: Before saving or appending to a file</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">FILE_SAVE_POST</span></code>: After successfully saving or appending to a file</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">FILE_PATCH_PRE</span></code>: Before <code class="docutils literal notranslate"><span class="pre">patch</span></code> or <code class="docutils literal notranslate"><span class="pre">patch_many</span></code> writes a file</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">FILE_PATCH_POST</span></code>: After <code class="docutils literal notranslate"><span class="pre">patch</span></code> or <code class="docutils literal notranslate"><span class="pre">patch_many</span></code> wrote a file</p></li>
 </ul>
+<p>For <code class="docutils literal notranslate"><span class="pre">save</span></code> and <code class="docutils literal notranslate"><span class="pre">append</span></code>, PRE receives the requested <code class="docutils literal notranslate"><span class="pre">content</span></code> before
+newline normalization. POST receives the content passed to the text writer,
+before platform/file newline translation. For <code class="docutils literal notranslate"><span class="pre">append</span></code> this is <strong>only the
+appended chunk</strong>, including any inserted leading separator and final newline,
+not the resulting full file. Read <code class="docutils literal notranslate"><span class="pre">path</span></code> to inspect the full file after a write.
+Both events receive the resolved absolute <code class="docutils literal notranslate"><span class="pre">path</span></code>; POST also receives <code class="docutils literal notranslate"><span class="pre">created</span></code>.
+For append, <code class="docutils literal notranslate"><span class="pre">created</span></code> records whether the destination was absent before its
+creation prompts and hooks. Hook messages are propagated to the conversation.</p>
+<p>Append dispatches PRE after confirmation but before creating or writing the
+file, and POST only after a successful write and close. Refused or failed writes
+do not emit POST. These are notification hooks, not a veto, rollback, or
+transaction API; hook failures retain the registry’s normal error handling.</p>
+<p>The patch hooks take the same arguments as the save hooks, so one function can
+be registered for both. <code class="docutils literal notranslate"><span class="pre">content</span></code> is the full patched file text (LF line
+endings), and POST always receives <code class="docutils literal notranslate"><span class="pre">created=False</span></code>. <code class="docutils literal notranslate"><span class="pre">patch_many</span></code> fires PRE
+for every file once the whole batch has resolved and before anything is written,
+then POST for every file after the batch is published. Patches rejected during
+validation or aborted before PRE dispatch fire neither hook. A staging or write
+failure after PRE dispatch may emit PRE, but never POST; PRE is not proof that a
+write succeeded. This also applies when <code class="docutils literal notranslate"><span class="pre">patch_many</span></code> rolls back publication.</p>
 </section>
 <section id="session-lifecycle-hooks">
 <h3>Session Lifecycle Hooks<a class="headerlink" href="#session-lifecycle-hooks" title="Link to this heading">#</a></h3>
@@ -681,19 +766,40 @@ multiple times inside one turn if the assistant keeps calling tools.</p>
 <li><p><code class="docutils literal notranslate"><span class="pre">SESSION_END</span></code>: At session end</p></li>
 </ul>
 <p>Global and project configuration can attach bounded shell commands to these two
-lifecycle events through <code class="docutils literal notranslate"><span class="pre">[[hooks.scripts]]</span></code>. The lists are additive and run
+lifecycle events, and to the <code class="docutils literal notranslate"><span class="pre">TURN_BLOCKED</span></code> observation event (<code class="docutils literal notranslate"><span class="pre">event</span> <span class="pre">=</span>
+<span class="pre">&quot;turn.blocked&quot;</span></code>), through <code class="docutils literal notranslate"><span class="pre">[[hooks.scripts]]</span></code>. The lists are additive and run
 in descending <code class="docutils literal notranslate"><span class="pre">priority</span></code> order; global hooks win equal-priority ties, then
 declaration order is preserved. See <a class="reference internal" href="config.html#global-config"><span class="std std-ref">Global config</span></a> and
 <a class="reference internal" href="config.html#project-config"><span class="std std-ref">Project config</span></a>. Other hook types carry structured inputs or control-flow
 semantics and are not exposed through the shell adapter.</p>
+<p><code class="docutils literal notranslate"><span class="pre">turn.blocked</span></code> script hooks receive the event payload as environment
+variables: <code class="docutils literal notranslate"><span class="pre">GPTME_TURN_BLOCKED_KIND</span></code> (<code class="docutils literal notranslate"><span class="pre">confirmation</span></code> or <code class="docutils literal notranslate"><span class="pre">elicitation</span></code>),
+<code class="docutils literal notranslate"><span class="pre">GPTME_TURN_BLOCKED_SUMMARY</span></code>, and <code class="docutils literal notranslate"><span class="pre">GPTME_TURN_BLOCKED_TOOL</span></code> when a tool is
+involved. Unlike session hooks they have no <code class="docutils literal notranslate"><span class="pre">GPTME_LOGDIR</span></code> or <code class="docutils literal notranslate"><span class="pre">GPTME_MODEL</span></code>,
+because the observation event does not carry a log directory. They run
+asynchronously, so a slow notification never delays the human prompt. The
+exported summary is truncated to 4096 characters and NUL bytes are removed, so
+an oversized or malformed prompt cannot stop the command from starting. The hook
+must not answer the prompt — it is a notification seam, not a decision.</p>
 </section>
 <section id="generation-hooks">
 <h3>Generation Hooks<a class="headerlink" href="#generation-hooks" title="Link to this heading">#</a></h3>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">GENERATION_PRE</span></code>: Before generating response</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">GENERATION_POST</span></code>: After generating response</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">GENERATION_INTERRUPT</span></code>: Interrupt generation</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">GENERATION_CHUNK</span></code>: On each streamed response line</p></li>
 </ul>
+</section>
+<section id="migrating-deprecated-hooks">
+<span id="unfired-hook-types"></span><h3>Migrating deprecated hooks<a class="headerlink" href="#migrating-deprecated-hooks" title="Link to this heading">#</a></h3>
+<p>Remove references to <code class="docutils literal notranslate"><span class="pre">HookType.MESSAGE_TRANSFORM</span></code>, <code class="docutils literal notranslate"><span class="pre">HookType.TOOL_TRANSFORM</span></code>
+and <code class="docutils literal notranslate"><span class="pre">HookType.GENERATION_INTERRUPT</span></code> from plugins. These members were removed
+after deprecation because they never fired. Direct attribute access now raises
+<code class="docutils literal notranslate"><span class="pre">AttributeError</span></code>. Direct and tool-based registrations with their string values
+log a warning and skip the obsolete hook, leaving other registrations intact.</p>
+<p>Use <code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_PRE</span></code> to inspect or deny a tool call. There is no direct
+replacement for message transformation or generation interruption.
+The compatibility export <code class="docutils literal notranslate"><span class="pre">gptme.hooks.UNFIRED_HOOK_TYPES</span></code> is now empty.</p>
 </section>
 </section>
 <section id="usage">
@@ -706,17 +812,17 @@ semantics and are not exposed through the shell adapter.</p>
 <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.message</span><span class="w"> </span><span class="kn">import</span> <span class="n">Message</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">on_file_save</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="n">content</span><span class="p">,</span> <span class="n">created</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Hook function called after a file is saved.&quot;&quot;&quot;</span>
-    <span class="k">if</span> <span class="n">path</span><span class="o">.</span><span class="n">suffix</span> <span class="o">==</span> <span class="s2">&quot;.py&quot;</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Hook function called after a file is saved."""</span>
+    <span class="k">if</span> <span class="n">path</span><span class="o">.</span><span class="n">suffix</span> <span class="o">==</span> <span class="s2">".py"</span><span class="p">:</span>
         <span class="c1"># Run linting on Python files</span>
-        <span class="k">return</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="sa">f</span><span class="s2">&quot;Linted </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"Linted </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
     <span class="k">return</span> <span class="kc">None</span>
 
 <span class="n">tool</span> <span class="o">=</span> <span class="n">ToolSpec</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;linter&quot;</span><span class="p">,</span>
-    <span class="n">desc</span><span class="o">=</span><span class="s2">&quot;Automatic linting tool&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"linter"</span><span class="p">,</span>
+    <span class="n">desc</span><span class="o">=</span><span class="s2">"Automatic linting tool"</span><span class="p">,</span>
     <span class="n">hooks</span><span class="o">=</span><span class="p">{</span>
-         <span class="s2">&quot;file_save&quot;</span><span class="p">:</span> <span class="p">(</span>
+         <span class="s2">"file_save"</span><span class="p">:</span> <span class="p">(</span>
             <span class="n">HookType</span><span class="o">.</span><span class="n">FILE_SAVE_POST</span><span class="o">.</span><span class="n">value</span><span class="p">,</span>  <span class="c1"># Hook type</span>
             <span class="n">on_file_save</span><span class="p">,</span>                    <span class="c1"># Hook function</span>
             <span class="mi">10</span>                               <span class="c1"># Priority (higher = runs first)</span>
@@ -730,15 +836,15 @@ semantics and are not exposed through the shell adapter.</p>
 <h3>Registering Hooks Programmatically<a class="headerlink" href="#registering-hooks-programmatically" title="Link to this heading">#</a></h3>
 <p>You can also register hooks directly:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks</span><span class="w"> </span><span class="kn">import</span> <span class="n">register_hook</span><span class="p">,</span> <span class="n">HookType</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks.confirm</span><span class="w"> </span><span class="kn">import</span> <span class="n">ConfirmationResult</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">gptme.message</span><span class="w"> </span><span class="kn">import</span> <span class="n">Message</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">my_hook_function</span><span class="p">(</span><span class="n">manager</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Custom hook function.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""Custom hook function."""</span>
     <span class="c1"># Do something</span>
-    <span class="k">return</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="s2">&quot;Hook executed!&quot;</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="s2">"Hook executed!"</span><span class="p">)</span>
 
 <span class="n">register_hook</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;my_custom_hook&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"my_custom_hook"</span><span class="p">,</span>
     <span class="n">hook_type</span><span class="o">=</span><span class="n">HookType</span><span class="o">.</span><span class="n">TURN_PRE</span><span class="p">,</span>
     <span class="n">func</span><span class="o">=</span><span class="n">my_hook_function</span><span class="p">,</span>
     <span class="n">priority</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
@@ -754,8 +860,8 @@ semantics and are not exposed through the shell adapter.</p>
 <span class="k">def</span><span class="w"> </span><span class="nf">turn_hook</span><span class="p">(</span><span class="n">manager</span><span class="p">):</span>
     <span class="k">pass</span>
 
-<span class="c1"># Tool hooks</span>
-<span class="k">def</span><span class="w"> </span><span class="nf">tool_hook</span><span class="p">(</span><span class="n">log</span><span class="p">,</span> <span class="n">workspace</span><span class="p">,</span> <span class="n">tool_use</span><span class="p">):</span>
+<span class="c1"># Tool hooks (data.tool_use, data.workspace, data.log)</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">tool_hook</span><span class="p">(</span><span class="n">data</span><span class="p">):</span>
     <span class="k">pass</span>
 
 <span class="c1"># File hooks</span>
@@ -766,10 +872,10 @@ semantics and are not exposed through the shell adapter.</p>
 <span class="k">def</span><span class="w"> </span><span class="nf">session_hook</span><span class="p">(</span><span class="n">logdir</span><span class="p">,</span> <span class="n">workspace</span><span class="p">,</span> <span class="n">initial_msgs</span><span class="p">):</span>
     <span class="k">pass</span>
 
-<span class="c1"># Confirmation hooks (see &quot;Confirmation Hooks and Deny Decisions&quot; below)</span>
+<span class="c1"># Confirmation hooks (see "Confirmation Hooks and Deny Decisions" below)</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">confirm_hook</span><span class="p">(</span><span class="n">tool_use</span><span class="p">,</span> <span class="n">preview</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">workspace</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
     <span class="k">if</span> <span class="n">is_dangerous</span><span class="p">(</span><span class="n">tool_use</span><span class="p">):</span>
-        <span class="k">return</span> <span class="n">ConfirmationResult</span><span class="o">.</span><span class="n">skip</span><span class="p">(</span><span class="s2">&quot;Blocked: destructive path&quot;</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">ConfirmationResult</span><span class="o">.</span><span class="n">skip</span><span class="p">(</span><span class="s2">"Blocked: destructive path"</span><span class="p">)</span>
     <span class="k">return</span> <span class="kc">None</span>  <span class="c1"># fall through to the next confirmation hook</span>
 </pre></div>
 </div>
@@ -791,14 +897,14 @@ runs before a tool executes and can <strong>deny</strong> execution outright.</p
 <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks.confirm</span><span class="w"> </span><span class="kn">import</span> <span class="n">ConfirmationResult</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">block_secret_reads</span><span class="p">(</span><span class="n">tool_use</span><span class="p">,</span> <span class="n">preview</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">workspace</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Deny any shell command that reads private keys.&quot;&quot;&quot;</span>
-    <span class="k">if</span> <span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span> <span class="o">==</span> <span class="s2">&quot;shell&quot;</span> <span class="ow">and</span> <span class="s2">&quot;id_rsa&quot;</span> <span class="ow">in</span> <span class="p">(</span><span class="n">tool_use</span><span class="o">.</span><span class="n">content</span> <span class="ow">or</span> <span class="s2">&quot;&quot;</span><span class="p">):</span>
-        <span class="k">return</span> <span class="n">ConfirmationResult</span><span class="o">.</span><span class="n">skip</span><span class="p">(</span><span class="s2">&quot;Blocked: secret file access&quot;</span><span class="p">)</span>
+<span class="w">    </span><span class="sd">"""Deny any shell command that reads private keys."""</span>
+    <span class="k">if</span> <span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span> <span class="o">==</span> <span class="s2">"shell"</span> <span class="ow">and</span> <span class="s2">"id_rsa"</span> <span class="ow">in</span> <span class="p">(</span><span class="n">tool_use</span><span class="o">.</span><span class="n">content</span> <span class="ow">or</span> <span class="s2">""</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">ConfirmationResult</span><span class="o">.</span><span class="n">skip</span><span class="p">(</span><span class="s2">"Blocked: secret file access"</span><span class="p">)</span>
     <span class="k">return</span> <span class="kc">None</span>  <span class="c1"># not our decision — fall through</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">register</span><span class="p">():</span>
     <span class="n">register_hook</span><span class="p">(</span>
-        <span class="s2">&quot;guardrail.secrets&quot;</span><span class="p">,</span>
+        <span class="s2">"guardrail.secrets"</span><span class="p">,</span>
         <span class="n">HookType</span><span class="o">.</span><span class="n">TOOL_CONFIRM</span><span class="p">,</span>
         <span class="n">block_secret_reads</span><span class="p">,</span>
         <span class="n">priority</span><span class="o">=</span><span class="mi">1000</span><span class="p">,</span>  <span class="c1"># must exceed every built-in confirmation hook</span>
@@ -819,7 +925,12 @@ execution is auto-confirmed (autonomous mode).</p>
 <p>A guardrail must out-rank <strong>every</strong> built-in confirmation hook, or it can be
 pre-empted before it ever runs. The built-ins register at:</p>
 <ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">guardrails</span></code> — priority <strong>200</strong></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">watch.sleep_poll_guard</span></code> — priority <strong>150</strong> (watch tool)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">server_confirm</span></code> — priority <strong>100</strong></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">tui_confirm</span></code> — priority <strong>100</strong> (TUI)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">shell.allowlist</span></code> — priority <strong>10</strong> (auto-confirms allowlisted commands)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">watch.allowlist</span></code> — priority <strong>10</strong></p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">cli_confirm</span></code> — priority <strong>0</strong></p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">auto_confirm</span></code> — priority <strong>0</strong></p></li>
 </ul>
@@ -828,8 +939,9 @@ by name in <em>reverse</em> alphabetical order — not by registration order. A
 guardrail named <code class="docutils literal notranslate"><span class="pre">guardrail.secrets</span></code> registered at priority <code class="docutils literal notranslate"><span class="pre">100</span></code> therefore
 loses to <code class="docutils literal notranslate"><span class="pre">server_confirm</span></code> (<code class="docutils literal notranslate"><span class="pre">&quot;s&quot;</span> <span class="pre">&gt;</span> <span class="pre">&quot;g&quot;</span></code>), which returns a non-<code class="docutils literal notranslate"><span class="pre">None</span></code>
 result and prevents the guardrail from running at all. Pick a priority
-strictly greater than 100 (the example uses <code class="docutils literal notranslate"><span class="pre">1000</span></code>) rather than relying on
-the name tie-break.</p>
+strictly greater than the highest built-in you need to out-rank. The highest
+default is <code class="docutils literal notranslate"><span class="pre">guardrails</span></code> at 200; the secrets example uses <code class="docutils literal notranslate"><span class="pre">1000</span></code> and the
+opt-in HOL Guard example uses <code class="docutils literal notranslate"><span class="pre">250</span></code>. Do not rely on the name tie-break.</p>
 </div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
@@ -839,6 +951,200 @@ confirmation hooks (<code class="docutils literal notranslate"><span class="pre"
 execution in autonomous runs. This is what makes the hook usable as a real
 guardrail rather than a prompt.</p>
 </div>
+</section>
+<section id="the-pre-execution-deny-seam">
+<span id="pre-execution-deny-seam"></span><h3>The Pre-Execution Deny Seam<a class="headerlink" href="#the-pre-execution-deny-seam" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">TOOL_CONFIRM</span></code> owns <strong>user consent</strong>: it decides whether to ask, and its
+result <em>is</em> the user’s answer. A policy that only needs to say “no” should not
+register there — it would have to out-rank the interactive hooks, and answering
+<code class="docutils literal notranslate"><span class="pre">confirm()</span></code> would consume the decision the user should have made.</p>
+<p><code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_PRE</span></code> is the policy seam. It runs for <strong>every</strong> tool, before any
+confirmation, and a hook can deny the call by calling <code class="docutils literal notranslate"><span class="pre">data.deny(reason)</span></code>:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks</span><span class="w"> </span><span class="kn">import</span> <span class="n">HookType</span><span class="p">,</span> <span class="n">register_hook</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">gptme.tools.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_path</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">deny_writes_outside_workspace</span><span class="p">(</span><span class="n">data</span><span class="p">):</span>
+    <span class="n">tool_use</span> <span class="o">=</span> <span class="n">data</span><span class="o">.</span><span class="n">tool_use</span>
+    <span class="k">if</span> <span class="n">tool_use</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span> <span class="o">!=</span> <span class="s2">"save"</span> <span class="ow">or</span> <span class="n">data</span><span class="o">.</span><span class="n">workspace</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span>
+    <span class="n">path</span> <span class="o">=</span> <span class="n">get_path</span><span class="p">(</span><span class="n">tool_use</span><span class="o">.</span><span class="n">content</span><span class="p">,</span> <span class="n">tool_use</span><span class="o">.</span><span class="n">args</span><span class="p">,</span> <span class="n">tool_use</span><span class="o">.</span><span class="n">kwargs</span><span class="p">)</span><span class="o">.</span><span class="n">resolve</span><span class="p">()</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">path</span><span class="o">.</span><span class="n">is_relative_to</span><span class="p">(</span><span class="n">data</span><span class="o">.</span><span class="n">workspace</span><span class="o">.</span><span class="n">resolve</span><span class="p">()):</span>
+        <span class="n">data</span><span class="o">.</span><span class="n">deny</span><span class="p">(</span><span class="s2">"writes are confined to the workspace"</span><span class="p">)</span>
+    <span class="k">yield from</span> <span class="p">()</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">register</span><span class="p">():</span>
+    <span class="n">register_hook</span><span class="p">(</span><span class="s2">"policy.workspace"</span><span class="p">,</span> <span class="n">HookType</span><span class="o">.</span><span class="n">TOOL_EXECUTE_PRE</span><span class="p">,</span> <span class="n">deny_writes_outside_workspace</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>This example limits <code class="docutils literal notranslate"><span class="pre">save</span></code> only; it is not a filesystem sandbox. Paths are
+resolved from the current directory, just as the save tool resolves them, and
+existing symlinks are followed before checking containment. It does not prevent
+concurrent symlink changes or writes through other tools.</p>
+<p>A hook that needs a tool’s <em>structured</em> input should use the tool’s public
+accessor rather than re-parsing or importing underscore-private helpers.
+<code class="docutils literal notranslate"><span class="pre">gptme.tools.patch_many.get_patch_many_targets(tool_use)</span></code> returns the resolved
+<code class="docutils literal notranslate"><span class="pre">(path,</span> <span class="pre">patch)</span></code> pairs a <code class="docutils literal notranslate"><span class="pre">patch_many</span></code> call would write, whichever input shape
+it uses (<code class="docutils literal notranslate"><span class="pre">None</span></code> for other tools, <code class="docutils literal notranslate"><span class="pre">[]</span></code> for a call the tool will reject).
+Pass <code class="docutils literal notranslate"><span class="pre">resolve_symlinks=False</span></code> to inspect requested names too: a secret-path
+policy should check both the requested name and resolved destination, so a
+protected <code class="docutils literal notranslate"><span class="pre">.env</span></code> symlink cannot hide behind an ordinary target name.
+<code class="docutils literal notranslate"><span class="pre">gptme.tools.tmux.get_tmux_operations(tool_use)</span></code> does the same for <code class="docutils literal notranslate"><span class="pre">tmux</span></code>,
+returning <code class="docutils literal notranslate"><span class="pre">(verb,</span> <span class="pre">arguments)</span></code> pairs such as <code class="docutils literal notranslate"><span class="pre">(&quot;new-session&quot;,</span> <span class="pre">&quot;&lt;shell</span> <span class="pre">command&gt;&quot;)</span></code>.
+<code class="docutils literal notranslate"><span class="pre">get_tmux_key_text(keys)</span></code> decodes <code class="docutils literal notranslate"><span class="pre">send-keys</span></code> quoting and common submission
+and whitespace keys for literal-input checks. It is not terminal emulation:
+existing pane state and arbitrary control-key editing remain outside the policy.
+For example:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">gptme.tools.patch_many</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_patch_many_targets</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">deny_ssh_patches</span><span class="p">(</span><span class="n">data</span><span class="p">):</span>
+    <span class="k">for</span> <span class="n">path</span><span class="p">,</span> <span class="n">_patch</span> <span class="ow">in</span> <span class="n">get_patch_many_targets</span><span class="p">(</span><span class="n">data</span><span class="o">.</span><span class="n">tool_use</span><span class="p">)</span> <span class="ow">or</span> <span class="p">[]:</span>
+        <span class="k">if</span> <span class="s2">".ssh"</span> <span class="ow">in</span> <span class="n">path</span><span class="o">.</span><span class="n">parts</span><span class="p">:</span>
+            <span class="n">data</span><span class="o">.</span><span class="n">deny</span><span class="p">(</span><span class="s2">"patch_many may not write under .ssh"</span><span class="p">)</span>
+    <span class="k">yield from</span> <span class="p">()</span>
+</pre></div>
+</div>
+<p>A denied call does not execute, its <code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_POST</span></code> hooks do not run, and
+the reasons are returned to the model as the call’s result
+(<code class="docutils literal notranslate"><span class="pre">Tool</span> <span class="pre">execution</span> <span class="pre">denied:</span> <span class="pre">…</span></code>). Because the seam is central, it covers tools
+that never call <code class="docutils literal notranslate"><span class="pre">execute_with_confirmation()</span></code> — <code class="docutils literal notranslate"><span class="pre">read</span></code>, <code class="docutils literal notranslate"><span class="pre">gh</span></code>, <code class="docutils literal notranslate"><span class="pre">browser</span></code>
+and <code class="docutils literal notranslate"><span class="pre">convert</span></code> — with no per-tool wiring, and because it runs first, a denial
+never produces a prompt.</p>
+<p>Which seam to use:</p>
+<ul class="simple">
+<li><p><strong>Consent</strong> (ask the user, or auto-confirm on the user’s behalf) →
+<code class="docutils literal notranslate"><span class="pre">TOOL_CONFIRM</span></code>.</p></li>
+<li><p><strong>Policy</strong> (decide no, independently of the user) → <code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_PRE</span></code>.</p></li>
+</ul>
+<p>The built-in <code class="docutils literal notranslate"><span class="pre">guardrails</span></code> hook uses both: credential/destructive-command rules
+at <code class="docutils literal notranslate"><span class="pre">TOOL_CONFIRM</span></code> (priority 200), and the secret-path rule for <code class="docutils literal notranslate"><span class="pre">read</span></code> at
+<code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_PRE</span></code> (priority 200), since <code class="docutils literal notranslate"><span class="pre">read</span></code> never reaches confirmation.
+The same seam checks <code class="docutils literal notranslate"><span class="pre">patch_many</span></code> targets and the shell text that <code class="docutils literal notranslate"><span class="pre">tmux</span></code>
+<code class="docutils literal notranslate"><span class="pre">new-session</span></code> and <code class="docutils literal notranslate"><span class="pre">send-keys</span></code> hand to a shell through the accessors above.
+These policies also run at <code class="docutils literal notranslate"><span class="pre">TOOL_CONFIRM</span></code> for direct MCP execution, which
+bypasses the pre-execution seam. For <code class="docutils literal notranslate"><span class="pre">patch_many</span></code> reconfirmation, the policy
+inspects the edited multi-file preview rather than the original call’s targets.
+Both registrations share one hook name, so <code class="docutils literal notranslate"><span class="pre">HOOK_ALLOWLIST</span></code> and
+<code class="docutils literal notranslate"><span class="pre">disable_hook(&quot;guardrails&quot;)</span></code> apply to both.</p>
+<p>The <code class="docutils literal notranslate"><span class="pre">anomaly_watchdog</span></code> plugin enforces <code class="docutils literal notranslate"><span class="pre">GPTME_ANOMALY_WATCHDOG=block</span></code> at
+<code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_PRE</span></code> only (<code class="docutils literal notranslate"><span class="pre">anomaly_watchdog.tool_pre</span></code>, priority 150), so its
+scope-escape, write-storm and novel-host blocks reach every tool, including
+<code class="docutils literal notranslate"><span class="pre">browser</span></code> and <code class="docutils literal notranslate"><span class="pre">gh</span></code>. Its denials carry the <code class="docutils literal notranslate"><span class="pre">[policy-block]</span></code> marker, and the
+block budget counts them through the <code class="docutils literal notranslate"><span class="pre">Tool</span> <span class="pre">execution</span> <span class="pre">denied:</span></code> wrapper.</p>
+<p>The <code class="docutils literal notranslate"><span class="pre">unseen_overwrite</span></code> hook (priority 100) refuses the first <code class="docutils literal notranslate"><span class="pre">save</span></code> over an
+existing file that neither the user nor a tool result has mentioned, so that a
+scratch file cannot replace a file the model does not know about. A
+<code class="docutils literal notranslate"><span class="pre">save</span></code> in a later reply goes through. <code class="docutils literal notranslate"><span class="pre">disable_hook(&quot;unseen_overwrite&quot;)</span></code> turns it off.</p>
+</section>
+<section id="built-in-credential-output-policy">
+<span id="guardrails-hook"></span><h3>Built-in Credential-Output Policy<a class="headerlink" href="#built-in-credential-output-policy" title="Link to this heading">#</a></h3>
+<p>The same hooks also run the <a class="reference internal" href="guards.html"><span class="doc">command guards</span></a> (tmux server, gh quoting) on shell text.</p>
+<p>The built-in <code class="docutils literal notranslate"><span class="pre">guardrails</span></code> hooks (priority 200) also recognize obvious
+credential-output shell commands. Like its existing destructive-command and
+shell secret-path rules, it follows <code class="docutils literal notranslate"><span class="pre">GPTME_GUARDRAILS</span></code>: <code class="docutils literal notranslate"><span class="pre">shadow</span></code> (default)
+warns and allows, <code class="docutils literal notranslate"><span class="pre">enforce</span></code> skips execution, and <code class="docutils literal notranslate"><span class="pre">off</span></code> disables the hook.
+Merely installing this detector does <strong>not</strong> enable enforcement. The hook must also
+be registered and allowed by the runtime’s hook configuration.</p>
+<p>Covered literal syntax includes shell xtrace (<code class="docutils literal notranslate"><span class="pre">bash</span> <span class="pre">-eux</span></code>, <code class="docutils literal notranslate"><span class="pre">sh</span> <span class="pre">-x</span></code>,
+<code class="docutils literal notranslate"><span class="pre">set</span> <span class="pre">-x</span></code>, <code class="docutils literal notranslate"><span class="pre">set</span> <span class="pre">-o</span> <span class="pre">xtrace</span></code>, <code class="docutils literal notranslate"><span class="pre">BASH_XTRACEFD</span></code> assignments), environment dumps
+(<code class="docutils literal notranslate"><span class="pre">env</span></code>, <code class="docutils literal notranslate"><span class="pre">printenv</span></code>), variable-state dumps (bare <code class="docutils literal notranslate"><span class="pre">set</span></code>, <code class="docutils literal notranslate"><span class="pre">export</span></code>/<code class="docutils literal notranslate"><span class="pre">declare</span></code>/
+<code class="docutils literal notranslate"><span class="pre">typeset</span></code> and their <code class="docutils literal notranslate"><span class="pre">-p</span></code> forms), and sensitive variable expansions printed
+by <code class="docutils literal notranslate"><span class="pre">echo</span></code>/<code class="docutils literal notranslate"><span class="pre">printf</span></code>. Sensitive names have a KEY, TOKEN, SECRET, PASSWORD,
+PASSWD or CREDENTIAL(S) underscore-delimited component. Simple <code class="docutils literal notranslate"><span class="pre">env</span></code>,
+<code class="docutils literal notranslate"><span class="pre">command</span></code>, <code class="docutils literal notranslate"><span class="pre">exec</span></code> and option-free <code class="docutils literal notranslate"><span class="pre">sudo</span></code> wrappers, shell <code class="docutils literal notranslate"><span class="pre">-c</span></code> strings,
+command substitutions and shell-fed heredocs are inspected. Shell options
+are inspected only before the script/command argument, not script arguments.
+Refusal reasons and shadow-mode warnings contain a fixed description, never matched
+source text or variable values.</p>
+<p>GNU Parallel invocations require an explicit <code class="docutils literal notranslate"><span class="pre">--plain</span></code> option, for example
+<code class="docutils literal notranslate"><span class="pre">parallel</span> <span class="pre">--plain</span> <span class="pre">-j4</span> <span class="pre">gzip</span> <span class="pre">:::</span> <span class="pre">a</span> <span class="pre">b</span></code>. Without it, environment options and
+profile/config files can change how the command is read. Batching options
+(<code class="docutils literal notranslate"><span class="pre">-n</span></code>, <code class="docutils literal notranslate"><span class="pre">-N</span></code>, <code class="docutils literal notranslate"><span class="pre">-m</span></code>, <code class="docutils literal notranslate"><span class="pre">-X</span></code>, <code class="docutils literal notranslate"><span class="pre">-L</span></code>, <code class="docutils literal notranslate"><span class="pre">-l</span></code> and their long forms), column
+splitting (<code class="docutils literal notranslate"><span class="pre">-C</span></code>, <code class="docutils literal notranslate"><span class="pre">--colsep</span></code>) and multiple input sources are refused when the template runs its inputs as code
+or selects its executable from them. Ordinary data consumers such as <code class="docutils literal notranslate"><span class="pre">gzip</span></code>
+and <code class="docutils literal notranslate"><span class="pre">echo</span></code> remain supported with <code class="docutils literal notranslate"><span class="pre">--plain</span></code>. With column or transform
+replacements (<code class="docutils literal notranslate"><span class="pre">{2}</span></code>, <code class="docutils literal notranslate"><span class="pre">{.}</span></code>) or <code class="docutils literal notranslate"><span class="pre">--colsep</span></code>, a template naming a shell or
+other runner anywhere is refused, even as data. This policy does not inspect
+script files or turn GNU Parallel into a sandbox.</p>
+<p>Benign forms include <code class="docutils literal notranslate"><span class="pre">env</span> <span class="pre">NAME=value</span> <span class="pre">command</span></code>, <code class="docutils literal notranslate"><span class="pre">env</span> <span class="pre">-i</span> <span class="pre">...</span> <span class="pre">command</span></code>,
+<code class="docutils literal notranslate"><span class="pre">set</span> <span class="pre">+x</span></code>, name-only <code class="docutils literal notranslate"><span class="pre">compgen</span> <span class="pre">-e</span></code>, literal quoted documentation and heredoc
+data not used as shell code. <code class="docutils literal notranslate"><span class="pre">printenv</span> <span class="pre">NAME</span> <span class="pre">...</span></code> is allowed when every
+operand is a literal variable name that does not look secret (the same
+KEY/TOKEN/SECRET/PASSWORD/CREDENTIAL name rule as <code class="docutils literal notranslate"><span class="pre">echo</span> <span class="pre">&quot;$NAME&quot;</span></code>); bare
+<code class="docutils literal notranslate"><span class="pre">printenv</span></code> and dynamic operands stay blocked. <code class="docutils literal notranslate"><span class="pre">-0</span></code>/<code class="docutils literal notranslate"><span class="pre">--null</span></code> and the
+<code class="docutils literal notranslate"><span class="pre">--</span></code> option separator are supported; unknown options are denied rather than
+silently discarded. Prefer <code class="docutils literal notranslate"><span class="pre">printenv</span> <span class="pre">SESSION_LABEL</span></code> or <code class="docutils literal notranslate"><span class="pre">echo</span> <span class="pre">&quot;$SESSION_LABEL&quot;</span></code>
+to dumping the environment and filtering it. Variable length
+and literal presence diagnostics (<code class="docutils literal notranslate"><span class="pre">${#API_KEY}</span></code>, <code class="docutils literal notranslate"><span class="pre">${API_KEY:+configured}</span></code>)
+are allowed. Using a credential as a process argument is distinct from printing
+it; existing secret-path rules still apply independently. Variable-name matching
+is a heuristic, not a guarantee: names such as <code class="docutils literal notranslate"><span class="pre">DATABASE_URL</span></code> or <code class="docutils literal notranslate"><span class="pre">GH_PAT</span></code>
+can carry credentials without matching this rule. Only print values you know
+are diagnostic; use <code class="docutils literal notranslate"><span class="pre">compgen</span> <span class="pre">-e</span></code> when you need names alone.</p>
+<section id="secret-paths-reached-indirectly">
+<h4>Secret paths reached indirectly<a class="headerlink" href="#secret-paths-reached-indirectly" title="Link to this heading">#</a></h4>
+<p>The secret-path rule also inspects pathname globs in literal reader commands
+(<code class="docutils literal notranslate"><span class="pre">cat</span></code>, <code class="docutils literal notranslate"><span class="pre">head</span></code>, <code class="docutils literal notranslate"><span class="pre">tail</span></code>, <code class="docutils literal notranslate"><span class="pre">less</span></code>, <code class="docutils literal notranslate"><span class="pre">more</span></code>, <code class="docutils literal notranslate"><span class="pre">sed</span></code>, <code class="docutils literal notranslate"><span class="pre">awk</span></code> and grep variants).
+For example, <code class="docutils literal notranslate"><span class="pre">cat</span> <span class="pre">config/*</span></code> is flagged if it expands to a protected <code class="docutils literal notranslate"><span class="pre">.pem</span></code>
+file. Stdin file redirections on those readers are included
+(<code class="docutils literal notranslate"><span class="pre">cat</span> <span class="pre">&lt;</span> <span class="pre">config/*</span></code>); output redirections and non-stdin descriptors are not.
+Quoted and escaped wildcard characters remain literal, including <code class="docutils literal notranslate"><span class="pre">$</span></code> and
+<code class="docutils literal notranslate"><span class="pre">~</span></code> inside single quotes. Unquoted and double-quoted parameter and unquoted
+tilde expansion still apply before glob matching. Unquoted parameter values
+are split on default shell whitespace (space, tab and LF); quoted whitespace
+stays within the pathname. Custom <code class="docutils literal notranslate"><span class="pre">IFS</span></code> and shell-local assignments are not
+modeled. The same unquoted/double-quoted parameter expansion applies to grep
+search patterns (<code class="docutils literal notranslate"><span class="pre">grep</span> <span class="pre">-rF</span> <span class="pre">&quot;$NEEDLE&quot;</span></code>); single-quoted patterns stay literal.
+Unset or empty names expand to empty, so <code class="docutils literal notranslate"><span class="pre">grep</span> <span class="pre">-rF</span> <span class="pre">&quot;$UNSET&quot;</span> <span class="pre">.</span></code> is an empty
+fixed-string search. Unquoted empty names are removed as words. Unquoted
+pattern expansions also field-split, so <code class="docutils literal notranslate"><span class="pre">NEEDLE='TOKEN</span> <span class="pre">.'</span></code> makes
+<code class="docutils literal notranslate"><span class="pre">grep</span> <span class="pre">-rF</span> <span class="pre">$NEEDLE</span></code> search for <code class="docutils literal notranslate"><span class="pre">TOKEN</span></code> in <code class="docutils literal notranslate"><span class="pre">.</span></code>. GNU grep’s
+<code class="docutils literal notranslate"><span class="pre">-r</span></code>/<code class="docutils literal notranslate"><span class="pre">-R</span></code> and <code class="docutils literal notranslate"><span class="pre">--recursive</span></code> searches inspect protected files in the search
+root and its immediate child directories, including wildcard directory operands.
+Literal recursive roots retain shell quoting instead of expanding quoted <code class="docutils literal notranslate"><span class="pre">$</span></code>
+or <code class="docutils literal notranslate"><span class="pre">~</span></code> a second time. <code class="docutils literal notranslate"><span class="pre">-R</span></code>/<code class="docutils literal notranslate"><span class="pre">--dereference-recursive</span></code> follows file symlinks
+with protected names; <code class="docutils literal notranslate"><span class="pre">-r</span></code> skips discovered symlinks. Directory symlinks
+remain outside the bounded traversal for both modes.
+<code class="docutils literal notranslate"><span class="pre">--directories=recurse</span></code> has the same effect; a later <code class="docutils literal notranslate"><span class="pre">skip</span></code> or <code class="docutils literal notranslate"><span class="pre">read</span></code>
+disables it. Ordinary <code class="docutils literal notranslate"><span class="pre">rg</span></code> recursion is not added: hidden/ignore rules differ
+from grep.</p>
+<p>A simple grep pattern must match a non-comment assignment line in dotenv files
+(or any line in other protected file formats). This leaves searches such as
+<code class="docutils literal notranslate"><span class="pre">grep</span> <span class="pre">-rn</span> <span class="pre">'def</span> <span class="pre">foo'</span> <span class="pre">.</span></code> alone while detecting <code class="docutils literal notranslate"><span class="pre">grep</span> <span class="pre">-rn</span> <span class="pre">API_KEY</span> <span class="pre">.</span></code> when a
+matching assignment is in reach. Include/exclude filters, including
+<code class="docutils literal notranslate"><span class="pre">--exclude-from</span></code>, fixed strings, case-insensitive, word and whole-line matching
+are recognized. Ripgrep <code class="docutils literal notranslate"><span class="pre">--no-fixed-strings</span></code> last-wins against
+<code class="docutils literal notranslate"><span class="pre">-F</span></code>/<code class="docutils literal notranslate"><span class="pre">--fixed-strings</span></code> and restores regex matching. GNU grep <code class="docutils literal notranslate"><span class="pre">-z</span></code>/<code class="docutils literal notranslate"><span class="pre">--null-data</span></code> treats <code class="docutils literal notranslate"><span class="pre">.</span></code> as matching an embedded LF
+inside the NUL-delimited record; ripgrep <code class="docutils literal notranslate"><span class="pre">--null-data</span></code> does not.
+Ripgrep <code class="docutils literal notranslate"><span class="pre">--crlf</span></code>
+(last-wins against <code class="docutils literal notranslate"><span class="pre">--no-crlf</span></code>) treats a
+trailing carriage return as part of the line ending for whole-line matches;
+GNU grep stays LF-only. Ripgrep <code class="docutils literal notranslate"><span class="pre">-E</span></code>/<code class="docutils literal notranslate"><span class="pre">--encoding</span></code> and <code class="docutils literal notranslate"><span class="pre">-r</span></code>/<code class="docutils literal notranslate"><span class="pre">--replace</span></code>
+operands are consumed without replacing the search pattern; candidate decoding
+remains the default text decoding, not a simulation of every ripgrep encoding.
+Ripgrep <code class="docutils literal notranslate"><span class="pre">--passthru</span></code>/<code class="docutils literal notranslate"><span class="pre">--passthrough</span></code> prints matching and non-matching
+lines, so a reached protected file is flagged even when the pattern does not
+match. Context searches
+are conservative; quiet/count/filename-only searches do not add reach refusals.
+Complex regular expressions are conservatively flagged when a protected file
+is reached, rather than evaluated with an unbounded backtracking engine.</p>
+<p>Reach checking shares a 256-directory-entry budget across the command and reads
+at most 64 KiB of each candidate. It does not walk deep trees, follow directory
+symlinks during recursive discovery, track shell <code class="docutils literal notranslate"><span class="pre">cd</span></code> commands, execute scripts,
+or resolve innocuously named symlinks to their targets. Exhausted budgets and
+unreadable files can leave misses. The existing literal-path rule is unchanged,
+including its conservative treatment of explicitly named protected paths.
+Refusals and shadow-mode warnings report paths only, never candidate file contents.</p>
+<p>This is a bounded accidental-disclosure policy, <strong>not a shell sandbox</strong>.
+It does not resolve dynamic command names, arbitrary interpreters, sourced
+files, script contents, <code class="docutils literal notranslate"><span class="pre">eval</span></code>, all wrapper options or obfuscated expansions.
+Function definitions and unreachable branches are scanned conservatively.
+Pipelines following a dump are still blocked, even with an anchored non-secret
+name filter: a multiline value from another variable can contain a continuation
+line matching that filter. A downstream filter also does not prevent tracing or
+intermediate output from exposing a credential.
+Do not infer new-pattern false-positive rates from older shadow-mode logs; evaluate
+fresh exposure before enabling the entire hook in unattended sessions.</p>
+</section>
 </section>
 </section>
 <section id="managing-hooks">
@@ -860,10 +1166,10 @@ guardrail rather than a prompt.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks</span><span class="w"> </span><span class="kn">import</span> <span class="n">enable_hook</span><span class="p">,</span> <span class="n">disable_hook</span>
 
 <span class="c1"># Disable a hook</span>
-<span class="n">disable_hook</span><span class="p">(</span><span class="s2">&quot;linter.file_save&quot;</span><span class="p">)</span>
+<span class="n">disable_hook</span><span class="p">(</span><span class="s2">"linter.file_save"</span><span class="p">)</span>
 
 <span class="c1"># Re-enable it</span>
-<span class="n">enable_hook</span><span class="p">(</span><span class="s2">&quot;linter.file_save&quot;</span><span class="p">)</span>
+<span class="n">enable_hook</span><span class="p">(</span><span class="s2">"linter.file_save"</span><span class="p">)</span>
 </pre></div>
 </div>
 </section>
@@ -872,10 +1178,10 @@ guardrail rather than a prompt.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks</span><span class="w"> </span><span class="kn">import</span> <span class="n">unregister_hook</span><span class="p">,</span> <span class="n">HookType</span>
 
 <span class="c1"># Unregister from specific type</span>
-<span class="n">unregister_hook</span><span class="p">(</span><span class="s2">&quot;my_hook&quot;</span><span class="p">,</span> <span class="n">HookType</span><span class="o">.</span><span class="n">FILE_SAVE_POST</span><span class="p">)</span>
+<span class="n">unregister_hook</span><span class="p">(</span><span class="s2">"my_hook"</span><span class="p">,</span> <span class="n">HookType</span><span class="o">.</span><span class="n">FILE_SAVE_POST</span><span class="p">)</span>
 
 <span class="c1"># Unregister from all types</span>
-<span class="n">unregister_hook</span><span class="p">(</span><span class="s2">&quot;my_hook&quot;</span><span class="p">)</span>
+<span class="n">unregister_hook</span><span class="p">(</span><span class="s2">"my_hook"</span><span class="p">)</span>
 </pre></div>
 </div>
 </section>
@@ -892,26 +1198,26 @@ guardrail rather than a prompt.</p>
 <span class="kn">import</span><span class="w"> </span><span class="nn">subprocess</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">run_precommit</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">Path</span><span class="p">,</span> <span class="n">content</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">created</span><span class="p">:</span> <span class="nb">bool</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Run pre-commit on saved file.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""Run pre-commit on saved file."""</span>
     <span class="k">try</span><span class="p">:</span>
         <span class="n">result</span> <span class="o">=</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
-            <span class="p">[</span><span class="s2">&quot;pre-commit&quot;</span><span class="p">,</span> <span class="s2">&quot;run&quot;</span><span class="p">,</span> <span class="s2">&quot;--files&quot;</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">path</span><span class="p">)],</span>
+            <span class="p">[</span><span class="s2">"pre-commit"</span><span class="p">,</span> <span class="s2">"run"</span><span class="p">,</span> <span class="s2">"--files"</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">path</span><span class="p">)],</span>
             <span class="n">capture_output</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
             <span class="n">text</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
             <span class="n">timeout</span><span class="o">=</span><span class="mi">30</span>
         <span class="p">)</span>
         <span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">returncode</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
-            <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="sa">f</span><span class="s2">&quot;Pre-commit checks failed:</span><span class="se">\n</span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">stdout</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+            <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"Pre-commit checks failed:</span><span class="se">\n</span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">stdout</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="s2">&quot;Pre-commit checks passed&quot;</span><span class="p">,</span> <span class="n">hide</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+            <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="s2">"Pre-commit checks passed"</span><span class="p">,</span> <span class="n">hide</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
     <span class="k">except</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">TimeoutExpired</span><span class="p">:</span>
-        <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="s2">&quot;Pre-commit checks timed out&quot;</span><span class="p">,</span> <span class="n">hide</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+        <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="s2">"Pre-commit checks timed out"</span><span class="p">,</span> <span class="n">hide</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
 
 <span class="n">tool</span> <span class="o">=</span> <span class="n">ToolSpec</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;precommit&quot;</span><span class="p">,</span>
-    <span class="n">desc</span><span class="o">=</span><span class="s2">&quot;Automatic pre-commit checks&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"precommit"</span><span class="p">,</span>
+    <span class="n">desc</span><span class="o">=</span><span class="s2">"Automatic pre-commit checks"</span><span class="p">,</span>
     <span class="n">hooks</span><span class="o">=</span><span class="p">{</span>
-        <span class="s2">&quot;precommit_check&quot;</span><span class="p">:</span> <span class="p">(</span>
+        <span class="s2">"precommit_check"</span><span class="p">:</span> <span class="p">(</span>
             <span class="n">HookType</span><span class="o">.</span><span class="n">FILE_SAVE_POST</span><span class="o">.</span><span class="n">value</span><span class="p">,</span>
             <span class="n">run_precommit</span><span class="p">,</span>
             <span class="mi">5</span>  <span class="c1"># Run after other hooks</span>
@@ -925,16 +1231,16 @@ guardrail rather than a prompt.</p>
 <h3>Memory/Context Hook<a class="headerlink" href="#memory-context-hook" title="Link to this heading">#</a></h3>
 <p>Automatically add context at session start:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">add_context</span><span class="p">(</span><span class="n">logdir</span><span class="p">,</span> <span class="n">workspace</span><span class="p">,</span> <span class="n">initial_msgs</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Add relevant context at session start.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""Add relevant context at session start."""</span>
     <span class="n">context</span> <span class="o">=</span> <span class="n">load_relevant_context</span><span class="p">(</span><span class="n">workspace</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">context</span><span class="p">:</span>
-        <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="sa">f</span><span class="s2">&quot;Loaded context:</span><span class="se">\n</span><span class="si">{</span><span class="n">context</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">,</span> <span class="n">pinned</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+        <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"Loaded context:</span><span class="se">\n</span><span class="si">{</span><span class="n">context</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">pinned</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
 
 <span class="n">tool</span> <span class="o">=</span> <span class="n">ToolSpec</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;memory&quot;</span><span class="p">,</span>
-    <span class="n">desc</span><span class="o">=</span><span class="s2">&quot;Automatic context loading&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"memory"</span><span class="p">,</span>
+    <span class="n">desc</span><span class="o">=</span><span class="s2">"Automatic context loading"</span><span class="p">,</span>
     <span class="n">hooks</span><span class="o">=</span><span class="p">{</span>
-        <span class="s2">&quot;load_context&quot;</span><span class="p">:</span> <span class="p">(</span>
+        <span class="s2">"load_context"</span><span class="p">:</span> <span class="p">(</span>
             <span class="n">HookType</span><span class="o">.</span><span class="n">SESSION_START</span><span class="o">.</span><span class="n">value</span><span class="p">,</span>
             <span class="n">add_context</span><span class="p">,</span>
             <span class="mi">10</span>
@@ -948,25 +1254,25 @@ guardrail rather than a prompt.</p>
 <h3>Linting Hook<a class="headerlink" href="#linting-hook" title="Link to this heading">#</a></h3>
 <p>Automatically lint files after saving:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">lint_file</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">Path</span><span class="p">,</span> <span class="n">content</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">created</span><span class="p">:</span> <span class="nb">bool</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Lint Python files.&quot;&quot;&quot;</span>
-    <span class="k">if</span> <span class="n">path</span><span class="o">.</span><span class="n">suffix</span> <span class="o">!=</span> <span class="s2">&quot;.py&quot;</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Lint Python files."""</span>
+    <span class="k">if</span> <span class="n">path</span><span class="o">.</span><span class="n">suffix</span> <span class="o">!=</span> <span class="s2">".py"</span><span class="p">:</span>
         <span class="k">return</span>
 
     <span class="kn">import</span><span class="w"> </span><span class="nn">subprocess</span>
     <span class="n">result</span> <span class="o">=</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
-        <span class="p">[</span><span class="s2">&quot;ruff&quot;</span><span class="p">,</span> <span class="s2">&quot;check&quot;</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">path</span><span class="p">)],</span>
+        <span class="p">[</span><span class="s2">"ruff"</span><span class="p">,</span> <span class="s2">"check"</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">path</span><span class="p">)],</span>
         <span class="n">capture_output</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
         <span class="n">text</span><span class="o">=</span><span class="kc">True</span>
     <span class="p">)</span>
 
     <span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">returncode</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
-        <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="sa">f</span><span class="s2">&quot;Linting issues:</span><span class="se">\n</span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">stdout</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+        <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"Linting issues:</span><span class="se">\n</span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">stdout</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
 <span class="n">tool</span> <span class="o">=</span> <span class="n">ToolSpec</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;linter&quot;</span><span class="p">,</span>
-    <span class="n">desc</span><span class="o">=</span><span class="s2">&quot;Automatic Python linting&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"linter"</span><span class="p">,</span>
+    <span class="n">desc</span><span class="o">=</span><span class="s2">"Automatic Python linting"</span><span class="p">,</span>
     <span class="n">hooks</span><span class="o">=</span><span class="p">{</span>
-        <span class="s2">&quot;lint&quot;</span><span class="p">:</span> <span class="p">(</span><span class="n">HookType</span><span class="o">.</span><span class="n">FILE_SAVE_POST</span><span class="o">.</span><span class="n">value</span><span class="p">,</span> <span class="n">lint_file</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
+        <span class="s2">"lint"</span><span class="p">:</span> <span class="p">(</span><span class="n">HookType</span><span class="o">.</span><span class="n">FILE_SAVE_POST</span><span class="o">.</span><span class="n">value</span><span class="p">,</span> <span class="n">lint_file</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
     <span class="p">}</span>
 <span class="p">)</span>
 </pre></div>
@@ -979,7 +1285,8 @@ guardrail rather than a prompt.</p>
 <p><strong>Session &amp; Context</strong></p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">active_context</span></code>: Selects relevant files to include before generation</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">agents_md_inject</span></code>: Loads AGENTS.md/CLAUDE.md when the working directory changes</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">agents_md_inject</span></code>: Loads AGENTS.md/CLAUDE.md when the working directory changes,
+skipping files inside other agents’ workspaces (see <a class="reference internal" href="config.html#agent-instruction-files"><span class="std std-ref">Agent instruction files (AGENTS.md)</span></a>)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">cwd_tracking</span></code>: Tracks the current working directory across tool calls</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">time_awareness</span></code>: Injects current time into context</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">token_awareness</span></code>: Monitors token budget and warns when approaching limits</p></li>
@@ -994,9 +1301,34 @@ guardrail rather than a prompt.</p>
 </ul>
 <p><strong>User Input</strong></p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">elicitation</span></code>: Structured user input (forms, choices) in CLI</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">elicitation</span></code>: Structured user input (forms, choices) in CLI (the TUI answers in a dialog docked above the prompt)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">server_elicit</span></code>: Elicitation via WebUI/API for server mode</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">form_autodetect</span></code>: Detects when assistant output contains form-like choices</p></li>
+</ul>
+<p><strong>Loop Control</strong></p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">stuck_detect</span></code>: Before each step, nudges the model when it repeats the same
+tool call(s) <code class="docutils literal notranslate"><span class="pre">GPTME_STUCK_REPEAT_THRESHOLD</span></code> times (default 3) since the last
+real user message; non-interactive sessions end after
+<code class="docutils literal notranslate"><span class="pre">GPTME_STUCK_ESCALATE_MAX</span></code> nudges (default 2). Interactive sessions are never
+force-ended. A repeat is an identical call that also returns an identical
+result: polling a command whose output keeps changing (<code class="docutils literal notranslate"><span class="pre">sleep</span> <span class="pre">60;</span> <span class="pre">gh</span> <span class="pre">pr</span>
+<span class="pre">checks</span> <span class="pre">N</span></code>, tailing a build log) is not stuck. Only the calls’ own output
+counts: hook notices (token/time awareness) are ignored. Identifiable run timings
+(the duration in a pytest summary such as <code class="docutils literal notranslate"><span class="pre">2</span> <span class="pre">failed</span> <span class="pre">in</span> <span class="pre">0.53s</span></code> or <code class="docutils literal notranslate"><span class="pre">no</span> <span class="pre">tests</span>
+<span class="pre">ran</span> <span class="pre">in</span> <span class="pre">0.01s</span></code>, <code class="docutils literal notranslate"><span class="pre">timing:</span> <span class="pre">12ms</span></code>, shell <code class="docutils literal notranslate"><span class="pre">time</span></code> output, Go test result
+timings) and explicitly labelled clocks (<code class="docutils literal notranslate"><span class="pre">timing:</span> <span class="pre">19:20:10</span></code>) are blanked.
+Other <code class="docutils literal notranslate"><span class="pre">in</span> <span class="pre">&lt;duration&gt;</span></code> text is not normalized: generic prose such as
+<code class="docutils literal notranslate"><span class="pre">Deployment</span> <span class="pre">starts</span> <span class="pre">in</span> <span class="pre">30s</span></code>, <code class="docutils literal notranslate"><span class="pre">Done</span> <span class="pre">in</span> <span class="pre">3.42s.</span></code> or <code class="docutils literal notranslate"><span class="pre">compiled</span> <span class="pre">in</span> <span class="pre">1234</span> <span class="pre">ms</span></code>
+counts as changing output, so a countdown keeps reading as progress.
+Unlabelled elapsed-time columns and timestamp data (including watermarks and
+bracketed log timestamps) remain progress too: ambiguous values are preserved
+rather than risking a false forced exit. A poll that returns the same
+output every time still trips the detector, and in a non-interactive session
+the second nudge is followed by a forced exit; raise the threshold or disable
+with <code class="docutils literal notranslate"><span class="pre">GPTME_STUCK_DETECT=0</span></code> if needed. The hook runs after the subagent
+steer and peer-message drains so a pending steer is delivered first. An
+explicit <code class="docutils literal notranslate"><span class="pre">HOOK_ALLOWLIST</span></code> must include <code class="docutils literal notranslate"><span class="pre">stuck_detect</span></code> to enable it.</p></li>
 </ul>
 <p><strong>Code Quality</strong></p>
 <ul class="simple">
@@ -1026,14 +1358,31 @@ guardrail rather than a prompt.</p>
 </section>
 <section id="configuration">
 <h2>Configuration<a class="headerlink" href="#configuration" title="Link to this heading">#</a></h2>
-<p>Hooks can be configured via environment variables:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Example: disable specific hooks</span>
-<span class="nb">export</span><span class="w"> </span><span class="nv">GPTME_HOOKS_DISABLED</span><span class="o">=</span><span class="s2">&quot;linter.lint,precommit.precommit_check&quot;</span>
+<p>Script hooks are declared in configuration, with their priority set per entry.
+Global hooks go in <code class="docutils literal notranslate"><span class="pre">~/.config/gptme/config.toml</span></code> and project hooks in
+<code class="docutils literal notranslate"><span class="pre">gptme.toml</span></code>; the lists are additive and run in descending <code class="docutils literal notranslate"><span class="pre">priority</span></code> order:</p>
+<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[[hooks.scripts]]</span>
+<span class="n">event</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"session.end"</span>
+<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/bin/save-agent-context"</span>
+<span class="n">timeout</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">30</span>
+<span class="n">priority</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">10</span>
 
-<span class="c1"># Example: set hook priorities</span>
-<span class="nb">export</span><span class="w"> </span><span class="nv">GPTME_HOOK_PRIORITY_LINTER</span><span class="o">=</span><span class="m">20</span>
+<span class="c1"># Notify an out-of-band channel when the agent blocks on human input.</span>
+<span class="k">[[hooks.scripts]]</span>
+<span class="n">event</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"turn.blocked"</span>
+<span class="n">command</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/bin/notify-attention"</span>
+<span class="n">timeout</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">10</span>
 </pre></div>
 </div>
+<p>Hooks registered in Python are enabled and disabled at runtime through the
+registry, not through environment variables:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks</span><span class="w"> </span><span class="kn">import</span> <span class="n">disable_hook</span><span class="p">,</span> <span class="n">enable_hook</span>
+
+<span class="n">disable_hook</span><span class="p">(</span><span class="s2">"precommit.precommit_check"</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>See <a class="reference internal" href="config.html#global-config"><span class="std std-ref">Global config</span></a> and <a class="reference internal" href="config.html#project-config"><span class="std std-ref">Project config</span></a> for the full configuration
+reference.</p>
 </section>
 <section id="migration-guide">
 <h2>Migration Guide<a class="headerlink" href="#migration-guide" title="Link to this heading">#</a></h2>
@@ -1062,9 +1411,9 @@ guardrail rather than a prompt.</p>
         <span class="n">run_precommit_checks</span><span class="p">()</span>
 
 <span class="n">tool</span> <span class="o">=</span> <span class="n">ToolSpec</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;precommit&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"precommit"</span><span class="p">,</span>
     <span class="n">hooks</span><span class="o">=</span><span class="p">{</span>
-        <span class="s2">&quot;check&quot;</span><span class="p">:</span> <span class="p">(</span><span class="n">HookType</span><span class="o">.</span><span class="n">TURN_POST</span><span class="o">.</span><span class="n">value</span><span class="p">,</span> <span class="n">precommit_hook</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
+        <span class="s2">"check"</span><span class="p">:</span> <span class="p">(</span><span class="n">HookType</span><span class="o">.</span><span class="n">TURN_POST</span><span class="o">.</span><span class="n">value</span><span class="p">,</span> <span class="n">precommit_hook</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
     <span class="p">}</span>
 <span class="p">)</span>
 </pre></div>
@@ -1087,7 +1436,7 @@ various points in the gptme lifecycle. The system is split into:</p>
 <code class="docutils literal notranslate"><span class="pre">time_awareness</span></code>, <code class="docutils literal notranslate"><span class="pre">workspace_agents</span></code>).</p>
 <dl class="py function">
 <dt class="sig sig-object py" id="gptme.hooks.init_hooks">
-<span class="sig-prename descclassname"><span class="pre">gptme.hooks.</span></span><span class="sig-name descname"><span class="pre">init_hooks</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">allowlist</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/stdtypes.html#list" title="(in Python v3.14)"><span class="pre">list</span></a><span class="p"><span class="pre">[</span></span><a class="reference external" href="https://docs.python.org/3/builtins/stdtypes.html#str" title="(in Python v3.14)"><span class="pre">str</span></a><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3/builtins/constants.html#None" title="(in Python v3.14)"><span class="pre">None</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">interactive</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.14)"><span class="pre">bool</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">no_confirm</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.14)"><span class="pre">bool</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">server</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.14)"><span class="pre">bool</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><a class="reference external" href="https://docs.python.org/3/builtins/constants.html#None" title="(in Python v3.14)"><span class="pre">None</span></a></span></span><a class="headerlink" href="#gptme.hooks.init_hooks" title="Link to this definition">#</a></dt>
+<span class="sig-prename descclassname"><span class="pre">gptme.hooks.</span></span><span class="sig-name descname"><span class="pre">init_hooks</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">allowlist</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/stdtypes.html#list" title="(in Python v3.15)"><span class="pre">list</span></a><span class="p"><span class="pre">[</span></span><a class="reference external" href="https://docs.python.org/3/builtins/stdtypes.html#str" title="(in Python v3.15)"><span class="pre">str</span></a><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3/builtins/constants.html#None" title="(in Python v3.15)"><span class="pre">None</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">interactive</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.15)"><span class="pre">bool</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">no_confirm</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.15)"><span class="pre">bool</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">server</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.15)"><span class="pre">bool</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><a class="reference external" href="https://docs.python.org/3/builtins/constants.html#None" title="(in Python v3.15)"><span class="pre">None</span></a></span></span><a class="headerlink" href="#gptme.hooks.init_hooks" title="Link to this definition">#</a></dt>
 <dd><p>Initialize and register hooks in a thread-safe manner.</p>
 <p>Mode detection for confirmation hooks:</p>
 <ul class="simple">
@@ -1140,11 +1489,11 @@ If not provided, defaults will be loaded from env/config.</p></li>
       </div>
     </a>
     <a class="right-next"
-       href="mcp.html"
+       href="guards.html"
        title="next page">
       <div class="prev-next-info">
         <p class="prev-next-subtitle">next</p>
-        <p class="prev-next-title">MCP</p>
+        <p class="prev-next-title">Command Guards</p>
       </div>
       <i class="fa-solid fa-angle-right"></i>
     </a>
@@ -1155,37 +1504,45 @@ If not provided, defaults will be loaded from env/config.</p></li>
             
             
               
-                <div class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
 
 
-  <div class="sidebar-secondary-item">
-  <div class="page-toc tocsection onthispage">
+  <div class="sidebar-secondary-item"><div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
     <i class="fa-solid fa-list"></i> Contents
   </div>
-  <nav class="bd-toc-nav page-toc">
-    <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#hook-types">Hook Types</a><ul class="visible nav section-nav flex-column">
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#hook-types">Hook Types</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#turn-and-step-lifecycle-hooks">Turn And Step Lifecycle Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tool-lifecycle-hooks">Tool Lifecycle Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#file-operation-hooks">File Operation Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#session-lifecycle-hooks">Session Lifecycle Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#generation-hooks">Generation Hooks</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#migrating-deprecated-hooks">Migrating deprecated hooks</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#usage">Usage</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#usage">Usage</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#registering-hooks-from-tools">Registering Hooks from Tools</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#registering-hooks-programmatically">Registering Hooks Programmatically</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#hook-function-signatures">Hook Function Signatures</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#confirmation-hooks-and-deny-decisions">Confirmation Hooks and Deny Decisions</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#the-pre-execution-deny-seam">The Pre-Execution Deny Seam</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#built-in-credential-output-policy">Built-in Credential-Output Policy</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#secret-paths-reached-indirectly">Secret paths reached indirectly</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#managing-hooks">Managing Hooks</a><ul class="visible nav section-nav flex-column">
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#managing-hooks">Managing Hooks</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#query-hooks">Query Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#enable-disable-hooks">Enable/Disable Hooks</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#unregister-hooks">Unregister Hooks</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#examples">Examples</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#examples">Examples</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pre-commit-hook">Pre-commit Hook</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#memory-context-hook">Memory/Context Hook</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#linting-hook">Linting Hook</a></li>
@@ -1195,14 +1552,14 @@ If not provided, defaults will be loaded from env/config.</p></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#best-practices">Best Practices</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#thread-safety">Thread Safety</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#migration-guide">Migration Guide</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#migration-guide">Migration Guide</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#converting-existing-features-to-hooks">Converting Existing Features to Hooks</a><ul class="nav section-nav flex-column">
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#example-converting-pre-commit-checks-to-a-hook">Example: Converting pre-commit checks to a hook</a></li>
 </ul>
 </li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#module-gptme.hooks">API Reference</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#module-gptme.hooks">API Reference</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme.hooks.init_hooks"><code class="docutils literal notranslate"><span class="pre">init_hooks()</span></code></a></li>
 </ul>
 </li>
@@ -1255,8 +1612,8 @@ By Erik Bjäreholt
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script src="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b"></script>
-<script src="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <script defer src="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9"></script>
 
   <footer class="bd-footer">
   </footer>

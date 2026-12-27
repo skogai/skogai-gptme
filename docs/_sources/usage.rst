@@ -15,6 +15,60 @@ This will show you a list of past chats, allowing you to select one or start a n
 
 To get inspiration for your first prompt, see the :doc:`examples`.
 
+.. _prompt-attachments:
+
+Attaching Files and URLs
+------------------------
+
+Prefix a local file or directory with ``@`` to include it in your prompt.
+Ordinary mentions such as ``README.md`` or ``src/`` stay as text; the
+assistant can read them through tools when needed. In the default context mode,
+directories attach a bounded file listing, not every file's contents.
+
+.. code-block:: bash
+
+    gptme 'review this' @src/main.py @README.md
+    gptme 'what do you see?' @image.png
+    gptme 'how much do I pay in total?' @invoice-1.pdf @invoice-2.pdf
+    gptme 'summarize this' '@my notes.txt'
+
+On the command line, quote a name with spaces as for any other command, or let
+the shell complete it.
+
+PDF, Word, Excel and PowerPoint files (and their OpenDocument twins) are
+attached as their text: a PDF by page, a spreadsheet by sheet with dates shown
+as dates, a presentation by slide. Nothing extra needs installing. A scanned PDF
+has no text layer; gptme says so instead of sending an empty page. The ``read``
+tool reads the same files the same way.
+
+Inside a chat, wrap the reference in backticks: ```@my notes.txt```. Clipboard
+image paste in the CLI inserts an explicit attachment.
+Ordinary pasted text follows the same rules as typed text.
+
+The CLI, TUI, queued prompts, and in-turn steering share this policy.
+``GPTME_AUTO_INCLUDE_PATHS=1`` restores legacy automatic inclusion of local
+path mentions. ``GPTME_DISABLE_PATH_INCLUDE=1`` takes precedence and disables
+all text-discovered local paths and URLs, including explicit ``@`` references.
+Files already attached through message metadata and configured prompt files
+remain independent of these flags.
+
+HTTP/HTTPS URLs keep their existing behavior. In the default context mode,
+interactive CLI and TUI sessions ask which URLs to fetch; non-interactive
+sessions fetch them automatically.
+Declining a URL keeps the prompt text and skips fetching it. Paths and URLs
+inside fenced code blocks or XML blocks are excluded from discovery.
+
+Inspect expansion without sending a model request with:
+
+.. code-block:: bash
+
+    gptme-util prompts expand 'review @README.md'
+    GPTME_AUTO_INCLUDE_PATHS=1 gptme-util prompts expand 'review README.md'
+
+This inspection command ignores ``GPTME_DISABLE_PATH_INCLUDE``, as before,
+but respects the explicit-attachment default and ``GPTME_AUTO_INCLUDE_PATHS``.
+It can read files and fetch URLs during expansion.
+
 .. _usage-commands:
 
 Commands
@@ -169,15 +223,15 @@ You can ask the assistant to create new files or modify existing ones:
 Making Changes
 ^^^^^^^^^^^^^^
 
-You can start chats and request changes directly from the command line. The contents of any mentioned text files will be included as context, and the assistant will generate patches to apply the requested changes:
+You can start chats and request changes directly from the command line. Attach the file with ``@`` to include its contents as context, and the assistant will generate patches to apply the requested changes:
 
 .. code-block:: bash
 
-   gptme 'make improvements to life.py so dead cells fade out over time'
+   gptme 'make improvements to @life.py so dead cells fade out over time'
 
 .. chat::
 
-   User: make improvements to life.py so dead cells fade out over time
+   User: make improvements to @life.py so dead cells fade out over time
    ```life.py
    ...
    ```
@@ -265,9 +319,9 @@ system prompt, a narrow tool set, and selective context:
 
     gptme --system short --tools shell,read,patch,save --context files "fix the failing test"
 
-Use ``--no-workspace`` to skip all project-specific context (prompt files and
-``context_cmd`` output) in one flag — tools and the core prompt are still
-included:
+Use ``--no-workspace`` to skip all project-specific context (prompt files,
+``context_cmd`` output, and the dirty-tree diff) in one flag — tools and the core
+prompt are still included:
 
 .. code-block:: bash
 
@@ -312,7 +366,8 @@ Machine-readable output
 
 Pair ``--non-interactive`` with ``--output-format json`` when stdout needs to
 be consumed by another program. In JSON mode, gptme emits one JSON object per
-line on stdout (JSONL):
+line on stdout (JSONL). Everything else, such as the live output of a command,
+goes to stderr:
 
 .. code-block:: bash
 
@@ -379,3 +434,30 @@ Example workflow:
 -----
 
 For further usage examples, see the :doc:`examples` page.
+
+Terminal agent status
+---------------------
+
+The classic CLI and Textual TUI (fullscreen and inline) report lifecycle state using OSC 7501 (Program Status
+Protocol), as supported by `herdr-core <https://github.com/herdrdev/herdr-core>`_.
+A supporting terminal consumer can distinguish working, completed, and
+waiting-for-permission or waiting-for-answer states without scraping output.
+The working state spans the whole turn, including tool execution. Normal chat
+input after a completed turn keeps the completed state; startup reports idle,
+as does a turn that was interrupted or whose tool execution was declined.
+Reports are cleared when the chat exits.
+
+Reports contain only the state, agent name, and blocking kind, not prompts or
+tool arguments. They are disabled for redirected output, JSON output, and
+quiet mode. Set ``GPTME_PROGRAM_STATUS=0`` to disable them explicitly.
+The TUI sends reports through its terminal driver, including tool and URL
+approval dialogs, background commands, errors, and interruptions. Server UI
+reporting is not included. Background CLI threads and inline subagent
+sessions cannot overwrite the parent terminal status (an inline subagent's
+permission and question prompts are still reported).
+
+Standard tmux does not interpret OSC 7501. It needs an output consumer
+(for example, one connected with ``pipe-pane``) to update pane options and
+status-line formats. Enabling ``allow-passthrough`` alone does not add tmux
+agent badges. OSC reports are untrusted terminal metadata, not an
+authentication or authorization mechanism.

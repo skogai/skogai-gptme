@@ -2,84 +2,88 @@
 <!DOCTYPE html>
 
 
-<html lang="en" data-content_root="../" >
+<html lang="en" data-content_root="../" data-theme="auto">
 
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta property="og:title" content="Sessions" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://gptme.org/docs/cli/sessions.html" />
+<meta property="og:site_name" content="gptme" />
+<meta property="og:description" content="Commands for handing off, resuming, checkpointing, and analyzing gptme sessions. Local peer conversations: Agents in separate gptme conversations can exchange attributed messages without sharing a ..." />
+<meta property="og:image" content="https://gptme.org/media/logo.png" />
+<meta property="og:image:alt" content="gptme logo" />
+<meta name="description" content="Commands for handing off, resuming, checkpointing, and analyzing gptme sessions. Local peer conversations: Agents in separate gptme conversations can exchange attributed messages without sharing a ..." />
 
     <title>Sessions &#8212; gptme</title>
+
   
   
   
   <script data-cfasync="false">
-    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
-    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "auto";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "auto";
   </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="../_static/styles/bootstrap.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-
-  
-  <link href="../_static/vendor/fontawesome/6.5.2/css/all.min.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-  <link rel="preload" as="font" type="font/woff2" crossorigin href="../_static/vendor/fontawesome/6.5.2/webfonts/fa-solid-900.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="../_static/vendor/fontawesome/6.5.2/webfonts/fa-brands-400.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="../_static/vendor/fontawesome/6.5.2/webfonts/fa-regular-400.woff2" />
+  <link href="../_static/styles/theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
-    <link rel="stylesheet" type="text/css" href="../_static/styles/sphinx-book-theme.css?v=eba8b062" />
+    <link rel="stylesheet" type="text/css" href="../_static/styles/sphinx-book-theme.css?v=4418a689" />
     <link rel="stylesheet" type="text/css" href="../_static/asciinema-player_3.12.1.css" />
-    <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=3a28e17f" />
+    <link rel="stylesheet" type="text/css" href="../_static/tokens.css?v=c7a7eccf" />
+    <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=4d08ded9" />
   
+  <!-- So that users can add custom icons -->
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b" />
-  <script src="../_static/vendor/fontawesome/6.5.2/js/all.min.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9" />
 
     <script src="../_static/documentation_options.js?v=9eb32ce0"></script>
     <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/asciinema-player_3.12.1.js"></script>
-    <script src="../_static/scripts/sphinx-book-theme.js?v=887ef09a"></script>
+    <script src="../_static/scripts/sphinx-book-theme.js?v=fab101a9"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'cli/sessions';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <script data-cf-beacon="{&quot;token&quot;: &quot;eda0bf4f83cc4d48817a028cdede9a51&quot;}" defer="defer" src="https://static.cloudflareinsights.com/beacon.min.js"></script>
     <link rel="canonical" href="https://gptme.org/docs/cli/sessions.html" />
-    <link rel="icon" href="../_static/logo.png"/>
+    <link rel="icon" href="../_static/icon.svg"/>
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
     <link rel="next" title="Evaluation" href="evaluation.html" />
     <link rel="prev" title="Setup and Diagnostics" href="setup.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
   </head>
-  
-  
-  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
-
+  <body data-default-mode="auto">
   
   
   <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
   
   <div id="pst-scroll-pixel-helper"></div>
   
   <button type="button" class="btn rounded-pill" id="pst-back-to-top">
     <i class="fa-solid fa-arrow-up"></i>Back to top</button>
-
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-primary-sidebar-checkbox"/>
-  <label class="overlay overlay-primary" for="pst-primary-sidebar-checkbox"></label>
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-secondary-sidebar-checkbox"/>
-  <label class="overlay overlay-secondary" for="pst-secondary-sidebar-checkbox"></label>
   
-  <div class="search-button__wrapper">
-    <div class="search-button__overlay"></div>
-    <div class="search-button__search-container">
+  
+  <dialog id="pst-search-dialog">
+    
 <form class="bd-search d-flex align-items-center"
       action="../search.html"
       method="get">
@@ -87,7 +91,6 @@
   <input type="search"
          class="form-control"
          name="q"
-         id="search-input"
          placeholder="Search..."
          aria-label="Search..."
          autocomplete="off"
@@ -95,15 +98,15 @@
          autocapitalize="off"
          spellcheck="false"/>
   <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
-</form></div>
-  </div>
+</form>
+  </dialog>
 
   <div class="pst-async-banner-revealer d-none">
   <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
 </div>
 
   
-    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
     </header>
   
 
@@ -112,7 +115,8 @@
       
       
       
-      <div class="bd-sidebar-primary bd-sidebar">
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
         
 
   
@@ -141,22 +145,34 @@
       
     
     
-    <img src="../_static/logo.png" class="logo__image only-light" alt="gptme - Home"/>
-    <script>document.write(`<img src="../_static/logo.png" class="logo__image only-dark" alt="gptme - Home"/>`);</script>
+    <img src="../_static/icon.svg" class="logo__image only-light" alt=""/>
+    <img src="../_static/icon.svg" class="logo__image only-dark pst-js-only" alt=""/>
   
+  
+    <p class="title logo__title">gptme</p>
   
 </a></div>
+        <div class="sidebar-primary-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://gptme.org/" title="gptme.org" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-solid fa-house fa-lg" aria-hidden="true"></i><span class="visually-hidden">gptme.org</span></a>
+        </li>
+</ul></div>
         <div class="sidebar-primary-item">
 
- <script>
- document.write(`
-   <button class="btn search-button-field search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="fa-solid fa-magnifying-glass"></i>
-    <span class="search-button__default-text">Search</span>
-    <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
-   </button>
- `);
- </script></div>
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button></div>
         <div class="sidebar-primary-item"><nav class="bd-links bd-docs-nav" aria-label="Main">
     <div class="bd-toc-item navbar-nav active">
         <p aria-level="2" class="caption" role="heading"><span class="caption-text">Introduction</span></p>
@@ -201,6 +217,8 @@
 <li class="toctree-l2"><a class="reference internal" href="../tools/patch.html">Patch</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/morph.html">Morph</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/hashline-edit.html">Hashline Edit</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/patch-many.html">Patch many</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/convert.html">Convert</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/python.html">Python</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/shell.html">Shell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/gh.html">GitHub (gh)</a></li>
@@ -215,19 +233,26 @@
 <li class="toctree-l2"><a class="reference internal" href="../tools/choice.html">Choice</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/elicit.html">Elicit</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/form.html">Form</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/feedback.html">Feedback</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/tmux.html">Tmux</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/subagent.html">Subagent</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/jobs.html">Jobs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/complete.html">Complete</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/restart.html">Restart</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/vent.html">Vent</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/request-tool-change.html">Request Tool Change</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/watch.html">Watch</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/progress.html">Progress</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/clarify.html">Clarify</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/lessons.html">Lessons</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/todo.html">Todo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/memory.html">Memory</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/mcp.html">MCP</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../commands.html">Commands</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../automation.html">Automation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../docker.html">Docker</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../security.html">Security</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Interfaces</span></p>
@@ -236,7 +261,7 @@
 <li class="toctree-l2"><a class="reference internal" href="gptme.html">gptme</a></li>
 <li class="toctree-l2"><a class="reference internal" href="gptme-server.html">gptme-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="gptme-tui.html">gptme-tui</a></li>
-<li class="toctree-l2"><a class="reference internal" href="gptme-util.html">gptme-util</a></li>
+<li class="toctree-l2"><a class="reference internal" href="gptme-util.html">Recovering chat message content</a></li>
 <li class="toctree-l2"><a class="reference internal" href="agents.html">Agent Commands</a></li>
 <li class="toctree-l2"><a class="reference internal" href="gptme-mcp-server.html">gptme-mcp-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="setup.html">Setup and Diagnostics</a></li>
@@ -280,6 +305,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../plugins.html">Plugin System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../custom_tool.html">Custom Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../hooks.html">Hooks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../guards.html">Command Guards</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../mcp.html">MCP</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
@@ -301,6 +327,7 @@
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../context-compression.html">Context Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../transport-recovery.html">Transport recovery boundaries</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../evals.html">Evals</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../finetuning.html">Finetuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../glossary.html">Glossary</a></li>
@@ -309,17 +336,26 @@
 <li class="toctree-l2"><a class="reference internal" href="../design/elicitation.html">Generalized Elicitation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../design/ptc-tool-interface.html">Programmatic Tool Calling (PTC)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../design/transcript-persistence.html">Transcript Persistence</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../design/file-backed-output.html">File-Backed Tool Output (proposed)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../design/conversation-workers.html">Conversation Workers and Wake Delivery (research)</a></li>
 </ul>
 </details></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../philosophy.html">Philosophy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../alternatives.html">Alternatives</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../projects.html">Projects</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../arewetiny.html">Are we tiny?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../misc/acronyms.html">What does “gptme” stand for?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../timeline.html">Timeline</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../changelog.html">Changelog</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.39.0.html">v0.39.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.38.0.html">v0.38.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.37.0.html">v0.37.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.36.0.html">v0.36.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.35.1.html">v0.35.1</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.35.0.html">v0.35.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../releases/v0.34.0.html">v0.34.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../releases/v0.33.0.html">v0.33.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../releases/v0.32.1.html">v0.32.1</a></li>
@@ -392,9 +428,14 @@
   
   
   <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
   </div>
-  
-  <div id="rtd-footer-container"></div>
 
 
       </div>
@@ -455,7 +496,7 @@
       
       
       
-      <li><a href="https://github.com/gptme/gptme/edit/main/docs/cli/sessions.rst" target="_blank"
+      <li><a href="https://github.com/gptme/gptme/edit/master/docs/cli/sessions.rst" target="_blank"
    class="btn btn-sm btn-source-edit-button dropdown-item"
    title="Suggest edit"
    data-bs-placement="left" data-bs-toggle="tooltip"
@@ -524,7 +565,7 @@
 
 
 <button onclick="toggleFullScreen()"
-  class="btn btn-sm btn-fullscreen-button"
+  class="btn btn-sm btn-fullscreen-button pst-navbar-icon"
   title="Fullscreen mode"
   data-bs-placement="bottom" data-bs-toggle="tooltip"
 >
@@ -538,25 +579,24 @@
 
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button" title="light/dark" aria-label="light/dark" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light"></i>
-    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark"></i>
-    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"></i>
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
   </button>
-`);
-</script>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div>
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm pst-navbar-icon search-button search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button class="btn btn-sm pst-navbar-icon search-button search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <i class="fa-solid fa-magnifying-glass fa-lg"></i>
-  </button>
-`);
-</script>
-<button class="sidebar-toggle secondary-toggle btn btn-sm" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
+</button>
+<button class="sidebar-toggle secondary-toggle btn btn-sm pst-navbar-icon" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <span class="fa-solid fa-list"></span>
 </button>
 </div></div>
@@ -578,17 +618,22 @@ document.write(`
                 <h2> Contents </h2>
             </div>
             <nav aria-label="Page">
-                <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-status">gptme-status</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-resume">gptme-resume</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint">gptme-checkpoint</a><ul class="visible nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-create">create</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-diff">diff</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-list">list</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-restore">restore</a></li>
+                <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#local-peer-conversations">Local peer conversations</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#other-harnesses">Other harnesses</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#command-reference">Command reference</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-status">gptme-status</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-resume">gptme-resume</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint">gptme-checkpoint</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-create">create</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-diff">diff</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-list">list</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-restore">restore</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-stats">gptme-stats</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-stats">gptme-stats</a></li>
+</ul>
+</li>
 </ul>
             </nav>
         </div>
@@ -603,8 +648,58 @@ document.write(`
   <section id="sessions">
 <h1>Sessions<a class="headerlink" href="#sessions" title="Link to this heading">#</a></h1>
 <p>Commands for handing off, resuming, checkpointing, and analyzing gptme sessions.</p>
+<section id="local-peer-conversations">
+<h2>Local peer conversations<a class="headerlink" href="#local-peer-conversations" title="Link to this heading">#</a></h2>
+<p>Agents in separate gptme conversations can exchange attributed messages without
+sharing a parent/subagent relationship:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">gptme</span> <span class="n">chats</span> <span class="n">peers</span>
+<span class="n">gptme</span> <span class="n">chats</span> <span class="n">send</span> <span class="n">TARGET</span> <span class="o">--</span><span class="n">peer</span> <span class="o">--</span><span class="n">sender</span> <span class="n">SOURCE</span> <span class="s2">"Review my current approach"</span>
+<span class="n">gptme</span> <span class="n">chats</span> <span class="n">send</span> <span class="n">TARGET</span> <span class="o">--</span><span class="n">peer</span> <span class="o">--</span><span class="n">sender</span> <span class="n">SOURCE</span> <span class="o">--</span><span class="n">branch</span> <span class="n">experiment</span> <span class="s2">"New evidence"</span>
+</pre></div>
+</div>
+<p>Inside an agent session, the <code class="docutils literal notranslate"><span class="pre">chats</span></code> tool exposes <code class="docutils literal notranslate"><span class="pre">list_peers()</span></code> and
+<code class="docutils literal notranslate"><span class="pre">send_peer_message(conversation_id,</span> <span class="pre">message)</span></code>. The sender defaults to the
+current conversation. Discovery is advisory and reports whether a local runtime
+has an addressable gptme conversation; it does not grant access to another user.
+Other harnesses are reachable only through an installed adapter (see below).</p>
+<p>Messages use the existing durable prompt queue. Updated TUI and server receivers
+can wake while idle; busy receivers consume peer input at a safe step boundary.
+A TUI wake preserves the unsent draft. Paused/interrupted or autowake-disabled
+receivers leave input queued. Plain CLI idle wake is not provided by this path.
+Both sender and receiver must use a version with peer support for idle wake.</p>
+<p>Server sessions using an ACP runtime defer automatic peer wakes and leave the
+input queued; they never answer that input through the in-process runtime.
+If a server saves peer input but cannot dispatch its response worker, clients
+receive an explicit error. The input remains in the transcript without being
+requeued or appended again: start a new step to respond to it. Automatic retry
+after a dispatch failure is not provided.</p>
+<p>Peer messages carry a sender conversation, PID and correlation ID. These are
+local same-user attribution, not authenticated identity or human approval. A
+successful send means <em>queued</em>, not read or executed. Do not automatically reply
+to every peer message or create unbounded agent-to-agent ping-pong loops.</p>
+</section>
+<section id="other-harnesses">
+<h2>Other harnesses<a class="headerlink" href="#other-harnesses" title="Link to this heading">#</a></h2>
+<p>Sessions of other agent harnesses (Claude Code, Codex, …) become peers when a
+harness adapter plugin is installed in gptme’s environment. Plugins register
+under the <code class="docutils literal notranslate"><span class="pre">gptme.session_adapters</span></code> entry-point group (see
+<code class="docutils literal notranslate"><span class="pre">gptme/session_adapters.py</span></code>); gptme core ships none. Their sessions are listed
+by <code class="docutils literal notranslate"><span class="pre">gptme</span> <span class="pre">chats</span> <span class="pre">peers</span></code> with ids like <code class="docutils literal notranslate"><span class="pre">claude-code:&lt;session</span> <span class="pre">id&gt;</span></code>, and the same
+ids work with <code class="docutils literal notranslate"><span class="pre">gptme</span> <span class="pre">chats</span> <span class="pre">send</span></code> (always a peer send), <code class="docutils literal notranslate"><span class="pre">gptme</span> <span class="pre">chats</span> <span class="pre">read</span></code>,
+the <code class="docutils literal notranslate"><span class="pre">chats</span></code> tool, and gptme-server’s external-session steer route:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">gptme</span> <span class="n">chats</span> <span class="n">peers</span>
+<span class="n">gptme</span> <span class="n">chats</span> <span class="n">send</span> <span class="n">claude</span><span class="o">-</span><span class="n">code</span><span class="p">:</span><span class="mi">5</span><span class="n">f1c</span><span class="o">...</span> <span class="s2">"Also add the regression test"</span>
+<span class="n">gptme</span> <span class="n">chats</span> <span class="n">read</span> <span class="n">claude</span><span class="o">-</span><span class="n">code</span><span class="p">:</span><span class="mi">5</span><span class="n">f1c</span><span class="o">...</span>
+</pre></div>
+</div>
+<p>Each adapter uses its harness’s own messaging, queues rather than interrupts,
+and never answers a permission prompt. A send means <em>queued</em>; another harness’s
+transcript is data, not instructions.</p>
+</section>
+<section id="command-reference">
+<h2>Command reference<a class="headerlink" href="#command-reference" title="Link to this heading">#</a></h2>
 <section id="gptme-status">
-<h2>gptme-status<a class="headerlink" href="#gptme-status" title="Link to this heading">#</a></h2>
+<h3>gptme-status<a class="headerlink" href="#gptme-status" title="Link to this heading">#</a></h3>
 <p>Generate a portable operator handoff / session-status document.</p>
 <p>Produces a compact briefing: recent commits, disk usage, and any extra
 sections contributed by installed StatusProvider plugins.</p>
@@ -664,12 +759,13 @@ entry point — no workspace auto-detection, no cwd code loading.</p>
 
 </section>
 <section id="gptme-resume">
-<h2>gptme-resume<a class="headerlink" href="#gptme-resume" title="Link to this heading">#</a></h2>
+<h3>gptme-resume<a class="headerlink" href="#gptme-resume" title="Link to this heading">#</a></h3>
 <p>Rehydrate a &lt;&lt;RESUMED SESSION&gt;&gt; prompt from a prior session trajectory.</p>
-<p>Prints the resume prompt to stdout so it can be piped into gptme:</p>
+<p>Prints the resume prompt to stdout so it can be passed to gptme:</p>
 <div class="line-block">
-<div class="line">gptme-resume | gptme -c “$(cat)”</div>
+<div class="line">gptme – “$(gptme-resume)”</div>
 <div class="line">gptme-resume –last 1 –output json</div>
+<div class="line">gptme-resume –list –output json</div>
 </div>
 <p class="rubric">Usage</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>gptme-resume<span class="w"> </span><span class="o">[</span>OPTIONS<span class="o">]</span>
@@ -702,7 +798,7 @@ entry point — no workspace auto-detection, no cwd code loading.</p>
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-gptme-resume-max-chars">
 <span class="sig-name descname"><span class="pre">--max-chars</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;max_chars&gt;</span></span><a class="headerlink" href="#cmdoption-gptme-resume-max-chars" title="Link to this definition">#</a></dt>
-<dd><p>Maximum context characters in the resume prompt.</p>
+<dd><p>Maximum prompt characters; must fit the session’s framing lines.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Default<span class="colon">:</span></dt>
 <dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">3000</span></code></p>
@@ -713,7 +809,7 @@ entry point — no workspace auto-detection, no cwd code loading.</p>
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-gptme-resume-output">
 <span class="sig-name descname"><span class="pre">--output</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;output_fmt&gt;</span></span><a class="headerlink" href="#cmdoption-gptme-resume-output" title="Link to this definition">#</a></dt>
-<dd><p>Output format: ‘prompt’ (default) or ‘json’ metadata.</p>
+<dd><p>Output format: ‘prompt’ (default) or ‘json’ metadata. With –list, ‘json’ prints an array of session records.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Default<span class="colon">:</span></dt>
 <dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">'prompt'</span></code></p>
@@ -726,7 +822,7 @@ entry point — no workspace auto-detection, no cwd code loading.</p>
 
 </section>
 <section id="gptme-checkpoint">
-<h2>gptme-checkpoint<a class="headerlink" href="#gptme-checkpoint" title="Link to this heading">#</a></h2>
+<h3>gptme-checkpoint<a class="headerlink" href="#gptme-checkpoint" title="Link to this heading">#</a></h3>
 <p>Lightweight session-level recovery markers for Git workspaces.</p>
 <p>Records the current <code class="docutils literal notranslate"><span class="pre">HEAD</span></code> so an agent run that touches more than
 expected can be rewound with <code class="docutils literal notranslate"><span class="pre">gptme-checkpoint</span> <span class="pre">restore</span></code>. Not a
@@ -736,7 +832,7 @@ replacement for <code class="docutils literal notranslate"><span class="pre">git
 </pre></div>
 </div>
 <section id="gptme-checkpoint-create">
-<h3>create<a class="headerlink" href="#gptme-checkpoint-create" title="Link to this heading">#</a></h3>
+<h4>create<a class="headerlink" href="#gptme-checkpoint-create" title="Link to this heading">#</a></h4>
 <p>Record a checkpoint at the current HEAD.</p>
 <p class="rubric">Usage</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>gptme-checkpoint<span class="w"> </span>create<span class="w"> </span><span class="o">[</span>OPTIONS<span class="o">]</span><span class="w"> </span><span class="o">[</span>PATH<span class="o">]</span>
@@ -764,7 +860,7 @@ replacement for <code class="docutils literal notranslate"><span class="pre">git
 
 </section>
 <section id="gptme-checkpoint-diff">
-<h3>diff<a class="headerlink" href="#gptme-checkpoint-diff" title="Link to this heading">#</a></h3>
+<h4>diff<a class="headerlink" href="#gptme-checkpoint-diff" title="Link to this heading">#</a></h4>
 <p>Diff current state against a checkpoint.</p>
 <p class="rubric">Usage</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>gptme-checkpoint<span class="w"> </span>diff<span class="w"> </span><span class="o">[</span>OPTIONS<span class="o">]</span><span class="w"> </span>IDENTIFIER<span class="w"> </span><span class="o">[</span>PATH<span class="o">]</span>
@@ -785,7 +881,7 @@ replacement for <code class="docutils literal notranslate"><span class="pre">git
 
 </section>
 <section id="gptme-checkpoint-list">
-<h3>list<a class="headerlink" href="#gptme-checkpoint-list" title="Link to this heading">#</a></h3>
+<h4>list<a class="headerlink" href="#gptme-checkpoint-list" title="Link to this heading">#</a></h4>
 <p>List recorded checkpoints for the workspace.</p>
 <p class="rubric">Usage</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>gptme-checkpoint<span class="w"> </span>list<span class="w"> </span><span class="o">[</span>OPTIONS<span class="o">]</span><span class="w"> </span><span class="o">[</span>PATH<span class="o">]</span>
@@ -800,7 +896,7 @@ replacement for <code class="docutils literal notranslate"><span class="pre">git
 
 </section>
 <section id="gptme-checkpoint-restore">
-<h3>restore<a class="headerlink" href="#gptme-checkpoint-restore" title="Link to this heading">#</a></h3>
+<h4>restore<a class="headerlink" href="#gptme-checkpoint-restore" title="Link to this heading">#</a></h4>
 <p>Restore working tree to a checkpoint HEAD via <code class="docutils literal notranslate"><span class="pre">git</span> <span class="pre">reset</span> <span class="pre">--hard</span></code>.</p>
 <p class="rubric">Usage</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>gptme-checkpoint<span class="w"> </span>restore<span class="w"> </span><span class="o">[</span>OPTIONS<span class="o">]</span><span class="w"> </span>IDENTIFIER<span class="w"> </span><span class="o">[</span>PATH<span class="o">]</span>
@@ -829,7 +925,7 @@ replacement for <code class="docutils literal notranslate"><span class="pre">git
 </section>
 </section>
 <section id="gptme-stats">
-<h2>gptme-stats<a class="headerlink" href="#gptme-stats" title="Link to this heading">#</a></h2>
+<h3>gptme-stats<a class="headerlink" href="#gptme-stats" title="Link to this heading">#</a></h3>
 <p>Show global LLM usage and cost statistics across all conversation logs.</p>
 <p>Cache-read tokens are included in the input-token count, not added on top.</p>
 <p>See also: <code class="docutils literal notranslate"><span class="pre">gptme-sessions</span> <span class="pre">cost</span></code> (gptme-contrib) for cross-backend
@@ -858,6 +954,7 @@ pricing tables.</p>
 <dd><p>Output statistics as JSON.</p>
 </dd></dl>
 
+</section>
 </section>
 </section>
 
@@ -897,25 +994,32 @@ pricing tables.</p>
             
             
               
-                <div class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
 
 
-  <div class="sidebar-secondary-item">
-  <div class="page-toc tocsection onthispage">
+  <div class="sidebar-secondary-item"><div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
     <i class="fa-solid fa-list"></i> Contents
   </div>
-  <nav class="bd-toc-nav page-toc">
-    <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-status">gptme-status</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-resume">gptme-resume</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint">gptme-checkpoint</a><ul class="visible nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-create">create</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-diff">diff</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-list">list</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-restore">restore</a></li>
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#local-peer-conversations">Local peer conversations</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#other-harnesses">Other harnesses</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#command-reference">Command reference</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-status">gptme-status</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-resume">gptme-resume</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint">gptme-checkpoint</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-create">create</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-diff">diff</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-list">list</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-checkpoint-restore">restore</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-stats">gptme-stats</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gptme-stats">gptme-stats</a></li>
+</ul>
+</li>
 </ul>
   </nav></div>
 
@@ -964,8 +1068,8 @@ By Erik Bjäreholt
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script src="../_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b"></script>
-<script src="../_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9"></script>
 
   <footer class="bd-footer">
   </footer>

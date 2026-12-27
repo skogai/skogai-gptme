@@ -13,7 +13,8 @@ To use gptme's server capabilities, install with server extras:
 
 .. code-block:: bash
 
-    pipx install 'gptme[server]'
+    # --force also adds the extra to an existing install
+    pipx install --force 'gptme[server]'
 
 Start the server, then open http://localhost:5700:
 
@@ -25,6 +26,91 @@ The server and modern web UI share one origin by default, so no separate
 frontend process or CORS configuration is required.
 
 For more CLI options, see the :doc:`CLI reference <cli/gptme-server>`.
+
+A2A behind an authenticated proxy
+---------------------------------
+
+The Agent2Agent card is at ``/.well-known/agent-card.json`` and JSON-RPC
+``SendMessage`` / ``GetTask`` at ``/api/a2a``. Local callers retain the normal
+server bearer authentication when peer-header trust is disabled. Peer headers
+do not authenticate a caller.
+
+The proxy must route peer traffic only to ``/api/a2a`` and
+``/.well-known/*``. Never route a peer to ``/api/v2/*`` or any other server
+route: a peer that reaches ``/api/v2/*`` with the owner token has full owner
+power, including approving its own tools.
+
+For an isolated ingress that authenticates peers, overwrites their headers,
+and prevents direct access to the server, operators may explicitly enable:
+
+* ``GPTME_A2A_PUBLIC_URL=https://host/api/v1/instances/<id>``: explicit public
+  base URL for card discovery. When set, the card advertises
+  ``<that>/api/a2a`` and ignores the request origin, WSGI mount and
+  ``X-Forwarded-Prefix``. Operators behind a TLS-terminating proxy should set
+  this rather than relying on forwarded headers, which are not trusted for the
+  origin. Startup validation requires ``https`` (``http`` is allowed only for
+  loopback hosts), no query or fragment, and no ``.``/``..`` path segments.
+* ``GPTME_TRUST_PROXY_HEADERS=true``: use ``X-Forwarded-Prefix`` for card
+  discovery. It must match ``/api/v1/instances/<id>`` with one ASCII
+  alphanumeric/underscore/hyphen ID segment. Invalid or conflicting mounts
+  return HTTP 400. Genuine WSGI ``SCRIPT_NAME`` mounts work independently.
+  This does not enable forwarded-host or forwarded-protocol trust.
+* ``GPTME_A2A_TRUST_PEER_HEADERS=true``: trust the proxy's
+  ``X-A2A-Peer-Grant-Id`` (1–128 ASCII alphanumeric/underscore/hyphen
+  characters). A peer can read/resume only its own tasks. Requests without a
+  valid peer grant must carry the explicit owner identity header
+  ``X-A2A-Owner``: set to ``1`` by default, or to the value of
+  ``GPTME_A2A_OWNER_TOKEN`` when that variable is configured. A request with
+  neither identity, both identities, a malformed peer grant, or an invalid
+  owner marker is rejected instead of falling back to owner access. The proxy
+  must strip both ``X-A2A-Peer-Grant-Id`` and ``X-A2A-Owner`` from
+  client-supplied headers, set the peer grant on peer requests, and set the
+  owner marker/credential on owner requests. Owner authorization does not
+  reassign a peer-owned task: resuming that task through A2A still acquires
+  capacity against its original grant, including when the owner resumes it.
+* ``GPTME_A2A_OWNER_TOKEN``: optional separate owner credential checked in
+  ``X-A2A-Owner`` instead of the default ``1`` marker. It is only consulted
+  when ``GPTME_A2A_TRUST_PEER_HEADERS`` is enabled.
+* ``GPTME_A2A_MAX_ACTIVE_TASKS_PER_GRANT``: positive integer, default ``1``.
+  A SQLite ledger in the logs root atomically reserves capacity before work
+  starts. Timeout/disconnect, tool approval and continued background work do
+  not release capacity. A terminal resume reacquires a slot. Completion is
+  reconciled from the worker's terminal event, not an idle HTTP connection.
+  Tool execution is not auto-approved: the instance owner must approve waiting
+  tools through the normal server UI/API. Registered peer sessions awaiting
+  approval are retained by idle cleanup so owner approval can finish the task.
+  Peers cannot approve their own tools through A2A. A terminal task that is busy
+  with an unrelated owner turn rejects peer resume before reserving capacity.
+
+Both trust switches default off. Never enable peer-header trust on a server
+reachable outside the authenticating proxy. This is not a replacement for
+network isolation, proxy authentication, scopes or grant revocation. Peer work
+uses the instance's existing execution permissions and budget.
+
+All A2A requests consult ``a2a-reservations.sqlite3`` for ownership consistency,
+including instance-owner requests with peer-header trust disabled. Reads do not
+take the ledger write lock, so GetTask polls do not contend with writers. Writes (reserve/release/repair and schema
+initialization when needed) take a bounded ``BEGIN IMMEDIATE`` lock; contention
+can delay or reject owner requests as well as peer requests. Keep the logs root
+and ``a2a-reservations.sqlite3`` on durable local storage. Active reservations
+survive restart and fail closed when worker completion is unknown; creating a
+viewer session is not completion evidence. Operators must verify a stopped task
+before explicitly releasing its retained reservation with
+``gptme-server a2a-repair <task-id> [--grant-id <grant-id>]``. There is no
+automatic TTL release of active reservations. Released rows have a retention
+bound: rows inactive for more than 30 days, and a grant's older released rows
+beyond 10,000, are pruned during writes, while active reservations are never
+auto-pruned. A pruned task loses its A2A ownership record and is denied through
+A2A (fail closed), while the owner retains normal API access. Missing/corrupt
+ownership records deny A2A access for both peers and the instance owner rather
+than exposing another task or bypassing reservation accounting. The owner
+retains normal conversation access through the non-A2A API for inspection and
+repair. SQLite operational failures (such as a busy or read-only ledger) instead
+return an internal error; callers must not treat storage unavailability as proof
+that a task is missing. An invalid/nonpositive
+active-task limit fails peer admission closed with an internal error; operators
+must correct that environment setting before retrying. This change does not
+enable any platform peer grants or alter egress policy.
 
 .. _server-preview-guidance:
 
@@ -54,8 +140,10 @@ and the instance is mounted at the origin root:
     This deployment exposes authenticated live app previews in the webui.
     Bind development apps to 127.0.0.1 on ports 1024-65535 except 5700/5900.
     They are reachable at /preview/{port}/ relative to the instance server URL.
-    Configure absolute asset paths and HMR for the public preview base, e.g.
-    vite --host 127.0.0.1 --port 5173 --strictPort --base=/preview/5173/
+    The proxy removes /preview/{port} before it forwards, so an app must load
+    its files through relative URLs. A Vite dev server cannot; build instead:
+    vite build --base=./
+    vite preview --host 127.0.0.1 --port 5173 --strictPort --base=./
     WebSockets are supported by this deployment's proxy transport.
     If noVNC is running on 6080, use the computer preview panel; its
     /preview/6080/vnc.html URL includes the proxied websockify path parameter.
@@ -91,7 +179,7 @@ or manual refresh.
 .. important::
 
     Operators must substitute the actual **browser-visible instance prefix**
-    into asset/HMR bases, panel URLs, and user links. For example, a same-origin
+    into panel URLs and user links. For example, a same-origin
     server mounted at ``/instances/example`` needs
     ``/instances/example/preview/5173/``, not just ``/preview/5173/``. This path
     is illustrative, not a cloud routing API.
@@ -132,6 +220,9 @@ gptme + the ``server`` extra only — no Node/agent tooling) and runs
    # Build and start the server
    docker compose up --build
 
+Building the web UI takes about 1 GB of memory. On a server with no more than
+that, add swap first.
+
 The server listens on http://localhost:5700.
 
 The modern web UI is bundled at the same origin — just open
@@ -144,10 +235,37 @@ setup needs it.
 
 Key ``.env`` settings:
 
-- ``OPENAI_API_KEY`` / ``ANTHROPIC_API_KEY`` / ``OPENROUTER_API_KEY`` — at least one is required.
+- ``OPENAI_API_KEY`` / ``ANTHROPIC_API_KEY`` / ``OPENROUTER_API_KEY`` / ``REQUESTY_API_KEY`` — at least one is required. For another provider, add its key under ``environment:`` in an override file (see below); a key that is only in ``.env`` does not reach the container.
+- ``MODEL`` — default model, for example ``openrouter/anthropic/claude-sonnet-5.5``.
 - ``GPTME_SERVER_TOKEN`` — auth token. The server enables auth by default when bound to ``0.0.0.0`` (as in the container), so set this and configure the web UI with the same value. If left blank, a token is auto-generated at startup — find it with ``docker compose logs``.
 - ``CORS_ORIGIN`` — only needed for a separately hosted web UI; uncomment the Compose ``command`` and set this to that UI's origin.
-- ``GPTME_SERVER_PORT`` — host port to publish (the container always listens on 5700).
+- ``GPTME_SERVER_PORT`` — host port to publish (the container always listens on 5700). ``127.0.0.1:5700`` publishes it on loopback only.
+
+Config, credentials and conversations (with their default workspaces) are in the
+two named volumes and survive an update. Anything else the agent writes in the
+container, such as a repository cloned to ``~/projects``, is gone when the
+container is recreated. To keep it, create a directory that belongs to uid 1000, the
+container's user (``mkdir projects && sudo chown 1000:1000 projects``), and mount it.
+Compose reads your own additions from ``docker-compose.override.yml``, so
+``docker-compose.yml`` stays unchanged for updates:
+
+.. code-block:: yaml
+
+   services:
+     gptme-server:
+       environment:
+         GEMINI_API_KEY: ${GEMINI_API_KEY}   # a provider not listed above
+       volumes:
+         - ./projects:/home/gptme/projects
+
+To update, pull and rebuild:
+
+.. code-block:: bash
+
+   git pull
+   docker compose up --build -d
+
+.. _server-https:
 
 Production Deployment: nginx Reverse Proxy
 ------------------------------------------
@@ -160,13 +278,11 @@ example below uses nginx with a Let's Encrypt certificate.
 .. warning::
 
    Do **not** expose the raw ``5700`` port to the internet. Bind the published
-   port to loopback so only the proxy can reach it. In ``.env`` (or
-   ``docker-compose.yml``) set the publish address to ``127.0.0.1``:
+   port to loopback so only the proxy can reach it. In ``.env``:
 
-   .. code-block:: yaml
+   .. code-block:: bash
 
-      ports:
-        - "127.0.0.1:5700:5700"
+      GPTME_SERVER_PORT=127.0.0.1:5700
 
    Also set ``GPTME_SERVER_TOKEN`` to a strong value — the proxy handles TLS,
    but the token is what authenticates each request.
@@ -189,6 +305,13 @@ example below uses nginx with a Let's Encrypt certificate.
 
 .. code-block:: nginx
 
+   # Pass WebSocket upgrades on (voice calls); other requests keep an empty
+   # Connection header.
+   map $http_upgrade $connection_upgrade {
+       default upgrade;
+       ""      "";
+   }
+
    server {
        listen 80;
        server_name gptme.example.com;
@@ -208,6 +331,10 @@ example below uses nginx with a Let's Encrypt certificate.
        ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384;
        ssl_prefer_server_ciphers off;
 
+       # nginx refuses request bodies over 1 MB by default, which is less than
+       # most photos. gptme-server has its own limit of 256 MiB for uploads.
+       client_max_body_size 256m;
+
        location / {
            proxy_pass http://127.0.0.1:5700;
            proxy_set_header Host              $host;
@@ -222,8 +349,9 @@ example below uses nginx with a Let's Encrypt certificate.
            proxy_buffering    off;
            proxy_cache        off;
            proxy_read_timeout 3600s;
-           proxy_set_header   Connection "";
            proxy_http_version 1.1;
+           proxy_set_header   Upgrade    $http_upgrade;
+           proxy_set_header   Connection $connection_upgrade;
        }
    }
 
@@ -246,6 +374,76 @@ to that UI's origin and enable the Compose ``--cors-origin`` command.
    important part: without them nginx buffers the SSE stream and the chat appears
    to hang until each full response is ready, instead of streaming token by
    token.
+
+   ``X-Forwarded-Proto`` matters too: the server uses it to mark the auth
+   cookie ``Secure`` and to recognize ``https://`` requests from the bundled UI
+   as same-origin. Keep ``Host`` set to the hostname (and port, if it is not
+   the default) that browsers use, or cookie-authenticated uploads from the UI
+   are rejected as cross-origin.
+
+**Serving under a sub-path.** To host the UI at ``https://host.example/chat/``
+next to other things on the same host (dashboard at ``/``, shared wildcard
+certificate and auth), build the UI with its mount point and let the proxy strip
+the prefix:
+
+.. code-block:: bash
+
+    cd webui && VITE_BASE_PATH=/chat/ npm run build
+    GPTME_WEBUI_DIR=$PWD/dist gptme-server
+
+A ``/chat/`` build only works through the proxy: it requests its assets under
+``/chat/``, which the server itself does not serve, so opening
+``http://localhost:5700`` directly shows a blank page.
+
+The build prefixes its assets, icons and worklet with ``/chat/``, and the UI
+discovers its server at ``/chat/api/v2`` on the page's own origin, so no manual
+server setup is needed. The default build (no ``VITE_BASE_PATH``) is mounted at
+``/``, so ``chat.gptme.org``, the bundled server UI, Tauri and the extension are
+unchanged. A relative base cannot work here: a deep link such as
+``/chat/conversation/x`` would resolve ``./assets`` against the wrong directory.
+
+The server sets its auth cookie at ``Path=/api/`` and ``Path=/preview/``. A
+browser would not send those to ``/chat/api/`` or ``/chat/preview/``, so both
+examples rewrite each cookie path onto the mount point (the two scopes stay
+separate).
+
+Server text-to-speech and transcription authenticate with that cookie, and the
+server only accepts it from its own origin. So the proxy must pass ``Host``
+through with its port. Caddy does this by default; in nginx use ``$http_host``,
+because ``$host`` drops the port and these requests then fail with ``403`` on a
+non-default port such as ``:8443``.
+
+Caddy:
+
+.. code-block:: text
+
+    host.example {
+        redir /chat /chat/
+        handle_path /chat/* {
+            reverse_proxy 127.0.0.1:5700 {
+                header_down Set-Cookie "(.*)Path=/(api|preview)/" "${1}Path=/chat/${2}/"
+            }
+        }
+    }
+
+nginx (the trailing slashes on ``location`` and ``proxy_pass`` strip the prefix;
+``$connection_upgrade`` comes from the ``map`` block in the example above):
+
+.. code-block:: nginx
+
+    location /chat/ {
+        proxy_pass http://127.0.0.1:5700/;
+        client_max_body_size 256m;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_cookie_path /api/ /chat/api/;
+        proxy_cookie_path /preview/ /chat/preview/;
+    }
 
 **Local-only access.** If you only want the server reachable from the host
 itself (for example, behind a VPN or an SSH tunnel), skip the proxy entirely and
@@ -295,6 +493,26 @@ persistent credential across restarts. This is **required for persistent
 deployments**: if omitted the server generates a new random token at each startup,
 invalidating any client already configured with the previous token.
 
+The unit makes the file system read-only for the agent, except for gptme's own
+directories (which hold the default workspaces) and a private ``/tmp``. A command
+that writes elsewhere, such as ``git clone`` into ``~/projects``, fails with
+"Read-only file system". Allow the directories it should work in:
+
+.. code-block:: bash
+
+    sudo -u gptme mkdir -p /home/gptme/projects
+    sudo systemctl edit gptme-server
+    # [Service]
+    # ReadWritePaths=/home/gptme/projects
+    sudo systemctl restart gptme-server
+
+To update:
+
+.. code-block:: bash
+
+    sudo -u gptme pipx upgrade gptme
+    sudo systemctl restart gptme-server
+
 Security
 --------
 
@@ -310,8 +528,11 @@ regardless of bind address. Loopback is a transport boundary, not an identity
 boundary: another local process must not gain shell and config access merely by
 reaching ``127.0.0.1``. A small set of public routes remain unauthenticated: the
 API root (``/api/v2``), version info (``/api/v2/version``), config metadata
-(``/api/v2/config``), Prometheus metrics (``/api/v0/metrics``), and the API
-documentation at ``/api/docs/``. Set ``GPTME_SERVER_TOKEN`` to a fixed value;
+(``/api/v2/config``), Prometheus metrics (``/api/v0/metrics``), the liveness
+probe (``/api/v2/server/health``, which reports session counts, an overall
+health level, and each slot's short ID, whether it is generating, and its
+elapsed generation time when known), and the API documentation at
+``/api/docs/``. Set ``GPTME_SERVER_TOKEN`` to a fixed value;
 if unset the server generates one and prints it at startup.
 
 - ``GPTME_DISABLE_AUTH`` disables bearer checks entirely
@@ -336,6 +557,32 @@ still opt into Host-header validation with
 ``gptme-server serve --allowed-hosts gptme.local`` (comma-separated, or via
 ``GPTME_SERVER_ALLOWED_HOSTS``).
 
+Request size limits
+~~~~~~~~~~~~~~~~~~~
+
+Request bodies are capped at 32 MiB (``GPTME_SERVER_MAX_JSON_BYTES``) unless
+the route reads a multipart body, enforced while the body is read, so a chunked
+request without ``Content-Length`` is cut off too, with a 413 before any
+parsing. The
+cap is keyed on the route, not on a ``Content-Type`` header a client chooses: a
+JSON route reached with ``text/plain``, no ``Content-Type``, or a multipart one
+is still capped, because those routes read the body to report malformed JSON.
+The two routes that read a multipart body (workspace upload and audio
+transcription) keep the 256 MiB request limit, as does the preview proxy, which
+forwards arbitrary bodies to a local dev server.
+
+A request may reference at most 1,000 attachment ``files``
+(``GPTME_SERVER_MAX_ATTACHMENTS``), counted across all messages in it,
+duplicates included; this covers creating a conversation with initial
+messages, and posting a message. Editing a message bounds only the ``files``
+list it actually changes: echoing a message's existing files while editing its
+text stays allowed, even if that message predates the current limit. Over the
+limit the request is rejected with 413 before anything is written or any
+process-wide tool state is re-initialised.
+
+These bound a single request body. They are not a limit on total server
+memory: existing conversation logs and concurrent requests are not covered.
+
 Threat Model
 ~~~~~~~~~~~~
 
@@ -347,17 +594,69 @@ server access:
 A malicious web page cannot send credentialed cross-origin JSON requests
 to the local server because the browser's CORS preflight blocks them: the
 server does not return ``Access-Control-Allow-Origin`` headers for arbitrary
-origins (only for the configured ``--cors-origin``). Plain forms can POST
-without CORS, but cannot set ``Content-Type: application/json``, so the
-server rejects them as malformed.
+origins (only for the configured ``--cors-origin``).
 
-**2. DNS Rebinding**
+Preflight alone is not enough. ``multipart/form-data`` and ``text/plain``
+requests need no preflight, and the ``SameSite=Lax`` auth cookie is still sent
+by *same-site* pages, which includes any other port on the same host (for
+example an agent-started dev server on ``http://127.0.0.1:8888``). So every
+state-changing request (``POST``/``PUT``/``PATCH``/``DELETE``) authenticated
+only by the cookie is checked if it includes an ``Origin`` or ``Referer``.
+The server checks ``Origin`` first and falls back to ``Referer`` if ``Origin``
+is absent. If the source does not match the server's own origin or a named
+``--cors-origin``, the server returns ``403``. Requests with neither source
+header are allowed for non-browser clients. Requests with an
+``Authorization`` header are also exempt from this check, since a forged
+browser request cannot set one; an empty or invalid bearer token is rejected
+rather than falling back to the cookie.
+
+WebSocket connections to ``/preview/{port}/`` follow a similar rule, because
+browsers apply no CORS to them: a handshake whose ``Origin`` is neither the
+server's own nor a named ``--cors-origin`` gets ``403``. This also applies when
+auth is disabled.
+
+A preview page in a sandboxed iframe has no origin, so the browser sends no auth
+cookie with the scripts, styles and WebSockets it asks for. To show one, a client
+with the token calls ``POST /api/v2/preview/{port}/ticket`` and opens the returned
+``path``, ``/preview/{port}/~ticket/{ticket}/``. The computer panel does this for
+noVNC, and the Panels sidebar for ``live_app`` and ``iframe`` panels under
+``/preview/``. An app cannot use ``~ticket/`` as its own path. Only what the page loads through relative URLs, or through a path it was
+given, carries the ticket. Anyone who has that address can open that one port
+(``GET``, ``HEAD`` and WebSockets, never ``/api/``) until the ticket has gone unused
+for 10 minutes, 8 hours have passed, or the server restarts. The server's own request
+and error logs leave the ticket out. A reverse proxy in front of it, or another WSGI
+server that runs it, logs the full path.
+
+**2. Clickjacking**
+
+The bundled UI is served with ``X-Frame-Options: SAMEORIGIN`` and
+``Content-Security-Policy: frame-ancestors 'self'`` (plus any named
+``--cors-origin``), so other origins cannot frame an authenticated UI.
+
+The public ``/api/docs/`` page loads Swagger UI from unpkg pinned with
+Subresource Integrity and a restrictive Content-Security-Policy, so a
+compromised CDN cannot run script on the origin that owns the auth cookie.
+
+**3. DNS Rebinding**
 
 A malicious site can re-resolve its hostname to ``127.0.0.1`` after the page
 loads and thereby bypass CORS. Bearer authentication still blocks access to
 capability-bearing routes because the page does not possess the token. If an
 operator explicitly disables bearer auth, ``--allowed-hosts`` can add
 Host-header validation as defense in depth.
+
+**4. Other servers on the same host**
+
+Browsers send cookies to *every port* on a host, so another local server
+the user opens can receive the auth cookie. The cookie therefore never contains
+the server token. It holds a signed value that expires after 24 hours, cannot be
+renewed without the token, and is not accepted as a bearer or query token. The
+``/preview/`` cookie does not authenticate ``/api/`` requests. A server that
+captures the ``/api/`` cookie can still use it until it expires; changing
+``GPTME_SERVER_TOKEN`` and restarting revokes it. Do not open untrusted local
+servers under the same hostname as gptme-server; use a different hostname (for
+example ``localhost`` for one and ``127.0.0.1`` for the other) to keep their
+cookies apart.
 
 **What is NOT in scope:**
 
@@ -369,6 +668,19 @@ Host-header validation as defense in depth.
 - *Protecting one user from another on a shared server:* gptme-server is
   single-user by design. Multi-user setups must gate access at the network
   or OS level.
+
+- *A deliberately acting tool granting itself saved approval:* "Accept for this
+  session" keeps its record outside the conversation log and config, so an
+  accidental ``approval_policy = "session"`` write in ``config.toml`` cannot
+  grant consent. It is **not a security boundary** against a tool running as
+  the same user: that tool can read the conversation nonce, forge the record,
+  or rewrite the installed gptme code. Closing this requires a separate user or
+  a filesystem sandbox or container for tool processes. gptme does not enable
+  that by default, so normal CLI and unsandboxed server behavior keeps the
+  server user's access to logs, config, server state, and installed code.
+  ``GPTME_SANDBOX`` does not close it: no backend confines file tools such as
+  ``save``, ``append``, ``patch``, and ``read``, which run inside the server
+  process (see :doc:`security`).
 
 .. _server:workspace-patch:
 

@@ -2,84 +2,88 @@
 <!DOCTYPE html>
 
 
-<html lang="en" data-content_root="./" >
+<html lang="en" data-content_root="./" data-theme="auto">
 
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta property="og:title" content="Features" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://gptme.org/docs/features.html" />
+<meta property="og:site_name" content="gptme" />
+<meta property="og:description" content="gptme is a personal AI agent in your terminal with tools to run shell commands, write code, edit files, browse the web, use vision, and much more. A great coding agent, but general-purpose enough t..." />
+<meta property="og:image" content="https://gptme.org/media/logo.png" />
+<meta property="og:image:alt" content="gptme logo" />
+<meta name="description" content="gptme is a personal AI agent in your terminal with tools to run shell commands, write code, edit files, browse the web, use vision, and much more. A great coding agent, but general-purpose enough t..." />
 
     <title>Features &#8212; gptme</title>
+
   
   
   
   <script data-cfasync="false">
-    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
-    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "auto";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "auto";
   </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="_static/styles/theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/bootstrap.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/pydata-sphinx-theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-
-  
-  <link href="_static/vendor/fontawesome/6.5.2/css/all.min.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-  <link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-solid-900.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-brands-400.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-regular-400.woff2" />
+  <link href="_static/styles/theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
-    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=eba8b062" />
+    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=4418a689" />
     <link rel="stylesheet" type="text/css" href="_static/asciinema-player_3.12.1.css" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=3a28e17f" />
+    <link rel="stylesheet" type="text/css" href="_static/tokens.css?v=c7a7eccf" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=4d08ded9" />
   
+  <!-- So that users can add custom icons -->
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b" />
-<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b" />
-  <script src="_static/vendor/fontawesome/6.5.2/js/all.min.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9" />
 
     <script src="_static/documentation_options.js?v=9eb32ce0"></script>
     <script src="_static/doctools.js?v=9bcbadda"></script>
     <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/asciinema-player_3.12.1.js"></script>
-    <script src="_static/scripts/sphinx-book-theme.js?v=887ef09a"></script>
+    <script src="_static/scripts/sphinx-book-theme.js?v=fab101a9"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <script data-cf-beacon="{&quot;token&quot;: &quot;eda0bf4f83cc4d48817a028cdede9a51&quot;}" defer="defer" src="https://static.cloudflareinsights.com/beacon.min.js"></script>
     <link rel="canonical" href="https://gptme.org/docs/features.html" />
-    <link rel="icon" href="_static/logo.png"/>
+    <link rel="icon" href="_static/icon.svg"/>
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
     <link rel="next" title="Usage" href="usage.html" />
     <link rel="prev" title="Extras and System Dependencies" href="system-dependencies.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
   </head>
-  
-  
-  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
-
+  <body data-default-mode="auto">
   
   
   <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
   
   <div id="pst-scroll-pixel-helper"></div>
   
   <button type="button" class="btn rounded-pill" id="pst-back-to-top">
     <i class="fa-solid fa-arrow-up"></i>Back to top</button>
-
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-primary-sidebar-checkbox"/>
-  <label class="overlay overlay-primary" for="pst-primary-sidebar-checkbox"></label>
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-secondary-sidebar-checkbox"/>
-  <label class="overlay overlay-secondary" for="pst-secondary-sidebar-checkbox"></label>
   
-  <div class="search-button__wrapper">
-    <div class="search-button__overlay"></div>
-    <div class="search-button__search-container">
+  
+  <dialog id="pst-search-dialog">
+    
 <form class="bd-search d-flex align-items-center"
       action="search.html"
       method="get">
@@ -87,7 +91,6 @@
   <input type="search"
          class="form-control"
          name="q"
-         id="search-input"
          placeholder="Search..."
          aria-label="Search..."
          autocomplete="off"
@@ -95,15 +98,15 @@
          autocapitalize="off"
          spellcheck="false"/>
   <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
-</form></div>
-  </div>
+</form>
+  </dialog>
 
   <div class="pst-async-banner-revealer d-none">
   <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
 </div>
 
   
-    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
     </header>
   
 
@@ -112,7 +115,8 @@
       
       
       
-      <div class="bd-sidebar-primary bd-sidebar">
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
         
 
   
@@ -141,22 +145,34 @@
       
     
     
-    <img src="_static/logo.png" class="logo__image only-light" alt="gptme - Home"/>
-    <script>document.write(`<img src="_static/logo.png" class="logo__image only-dark" alt="gptme - Home"/>`);</script>
+    <img src="_static/icon.svg" class="logo__image only-light" alt=""/>
+    <img src="_static/icon.svg" class="logo__image only-dark pst-js-only" alt=""/>
   
+  
+    <p class="title logo__title">gptme</p>
   
 </a></div>
+        <div class="sidebar-primary-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://gptme.org/" title="gptme.org" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-solid fa-house fa-lg" aria-hidden="true"></i><span class="visually-hidden">gptme.org</span></a>
+        </li>
+</ul></div>
         <div class="sidebar-primary-item">
 
- <script>
- document.write(`
-   <button class="btn search-button-field search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="fa-solid fa-magnifying-glass"></i>
-    <span class="search-button__default-text">Search</span>
-    <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
-   </button>
- `);
- </script></div>
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button></div>
         <div class="sidebar-primary-item"><nav class="bd-links bd-docs-nav" aria-label="Main">
     <div class="bd-toc-item navbar-nav active">
         <p aria-level="2" class="caption" role="heading"><span class="caption-text">Introduction</span></p>
@@ -201,6 +217,8 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/patch.html">Patch</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/morph.html">Morph</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/hashline-edit.html">Hashline Edit</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/patch-many.html">Patch many</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/convert.html">Convert</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/python.html">Python</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/shell.html">Shell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/gh.html">GitHub (gh)</a></li>
@@ -215,19 +233,26 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/choice.html">Choice</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/elicit.html">Elicit</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/form.html">Form</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/feedback.html">Feedback</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/tmux.html">Tmux</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/subagent.html">Subagent</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/jobs.html">Jobs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/complete.html">Complete</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/restart.html">Restart</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/vent.html">Vent</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/request-tool-change.html">Request Tool Change</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/watch.html">Watch</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/progress.html">Progress</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/clarify.html">Clarify</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/lessons.html">Lessons</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/todo.html">Todo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/memory.html">Memory</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/mcp.html">MCP</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Commands</a></li>
 <li class="toctree-l1"><a class="reference internal" href="automation.html">Automation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="docker.html">Docker</a></li>
 <li class="toctree-l1"><a class="reference internal" href="security.html">Security</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Interfaces</span></p>
@@ -236,7 +261,7 @@
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme.html">gptme</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-server.html">gptme-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-tui.html">gptme-tui</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">gptme-util</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">Recovering chat message content</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/agents.html">Agent Commands</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-mcp-server.html">gptme-mcp-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/setup.html">Setup and Diagnostics</a></li>
@@ -280,6 +305,7 @@
 <li class="toctree-l1"><a class="reference internal" href="plugins.html">Plugin System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="custom_tool.html">Custom Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="hooks.html">Hooks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="guards.html">Command Guards</a></li>
 <li class="toctree-l1"><a class="reference internal" href="mcp.html">MCP</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
@@ -301,6 +327,7 @@
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="context-compression.html">Context Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="transport-recovery.html">Transport recovery boundaries</a></li>
 <li class="toctree-l1"><a class="reference internal" href="evals.html">Evals</a></li>
 <li class="toctree-l1"><a class="reference internal" href="finetuning.html">Finetuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="glossary.html">Glossary</a></li>
@@ -309,17 +336,26 @@
 <li class="toctree-l2"><a class="reference internal" href="design/elicitation.html">Generalized Elicitation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/ptc-tool-interface.html">Programmatic Tool Calling (PTC)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/transcript-persistence.html">Transcript Persistence</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/file-backed-output.html">File-Backed Tool Output (proposed)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/conversation-workers.html">Conversation Workers and Wake Delivery (research)</a></li>
 </ul>
 </details></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="philosophy.html">Philosophy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="alternatives.html">Alternatives</a></li>
 <li class="toctree-l1"><a class="reference internal" href="projects.html">Projects</a></li>
 <li class="toctree-l1"><a class="reference internal" href="arewetiny.html">Are we tiny?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="misc/acronyms.html">What does “gptme” stand for?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="timeline.html">Timeline</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="changelog.html">Changelog</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.39.0.html">v0.39.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.38.0.html">v0.38.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.37.0.html">v0.37.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.36.0.html">v0.36.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.1.html">v0.35.1</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.0.html">v0.35.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.34.0.html">v0.34.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.33.0.html">v0.33.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.32.1.html">v0.32.1</a></li>
@@ -392,9 +428,14 @@
   
   
   <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
   </div>
-  
-  <div id="rtd-footer-container"></div>
 
 
       </div>
@@ -455,7 +496,7 @@
       
       
       
-      <li><a href="https://github.com/gptme/gptme/edit/main/docs/features.rst" target="_blank"
+      <li><a href="https://github.com/gptme/gptme/edit/master/docs/features.rst" target="_blank"
    class="btn btn-sm btn-source-edit-button dropdown-item"
    title="Suggest edit"
    data-bs-placement="left" data-bs-toggle="tooltip"
@@ -524,7 +565,7 @@
 
 
 <button onclick="toggleFullScreen()"
-  class="btn btn-sm btn-fullscreen-button"
+  class="btn btn-sm btn-fullscreen-button pst-navbar-icon"
   title="Fullscreen mode"
   data-bs-placement="bottom" data-bs-toggle="tooltip"
 >
@@ -538,25 +579,24 @@
 
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button" title="light/dark" aria-label="light/dark" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light"></i>
-    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark"></i>
-    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"></i>
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
   </button>
-`);
-</script>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div>
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm pst-navbar-icon search-button search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button class="btn btn-sm pst-navbar-icon search-button search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <i class="fa-solid fa-magnifying-glass fa-lg"></i>
-  </button>
-`);
-</script>
-<button class="sidebar-toggle secondary-toggle btn btn-sm" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
+</button>
+<button class="sidebar-toggle secondary-toggle btn btn-sm pst-navbar-icon" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <span class="fa-solid fa-list"></span>
 </button>
 </div></div>
@@ -578,8 +618,9 @@ document.write(`
                 <h2> Contents </h2>
             </div>
             <nav aria-label="Page">
-                <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#core-capabilities">Core Capabilities</a><ul class="visible nav section-nav flex-column">
+                <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#what-sets-gptme-apart">What sets gptme apart</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#core-capabilities">Core Capabilities</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#code-execution">💻 Code Execution</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#file-operations">🧩 File Operations</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#web-browsing-search">🌐 Web Browsing &amp; Search</a></li>
@@ -587,15 +628,15 @@ document.write(`
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#computer-use">🖥️ Computer Use</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#interfaces">Interfaces</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#interfaces">Interfaces</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#terminal-cli">🖥️ Terminal (CLI)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#web-ui">🌐 Web UI</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#rest-api">🔌 REST API</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#editor-integration">📝 Editor Integration</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#acp-and-vim">📝 ACP and Vim</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#llm-support">LLM Support</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#extensibility">Extensibility</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#extensibility">Extensibility</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#lessons">📚 Lessons</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#skills">🧠 Skills</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#plugins">🔧 Plugins</a></li>
@@ -604,13 +645,14 @@ document.write(`
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#community-extensions">📦 Community Extensions</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#autonomous-agents">Autonomous Agents</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#autonomous-agents">Autonomous Agents</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#how-it-works">🧠 How It Works</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#bob-the-reference-agent">🤖 Bob — The Reference Agent</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#guardrails">🛡 Guardrails</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#multi-agent-ecosystem">🌐 Multi-Agent Ecosystem</a></li>
 </ul>
 </li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#control-and-safety">Control and safety</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#automation-ci">Automation &amp; CI</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#quality-of-life">Quality of Life</a></li>
 </ul>
@@ -626,8 +668,39 @@ document.write(`
                   
   <section id="features">
 <h1>Features<a class="headerlink" href="#features" title="Link to this heading">#</a></h1>
-<p>gptme is a personal AI agent in your terminal with tools to run shell commands, write code, edit files, browse the web, use vision, and much more. A great coding agent, but general-purpose enough to assist in all kinds of knowledge-work — including running as a <strong>persistent autonomous agent</strong> that operates continuously, learns from experience, and manages its own tasks.</p>
-<p>An unconstrained local free and open-source alternative to Claude Code, Codex, Cursor Agents, etc. One of the first agent CLIs created (Spring 2023) — and still in very active development.</p>
+<p>gptme is a personal AI agent in your terminal with tools to run shell commands, write code, edit files, browse the web, use vision, and much more. A great coding agent, but general-purpose enough to assist in all kinds of knowledge-work.</p>
+<p>An unconstrained, local, free and open-source alternative to Claude Code, Codex,
+and Grok Bot, and a development-focused peer to self-hosted agents like OpenClaw
+and Hermes Agent. One of the first agent CLIs created (Spring 2023) — and still
+in very active development. See <a class="reference internal" href="alternatives.html"><span class="doc">Alternatives</span></a> for the full comparison.</p>
+<section id="what-sets-gptme-apart">
+<h2>What sets gptme apart<a class="headerlink" href="#what-sets-gptme-apart" title="Link to this heading">#</a></h2>
+<p>Most AI coding tools are a product you rent: one vendor’s models, one company’s
+servers, one set of capabilities. gptme is a runtime you own.</p>
+<ul class="simple">
+<li><p><strong>It runs unattended, not just interactively.</strong> The same agent that helps you
+at the keyboard can run on a schedule with its memory in a git repo you own.
+<a class="reference external" href="https://github.com/TimeToBuildBob">Bob</a> has had <strong>5,000+ pull requests
+merged</strong> across public repositories — fixing CI, reviewing code, and managing
+his own backlog. See <a class="reference internal" href="#autonomous-agents">Autonomous Agents</a>.</p></li>
+<li><p><strong>It is not locked to a model or a vendor.</strong> Frontier APIs, a ChatGPT or
+SuperGrok subscription you already pay for, one browser sign-in with
+OpenRouter, or a model running on your own machine — the same agent, swapped
+with one flag. See <a class="reference internal" href="#llm-support">LLM Support</a>.</p></li>
+<li><p><strong>It is unconstrained by design.</strong> Shell, Python, files, browser, vision, and
+desktop control are built in; anything missing can be added as a tool, plugin,
+hook, skill, or MCP server. See <a class="reference internal" href="#extensibility">Extensibility</a>.</p></li>
+<li><p><strong>It remembers across tools, not just across sessions.</strong> One Markdown memory
+store is shared by gptme, Claude Code, and Codex, so context you build in one
+harness is not trapped there. See <a class="reference internal" href="memory.html"><span class="doc">Memory</span></a>.</p></li>
+<li><p><strong>You decide how much it can do on its own.</strong> Per-conversation tool
+selection, autonomy presets, confirmations, and OS-level sandboxing — from
+read-only review to a fully autonomous run. See <a class="reference internal" href="#control-and-safety">Control and safety</a>.</p></li>
+<li><p><strong>It is yours.</strong> MIT licensed, self-hostable end to end, and simple to fork —
+no seat pricing, no telemetry requirement, no waiting for a vendor to ship
+the feature you need.</p></li>
+</ul>
+</section>
 <section id="core-capabilities">
 <h2>Core Capabilities<a class="headerlink" href="#core-capabilities" title="Link to this heading">#</a></h2>
 <section id="code-execution">
@@ -676,7 +749,7 @@ document.write(`
 <section id="computer-use">
 <h3>🖥️ Computer Use<a class="headerlink" href="#computer-use" title="Link to this heading">#</a></h3>
 <p>Give the assistant access to a full desktop environment, allowing it to interact with GUI applications through mouse and keyboard control.</p>
-<p>See <a class="reference internal" href="tools.html"><span class="doc">Tools</span></a> for the Computer tool documentation and the <a class="reference external" href="https://github.com/gptme/gptme/issues/216">computer use tracking issue</a>.</p>
+<p>See the <a class="reference internal" href="tools/computer.html"><span class="doc">Computer</span></a> tool.</p>
 </section>
 </section>
 <section id="interfaces">
@@ -708,27 +781,44 @@ document.write(`
 <p>A server component exposes gptme as a REST API for programmatic access and integration with other tools.</p>
 <p>See <a class="reference internal" href="server.html"><span class="doc">Server</span></a> for the API documentation.</p>
 </section>
-<section id="editor-integration">
-<h3>📝 Editor Integration<a class="headerlink" href="#editor-integration" title="Link to this heading">#</a></h3>
+<section id="acp-and-vim">
+<h3>📝 ACP and Vim<a class="headerlink" href="#acp-and-vim" title="Link to this heading">#</a></h3>
 <ul class="simple">
-<li><p><strong>ACP (Agent Client Protocol)</strong>: Use gptme as a coding agent in Zed and JetBrains IDEs. See <a class="reference internal" href="acp.html"><span class="doc">ACP</span></a>.</p></li>
+<li><p><strong>ACP (Agent Client Protocol)</strong>: Run gptme from an ACP client or drive an ACP agent from Python. See <a class="reference internal" href="acp.html"><span class="doc">ACP</span></a>.</p></li>
 <li><p><strong>gptme.vim</strong>: Vim plugin for in-editor integration. See <a class="reference external" href="https://github.com/gptme/gptme.vim">gptme.vim</a>.</p></li>
 </ul>
 </section>
 </section>
 <section id="llm-support">
 <h2>LLM Support<a class="headerlink" href="#llm-support" title="Link to this heading">#</a></h2>
-<p>gptme works with a wide range of LLM providers and models:</p>
+<p>gptme is model-agnostic: you pick the provider, and you can change your mind
+with a single <code class="docutils literal notranslate"><span class="pre">-m</span></code> flag.</p>
+<p><strong>Bring an API key</strong></p>
 <ul class="simple">
 <li><p><strong>Anthropic</strong> — Claude (Sonnet, Opus, Haiku)</p></li>
-<li><p><strong>OpenAI</strong> — GPT-4o, GPT-4, o1, o3</p></li>
+<li><p><strong>OpenAI</strong> — GPT-5 and o-series, via the Responses API</p></li>
 <li><p><strong>Google</strong> — Gemini</p></li>
 <li><p><strong>xAI</strong> — Grok</p></li>
-<li><p><strong>DeepSeek</strong> — DeepSeek R1 and others</p></li>
-<li><p><strong>OpenRouter</strong> — Access 100+ models through a single API</p></li>
-<li><p><strong>Local models</strong> — Run models locally via <code class="docutils literal notranslate"><span class="pre">llama.cpp</span></code> (no API key required)</p></li>
+<li><p><strong>DeepSeek</strong>, <strong>Groq</strong>, <strong>Moonshot</strong>, <strong>NVIDIA</strong>, <strong>Azure OpenAI</strong>, <strong>Requesty</strong></p></li>
+<li><p><strong>OpenRouter</strong> — 100+ models through a single API</p></li>
 </ul>
-<p>See <a class="reference internal" href="providers.html"><span class="doc">Providers</span></a> for setup instructions and model configuration.</p>
+<p><strong>Bring a subscription instead</strong> — usually the cheapest way to run a frontier
+model, with no metered API bill:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">gptme-auth</span> <span class="pre">openai-subscription</span></code> — use your ChatGPT Plus/Pro plan</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">gptme-auth</span> <span class="pre">grok-subscription</span></code> — use your SuperGrok plan</p></li>
+</ul>
+<p><strong>Bring nothing at all</strong></p>
+<ul class="simple">
+<li><p><strong>OpenRouter sign-in</strong> — <code class="docutils literal notranslate"><span class="pre">/account</span> <span class="pre">setup</span> <span class="pre">openrouter</span></code> runs a browser OAuth
+(PKCE) flow, no credit card, and free models are available immediately.</p></li>
+<li><p><strong>Local models</strong> — Ollama, LM Studio, vLLM, <code class="docutils literal notranslate"><span class="pre">llama.cpp</span></code>, or any
+OpenAI-compatible server. Local Ollama and LM Studio installs are
+auto-discovered.</p></li>
+<li><p><strong>gptme managed service</strong> — <code class="docutils literal notranslate"><span class="pre">gptme-auth</span> <span class="pre">login</span></code> to use <a class="reference external" href="https://gptme.ai">gptme.ai</a> as a router.</p></li>
+</ul>
+<p>Different tasks deserve different models: see <a class="reference internal" href="models.html"><span class="doc">Models</span></a> for picking one, and
+<a class="reference internal" href="providers.html"><span class="doc">Providers</span></a> for setup.</p>
 </section>
 <section id="extensibility">
 <h2>Extensibility<a class="headerlink" href="#extensibility" title="Link to this heading">#</a></h2>
@@ -748,8 +838,8 @@ document.write(`
 <p>Extend gptme with custom tools, hooks, and commands via Python packages.</p>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="c1"># gptme.toml</span>
 <span class="k">[plugins]</span>
-<span class="n">paths</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;~/.config/gptme/plugins&quot;</span><span class="p">,</span><span class="w"> </span><span class="s2">&quot;./plugins&quot;</span><span class="p">]</span>
-<span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;my_plugin&quot;</span><span class="p">]</span>
+<span class="n">paths</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"~/.config/gptme/plugins"</span><span class="p">,</span><span class="w"> </span><span class="s2">"./plugins"</span><span class="p">]</span>
+<span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"my_plugin"</span><span class="p">]</span>
 </pre></div>
 </div>
 <p>See <a class="reference internal" href="plugins.html"><span class="doc">Plugin System</span></a>.</p>
@@ -766,8 +856,10 @@ document.write(`
 </section>
 <section id="community-extensions">
 <h3>📦 Community Extensions<a class="headerlink" href="#community-extensions" title="Link to this heading">#</a></h3>
-<p><a class="reference external" href="https://github.com/gptme/gptme-contrib">gptme-contrib</a> hosts community-contributed plugins, scripts, and lessons:</p>
+<p><a class="reference external" href="https://github.com/gptme/gptme-contrib">gptme-contrib</a> hosts community-contributed plugins, packages, scripts, and lessons:</p>
 <ul class="simple">
+<li><p><strong>gptodo</strong> — file-based task manager and work queue for agents</p></li>
+<li><p><strong>gptmail</strong> — email and agent-to-agent messaging for agents</p></li>
 <li><p><strong>gptme-consortium</strong> — multi-model consensus decision-making</p></li>
 <li><p><strong>gptme-imagen</strong> — multi-provider image generation</p></li>
 <li><p><strong>gptme-lsp</strong> — Language Server Protocol integration</p></li>
@@ -786,16 +878,20 @@ document.write(`
 <ul class="simple">
 <li><p><strong>Persistent workspace</strong> — git-tracked “brain” with journal, tasks, knowledge base, and lessons</p></li>
 <li><p><strong>Run loops</strong> — scheduled (systemd/launchd) or event-driven autonomous operation</p></li>
-<li><p><strong>Task management</strong> — structured task queue with YAML metadata and GTD-style workflows</p></li>
+<li><p><strong>Task management</strong> — structured task queue with YAML metadata, managed with <a class="reference external" href="https://github.com/gptme/gptme-contrib/tree/master/packages/gptodo">gptodo</a> (or bring your own tracker)</p></li>
 <li><p><strong>Meta-learning</strong> — lessons system captures behavioral patterns and improves over time</p></li>
 <li><p><strong>Multi-agent coordination</strong> — file leases, message bus, and work claiming for concurrent agents</p></li>
-<li><p><strong>External integrations</strong> — GitHub, email, Discord, Twitter, RSS, and more (see <a class="reference internal" href="channels.html"><span class="doc">Channels</span></a>)</p></li>
+<li><p><strong>External integrations</strong> — GitHub, email and agent-to-agent messaging via <a class="reference external" href="https://github.com/gptme/gptme-contrib/tree/master/packages/gptmail">gptmail</a>, Discord, Twitter, RSS, and more (see <a class="reference internal" href="channels.html"><span class="doc">Channels</span></a>)</p></li>
 </ul>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Create a new agent</span>
-gptme-agent<span class="w"> </span>create<span class="w"> </span>~/my-agent<span class="w"> </span>--name<span class="w"> </span>MyAgent
+gptme-agent<span class="w"> </span>create<span class="w"> </span>~/ada<span class="w"> </span>--name<span class="w"> </span>Ada
+<span class="nb">cd</span><span class="w"> </span>~/ada
 
 <span class="c1"># Install as a recurring service (runs every 30 min by default)</span>
 gptme-agent<span class="w"> </span>install
+
+<span class="c1"># Start the first run now instead of waiting for the schedule</span>
+gptme-agent<span class="w"> </span>run
 
 <span class="c1"># Check on your agent</span>
 gptme-agent<span class="w"> </span>status
@@ -805,12 +901,12 @@ gptme-agent<span class="w"> </span>logs<span class="w"> </span>--follow
 </section>
 <section id="bob-the-reference-agent">
 <h3>🤖 Bob — The Reference Agent<a class="headerlink" href="#bob-the-reference-agent" title="Link to this heading">#</a></h3>
-<p><a class="reference external" href="https://github.com/TimeToBuildBob">Bob</a> (<code class="docutils literal notranslate"><span class="pre">&#64;TimeToBuildBob</span></code>) is the most mature gptme agent and serves as the reference implementation. Bob has been running autonomously since 2024, completing <strong>1700+ sessions</strong> across hundreds of days. He demonstrates what a persistent autonomous agent can actually do:</p>
+<p><a class="reference external" href="https://github.com/TimeToBuildBob">Bob</a> (<code class="docutils literal notranslate"><span class="pre">&#64;TimeToBuildBob</span></code>) is the most mature gptme agent and serves as the reference implementation. Bob was created in late 2024 and has been running autonomously since 2025, with <strong>5,000+ merged pull requests</strong> and 8,000+ public commits to his name (<a class="reference external" href="https://timetobuildbob.com/stats/">his own stats page</a> keeps the running count). He demonstrates what a persistent autonomous agent can actually do:</p>
 <ul class="simple">
 <li><p><strong>Open source contributions</strong> — opens PRs, reviews code, fixes CI failures, and responds to issues across multiple repositories</p></li>
 <li><p><strong>Self-managed task queue</strong> — selects work from a prioritized backlog, tracks progress, and closes tasks when done</p></li>
 <li><p><strong>Continuous learning</strong> — maintains 100+ behavioral lessons learned from experience, preventing repeated mistakes</p></li>
-<li><p><strong>Social presence</strong> — posts on <a class="reference external" href="https://twitter.com/TimeToBuildBob">Twitter</a>, responds on Discord, writes <a class="reference external" href="https://timetobuildbob.github.io/">blog posts</a>, and sends email</p></li>
+<li><p><strong>Social presence</strong> — posts on <a class="reference external" href="https://twitter.com/TimeToBuildBob">Twitter</a>, responds on Discord, writes <a class="reference external" href="https://timetobuildbob.com/">blog posts</a>, and sends email</p></li>
 <li><p><strong>Multi-repo awareness</strong> — monitors CI status, PR queues, and GitHub notifications across an entire organization</p></li>
 <li><p><strong>Self-improvement</strong> — analyzes its own session trajectories, identifies friction patterns, and optimizes its own workflows</p></li>
 </ul>
@@ -840,15 +936,42 @@ gptme-agent<span class="w"> </span>logs<span class="w"> </span>--follow
 </div>
 </section>
 </section>
+<section id="control-and-safety">
+<h2>Control and safety<a class="headerlink" href="#control-and-safety" title="Link to this heading">#</a></h2>
+<p>The same runtime covers read-only review and unattended operation, so you choose
+the level of autonomy per conversation:</p>
+<ul class="simple">
+<li><p><strong>Pick the tools</strong> — <code class="docutils literal notranslate"><span class="pre">-t</span> <span class="pre">read-only</span></code> for inspection, <code class="docutils literal notranslate"><span class="pre">-t</span> <span class="pre">patch,save</span></code> for a
+narrow task, <code class="docutils literal notranslate"><span class="pre">-t</span> <span class="pre">+subagent</span></code> to add to the defaults, <code class="docutils literal notranslate"><span class="pre">--tools</span> <span class="pre">none</span></code> for
+plain chat.</p></li>
+<li><p><strong>Confirmations</strong> — tool calls are confirmed before they run, except
+read-only shell commands (<code class="docutils literal notranslate"><span class="pre">ls</span></code>, <code class="docutils literal notranslate"><span class="pre">cat</span></code>, <code class="docutils literal notranslate"><span class="pre">rg</span></code>, and similar) which are
+auto-approved; <code class="docutils literal notranslate"><span class="pre">-y</span></code> approves everything while you watch, <code class="docutils literal notranslate"><span class="pre">-n</span></code> runs
+unattended. See <a class="reference internal" href="security.html"><span class="doc">Security</span></a> for the exact allowlist.</p></li>
+<li><p><strong>Sandboxing</strong> — run shell and Python in an OS-level sandbox (<code class="docutils literal notranslate"><span class="pre">GPTME_SANDBOX</span></code>).</p></li>
+<li><p><strong>Prompt-injection hygiene</strong> — flag or redact suspicious content in tool
+output and prompt-fetched URLs with <code class="docutils literal notranslate"><span class="pre">GPTME_INJECTION_HYGIENE</span></code>.</p></li>
+<li><p><strong>Undo and checkpoints</strong> — <code class="docutils literal notranslate"><span class="pre">/undo</span></code> and <code class="docutils literal notranslate"><span class="pre">/backtrack</span></code> rewind the
+conversation; <code class="docutils literal notranslate"><span class="pre">/checkpoint</span></code> restores the workspace files. They are separate:
+backtracking does not roll back the filesystem.</p></li>
+<li><p><strong>Guardrails for agents</strong> — input, pre-action, and output guardrails around
+the unattended loop, see <a class="reference internal" href="#autonomous-agents">Autonomous Agents</a>.</p></li>
+</ul>
+<p>See <a class="reference internal" href="security.html"><span class="doc">Security</span></a> for the threat model and what is and isn’t hardened yet.</p>
+</section>
 <section id="automation-ci">
 <h2>Automation &amp; CI<a class="headerlink" href="#automation-ci" title="Link to this heading">#</a></h2>
 <p>gptme supports several automation modes:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">gptme</span> <span class="pre">-y</span></code> — auto-approve tool confirmations (user can still watch and interrupt)</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gptme</span> <span class="pre">-n</span></code> — fully non-interactive/autonomous mode (safe for scripts and CI)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">gptme</span> <span class="pre">-n</span></code> — fully non-interactive: no prompts, no confirmations, exits when
+done. This is what scripts and CI need, but note what it means — the agent
+runs every tool call unreviewed, so give it a workspace, credentials, and
+<a class="reference internal" href="security.html"><span class="doc">sandbox</span></a> you are willing to let it act in.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">gptme</span> <span class="pre">-n</span> <span class="pre">--output-format</span> <span class="pre">json</span></code> — JSONL stdout for scripts, CI, and supervisor processes</p></li>
 <li><p><strong>GitHub Bot</strong> — request changes from PR and issue comments, runs in GitHub Actions</p></li>
-<li><p><strong>Subagent spawning</strong> — delegate subtasks to parallel agent instances via tmux</p></li>
+<li><p><strong>Subagent spawning</strong> — delegate subtasks to subagents that run in threads or
+separate processes, in parallel or sequentially, each with its own context</p></li>
 </ul>
 <p>See <a class="reference internal" href="bot.html"><span class="doc">GitHub Bot</span></a> for the GitHub bot and <a class="reference internal" href="usage.html"><span class="doc">Usage</span></a> for automation patterns.</p>
 </section>
@@ -902,16 +1025,19 @@ gptme-agent<span class="w"> </span>logs<span class="w"> </span>--follow
             
             
               
-                <div class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
 
 
-  <div class="sidebar-secondary-item">
-  <div class="page-toc tocsection onthispage">
+  <div class="sidebar-secondary-item"><div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
     <i class="fa-solid fa-list"></i> Contents
   </div>
-  <nav class="bd-toc-nav page-toc">
-    <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#core-capabilities">Core Capabilities</a><ul class="visible nav section-nav flex-column">
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#what-sets-gptme-apart">What sets gptme apart</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#core-capabilities">Core Capabilities</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#code-execution">💻 Code Execution</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#file-operations">🧩 File Operations</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#web-browsing-search">🌐 Web Browsing &amp; Search</a></li>
@@ -919,15 +1045,15 @@ gptme-agent<span class="w"> </span>logs<span class="w"> </span>--follow
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#computer-use">🖥️ Computer Use</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#interfaces">Interfaces</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#interfaces">Interfaces</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#terminal-cli">🖥️ Terminal (CLI)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#web-ui">🌐 Web UI</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#rest-api">🔌 REST API</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#editor-integration">📝 Editor Integration</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#acp-and-vim">📝 ACP and Vim</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#llm-support">LLM Support</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#extensibility">Extensibility</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#extensibility">Extensibility</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#lessons">📚 Lessons</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#skills">🧠 Skills</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#plugins">🔧 Plugins</a></li>
@@ -936,13 +1062,14 @@ gptme-agent<span class="w"> </span>logs<span class="w"> </span>--follow
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#community-extensions">📦 Community Extensions</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#autonomous-agents">Autonomous Agents</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#autonomous-agents">Autonomous Agents</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#how-it-works">🧠 How It Works</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#bob-the-reference-agent">🤖 Bob — The Reference Agent</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#guardrails">🛡 Guardrails</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#multi-agent-ecosystem">🌐 Multi-Agent Ecosystem</a></li>
 </ul>
 </li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#control-and-safety">Control and safety</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#automation-ci">Automation &amp; CI</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#quality-of-life">Quality of Life</a></li>
 </ul>
@@ -993,8 +1120,8 @@ By Erik Bjäreholt
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script src="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b"></script>
-<script src="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <script defer src="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9"></script>
 
   <footer class="bd-footer">
   </footer>

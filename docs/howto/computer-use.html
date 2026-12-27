@@ -2,84 +2,88 @@
 <!DOCTYPE html>
 
 
-<html lang="en" data-content_root="../" >
+<html lang="en" data-content_root="../" data-theme="auto">
 
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta property="og:title" content="How to Automate GUIs with Computer Use" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://gptme.org/docs/howto/computer-use.html" />
+<meta property="og:site_name" content="gptme" />
+<meta property="og:description" content="Use gptme to control desktop applications, automate web forms, and capture screenshots with the computer and browser tools. Prerequisites: Install the required system tools before using computer co..." />
+<meta property="og:image" content="https://gptme.org/media/logo.png" />
+<meta property="og:image:alt" content="gptme logo" />
+<meta name="description" content="Use gptme to control desktop applications, automate web forms, and capture screenshots with the computer and browser tools. Prerequisites: Install the required system tools before using computer co..." />
 
     <title>How to Automate GUIs with Computer Use &#8212; gptme</title>
+
   
   
   
   <script data-cfasync="false">
-    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
-    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "auto";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "auto";
   </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="../_static/styles/bootstrap.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-
-  
-  <link href="../_static/vendor/fontawesome/6.5.2/css/all.min.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-  <link rel="preload" as="font" type="font/woff2" crossorigin href="../_static/vendor/fontawesome/6.5.2/webfonts/fa-solid-900.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="../_static/vendor/fontawesome/6.5.2/webfonts/fa-brands-400.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="../_static/vendor/fontawesome/6.5.2/webfonts/fa-regular-400.woff2" />
+  <link href="../_static/styles/theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
-    <link rel="stylesheet" type="text/css" href="../_static/styles/sphinx-book-theme.css?v=eba8b062" />
+    <link rel="stylesheet" type="text/css" href="../_static/styles/sphinx-book-theme.css?v=4418a689" />
     <link rel="stylesheet" type="text/css" href="../_static/asciinema-player_3.12.1.css" />
-    <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=3a28e17f" />
+    <link rel="stylesheet" type="text/css" href="../_static/tokens.css?v=c7a7eccf" />
+    <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=4d08ded9" />
   
+  <!-- So that users can add custom icons -->
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b" />
-  <script src="../_static/vendor/fontawesome/6.5.2/js/all.min.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9" />
 
     <script src="../_static/documentation_options.js?v=9eb32ce0"></script>
     <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/asciinema-player_3.12.1.js"></script>
-    <script src="../_static/scripts/sphinx-book-theme.js?v=887ef09a"></script>
+    <script src="../_static/scripts/sphinx-book-theme.js?v=fab101a9"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'howto/computer-use';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <script data-cf-beacon="{&quot;token&quot;: &quot;eda0bf4f83cc4d48817a028cdede9a51&quot;}" defer="defer" src="https://static.cloudflareinsights.com/beacon.min.js"></script>
     <link rel="canonical" href="https://gptme.org/docs/howto/computer-use.html" />
-    <link rel="icon" href="../_static/logo.png"/>
+    <link rel="icon" href="../_static/icon.svg"/>
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
     <link rel="next" title="How to Reuse Context with Skills" href="skills-workflows.html" />
     <link rel="prev" title="How to Run Parallel Research with Subagents" href="parallel-research.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
   </head>
-  
-  
-  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
-
+  <body data-default-mode="auto">
   
   
   <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
   
   <div id="pst-scroll-pixel-helper"></div>
   
   <button type="button" class="btn rounded-pill" id="pst-back-to-top">
     <i class="fa-solid fa-arrow-up"></i>Back to top</button>
-
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-primary-sidebar-checkbox"/>
-  <label class="overlay overlay-primary" for="pst-primary-sidebar-checkbox"></label>
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-secondary-sidebar-checkbox"/>
-  <label class="overlay overlay-secondary" for="pst-secondary-sidebar-checkbox"></label>
   
-  <div class="search-button__wrapper">
-    <div class="search-button__overlay"></div>
-    <div class="search-button__search-container">
+  
+  <dialog id="pst-search-dialog">
+    
 <form class="bd-search d-flex align-items-center"
       action="../search.html"
       method="get">
@@ -87,7 +91,6 @@
   <input type="search"
          class="form-control"
          name="q"
-         id="search-input"
          placeholder="Search..."
          aria-label="Search..."
          autocomplete="off"
@@ -95,15 +98,15 @@
          autocapitalize="off"
          spellcheck="false"/>
   <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
-</form></div>
-  </div>
+</form>
+  </dialog>
 
   <div class="pst-async-banner-revealer d-none">
   <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
 </div>
 
   
-    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
     </header>
   
 
@@ -112,7 +115,8 @@
       
       
       
-      <div class="bd-sidebar-primary bd-sidebar">
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
         
 
   
@@ -141,22 +145,34 @@
       
     
     
-    <img src="../_static/logo.png" class="logo__image only-light" alt="gptme - Home"/>
-    <script>document.write(`<img src="../_static/logo.png" class="logo__image only-dark" alt="gptme - Home"/>`);</script>
+    <img src="../_static/icon.svg" class="logo__image only-light" alt=""/>
+    <img src="../_static/icon.svg" class="logo__image only-dark pst-js-only" alt=""/>
   
+  
+    <p class="title logo__title">gptme</p>
   
 </a></div>
+        <div class="sidebar-primary-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://gptme.org/" title="gptme.org" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-solid fa-house fa-lg" aria-hidden="true"></i><span class="visually-hidden">gptme.org</span></a>
+        </li>
+</ul></div>
         <div class="sidebar-primary-item">
 
- <script>
- document.write(`
-   <button class="btn search-button-field search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="fa-solid fa-magnifying-glass"></i>
-    <span class="search-button__default-text">Search</span>
-    <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
-   </button>
- `);
- </script></div>
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button></div>
         <div class="sidebar-primary-item"><nav class="bd-links bd-docs-nav" aria-label="Main">
     <div class="bd-toc-item navbar-nav active">
         <p aria-level="2" class="caption" role="heading"><span class="caption-text">Introduction</span></p>
@@ -201,6 +217,8 @@
 <li class="toctree-l2"><a class="reference internal" href="../tools/patch.html">Patch</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/morph.html">Morph</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/hashline-edit.html">Hashline Edit</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/patch-many.html">Patch many</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/convert.html">Convert</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/python.html">Python</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/shell.html">Shell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/gh.html">GitHub (gh)</a></li>
@@ -215,19 +233,26 @@
 <li class="toctree-l2"><a class="reference internal" href="../tools/choice.html">Choice</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/elicit.html">Elicit</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/form.html">Form</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/feedback.html">Feedback</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/tmux.html">Tmux</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/subagent.html">Subagent</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/jobs.html">Jobs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/complete.html">Complete</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/restart.html">Restart</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/vent.html">Vent</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/request-tool-change.html">Request Tool Change</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/watch.html">Watch</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/progress.html">Progress</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/clarify.html">Clarify</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/lessons.html">Lessons</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/todo.html">Todo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../tools/memory.html">Memory</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../tools/mcp.html">MCP</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../commands.html">Commands</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../automation.html">Automation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../docker.html">Docker</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../security.html">Security</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Interfaces</span></p>
@@ -236,7 +261,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../cli/gptme.html">gptme</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../cli/gptme-server.html">gptme-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../cli/gptme-tui.html">gptme-tui</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../cli/gptme-util.html">gptme-util</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../cli/gptme-util.html">Recovering chat message content</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../cli/agents.html">Agent Commands</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../cli/gptme-mcp-server.html">gptme-mcp-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../cli/setup.html">Setup and Diagnostics</a></li>
@@ -280,6 +305,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../plugins.html">Plugin System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../custom_tool.html">Custom Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../hooks.html">Hooks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../guards.html">Command Guards</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../mcp.html">MCP</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
@@ -301,6 +327,7 @@
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../context-compression.html">Context Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../transport-recovery.html">Transport recovery boundaries</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../evals.html">Evals</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../finetuning.html">Finetuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../glossary.html">Glossary</a></li>
@@ -309,17 +336,26 @@
 <li class="toctree-l2"><a class="reference internal" href="../design/elicitation.html">Generalized Elicitation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../design/ptc-tool-interface.html">Programmatic Tool Calling (PTC)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../design/transcript-persistence.html">Transcript Persistence</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../design/file-backed-output.html">File-Backed Tool Output (proposed)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../design/conversation-workers.html">Conversation Workers and Wake Delivery (research)</a></li>
 </ul>
 </details></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../philosophy.html">Philosophy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../alternatives.html">Alternatives</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../projects.html">Projects</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../arewetiny.html">Are we tiny?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../misc/acronyms.html">What does “gptme” stand for?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../timeline.html">Timeline</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../changelog.html">Changelog</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.39.0.html">v0.39.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.38.0.html">v0.38.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.37.0.html">v0.37.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.36.0.html">v0.36.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.35.1.html">v0.35.1</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../releases/v0.35.0.html">v0.35.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../releases/v0.34.0.html">v0.34.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../releases/v0.33.0.html">v0.33.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../releases/v0.32.1.html">v0.32.1</a></li>
@@ -392,9 +428,14 @@
   
   
   <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
   </div>
-  
-  <div id="rtd-footer-container"></div>
 
 
       </div>
@@ -455,7 +496,7 @@
       
       
       
-      <li><a href="https://github.com/gptme/gptme/edit/main/docs/howto/computer-use.md" target="_blank"
+      <li><a href="https://github.com/gptme/gptme/edit/master/docs/howto/computer-use.md" target="_blank"
    class="btn btn-sm btn-source-edit-button dropdown-item"
    title="Suggest edit"
    data-bs-placement="left" data-bs-toggle="tooltip"
@@ -524,7 +565,7 @@
 
 
 <button onclick="toggleFullScreen()"
-  class="btn btn-sm btn-fullscreen-button"
+  class="btn btn-sm btn-fullscreen-button pst-navbar-icon"
   title="Fullscreen mode"
   data-bs-placement="bottom" data-bs-toggle="tooltip"
 >
@@ -538,25 +579,24 @@
 
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button" title="light/dark" aria-label="light/dark" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light"></i>
-    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark"></i>
-    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"></i>
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
   </button>
-`);
-</script>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div>
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm pst-navbar-icon search-button search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button class="btn btn-sm pst-navbar-icon search-button search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <i class="fa-solid fa-magnifying-glass fa-lg"></i>
-  </button>
-`);
-</script>
-<button class="sidebar-toggle secondary-toggle btn btn-sm" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
+</button>
+<button class="sidebar-toggle secondary-toggle btn btn-sm pst-navbar-icon" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <span class="fa-solid fa-list"></span>
 </button>
 </div></div>
@@ -578,13 +618,17 @@ document.write(`
                 <h2> Contents </h2>
             </div>
             <nav aria-label="Page">
-                <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#prerequisites">Prerequisites</a></li>
+                <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#prerequisites">Prerequisites</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#desktop-preview-on-macos">Desktop preview on macOS</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#optional-backends">Optional backends</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#validate-your-setup">Validate your setup</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#start-a-computer-use-session">Start a computer-use session</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#web-automation-structured-first">Web automation (structured-first)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#authenticated-sessions-save-and-reuse-login-state">Authenticated sessions (save and reuse login state)</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#desktop-native-app-control">Desktop / native app control</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#desktop-native-app-control">Desktop / native app control</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#accessibility-first-linux-at-spi2-macos">Accessibility-first (Linux AT-SPI2 / macOS)</a></li>
 </ul>
 </li>
@@ -615,7 +659,7 @@ with the computer and browser tools.</p>
 <section id="prerequisites">
 <h2>Prerequisites<a class="headerlink" href="#prerequisites" title="Link to this heading">#</a></h2>
 <p>Install the required system tools before using computer control:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Check what&#39;s missing and see fix suggestions</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Check what's missing and see fix suggestions</span>
 gptme-doctor
 
 <span class="c1"># Linux/X11</span>
@@ -627,9 +671,31 @@ brew<span class="w"> </span>install<span class="w"> </span>cliclick
 <span class="c1"># Then grant your terminal Screen Recording + Accessibility permissions in System Settings (macOS Ventura+) or System Preferences (older macOS)</span>
 </pre></div>
 </div>
+<p>The computer-use tool does not need Full Disk Access on macOS. Grant your terminal Screen Recording and Accessibility permissions; accessibility-first actions (<code class="docutils literal notranslate"><span class="pre">accessibility_tree</span></code>, <code class="docutils literal notranslate"><span class="pre">click_accessible_element</span></code>) drive System Events through AppleScript and may additionally prompt for Automation access.</p>
+<section id="desktop-preview-on-macos">
+<h3>Desktop preview on macOS<a class="headerlink" href="#desktop-preview-on-macos" title="Link to this heading">#</a></h3>
+<p>The <strong>Computer</strong> pane lists installed tools and checks Screen Recording and
+Accessibility separately. Opening the pane checks permissions. <strong>Start live
+preview</strong> begins capturing the connected server’s desktop about every two
+seconds. Viewing the desktop requires Screen Recording. Accessibility applies
+to control, and helpers such as <code class="docutils literal notranslate"><span class="pre">osascript</span></code> can have additional permissions.</p>
+<p>Use <strong>Request Screen Recording</strong> or <strong>Request Accessibility</strong> in the gptme
+desktop app, or open <strong>System Settings → Privacy &amp; Security</strong> on the Mac that
+runs the server. Select <strong>gptme</strong> for the bundled desktop app, or the app that
+launched <code class="docutils literal notranslate"><span class="pre">gptme-server</span></code> for a standalone server. If macOS asks you to quit and
+reopen that app after a grant, do so before using <strong>Check permissions</strong>.</p>
+<p>To verify a packaged installation, open <strong>Computer</strong> with Screen Recording
+disabled and confirm it shows <strong>Permission needed</strong> without a macOS prompt.
+Grant Screen Recording with Accessibility still off, reopen gptme if macOS asks,
+then select <strong>Start live preview</strong>. Confirm that a visible app window appears
+and updates in the pane. This exercises the bundled server and its
+<code class="docutils literal notranslate"><span class="pre">screencapture</span></code> subprocess.</p>
+</section>
+<section id="optional-backends">
+<h3>Optional backends<a class="headerlink" href="#optional-backends" title="Link to this heading">#</a></h3>
 <p>For web automation (structured ARIA snapshots), install Playwright:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Install gptme with browser support (provides the &#39;playwright&#39; CLI)</span>
-pip<span class="w"> </span>install<span class="w"> </span><span class="s2">&quot;gptme[browser]&quot;</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Install gptme with browser support (provides the 'playwright' CLI)</span>
+pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"gptme[browser]"</span>
 <span class="c1"># Install Playwright system browsers (required for snapshot_url, open_page, etc.)</span>
 playwright<span class="w"> </span>install<span class="w"> </span>chromium
 </pre></div>
@@ -655,6 +721,7 @@ install the AT-SPI2 stack:</p>
 fluxbox<span class="w"> </span><span class="p">&amp;</span><span class="w">   </span><span class="c1"># or any window manager</span>
 </pre></div>
 </div>
+</section>
 </section>
 <section id="validate-your-setup">
 <h2>Validate your setup<a class="headerlink" href="#validate-your-setup" title="Link to this heading">#</a></h2>
@@ -683,11 +750,11 @@ gptme-util<span class="w"> </span>computer<span class="w"> </span>latency<span c
 <section id="start-a-computer-use-session">
 <h2>Start a computer-use session<a class="headerlink" href="#start-a-computer-use-session" title="Link to this heading">#</a></h2>
 <p>The <code class="docutils literal notranslate"><span class="pre">computer-use</span></code> profile sets the right tool access and backend selection policy:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--agent-profile<span class="w"> </span>computer-use<span class="w"> </span><span class="s1">&#39;take a screenshot and describe what you see&#39;</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--agent-profile<span class="w"> </span>computer-use<span class="w"> </span><span class="s1">'take a screenshot and describe what you see'</span>
 </pre></div>
 </div>
 <p>Or enable the computer tool for a one-off task:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--tools<span class="w"> </span>+computer<span class="w"> </span><span class="s1">&#39;open Firefox, navigate to github.com, and take a screenshot&#39;</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--tools<span class="w"> </span>+computer<span class="w"> </span><span class="s1">'open Firefox, navigate to github.com, and take a screenshot'</span>
 </pre></div>
 </div>
 </section>
@@ -695,7 +762,7 @@ gptme-util<span class="w"> </span>computer<span class="w"> </span>latency<span c
 <h2>Web automation (structured-first)<a class="headerlink" href="#web-automation-structured-first" title="Link to this heading">#</a></h2>
 <p>For web targets, prefer structured ARIA snapshots over raw screenshots — they’re faster,
 cheaper, and more reliable when the page has a DOM you can address:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--agent-profile<span class="w"> </span>computer-use<span class="w"> </span><span class="s1">&#39;go to https://news.ycombinator.com, find the top story, and summarize it&#39;</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--agent-profile<span class="w"> </span>computer-use<span class="w"> </span><span class="s1">'go to https://news.ycombinator.com, find the top story, and summarize it'</span>
 </pre></div>
 </div>
 <p>gptme will automatically:</p>
@@ -706,12 +773,12 @@ cheaper, and more reliable when the page has a DOM you can address:</p>
 </ol>
 <p>Use <code class="docutils literal notranslate"><span class="pre">observe_web(url)</span></code> as a single-call shortcut — it calls <code class="docutils literal notranslate"><span class="pre">snapshot_url()</span></code> internally
 and optionally appends a screenshot in one call:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--agent-profile<span class="w"> </span>computer-use<span class="w"> </span><span class="s1">&#39;use observe_web() to read https://news.ycombinator.com and summarize the top story&#39;</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--agent-profile<span class="w"> </span>computer-use<span class="w"> </span><span class="s1">'use observe_web() to read https://news.ycombinator.com and summarize the top story'</span>
 </pre></div>
 </div>
 <p>Fill a form without screenshots:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--agent-profile<span class="w"> </span>computer-use<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span><span class="s1">&#39;go to the login form at http://localhost:3000/login, fill username &quot;alice&quot; and password &quot;hunter2&quot;, click submit&#39;</span>
+<span class="w">  </span><span class="s1">'go to the login form at http://localhost:3000/login, fill username "alice" and password "hunter2", click submit'</span>
 </pre></div>
 </div>
 </section>
@@ -721,21 +788,21 @@ and optionally appends a screenshot in one call:</p>
 save the session so future runs start already authenticated.</p>
 <p><strong>Step 1: Log in and save the session</strong></p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--agent-profile<span class="w"> </span>computer-use<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span><span class="s1">&#39;open https://x.com/login, fill username and password, click Log in, then call save_browser_state(&quot;~/.config/gptme/twitter-session.json&quot;)&#39;</span>
+<span class="w">  </span><span class="s1">'open https://x.com/login, fill username and password, click Log in, then call save_browser_state("~/.config/gptme/twitter-session.json")'</span>
 </pre></div>
 </div>
 <p>Or interactively from IPython inside a gptme session:</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">open_page</span><span class="p">(</span><span class="s2">&quot;https://x.com/login&quot;</span><span class="p">)</span>
-<span class="n">fill_element</span><span class="p">(</span><span class="s2">&quot;#username&quot;</span><span class="p">,</span> <span class="s2">&quot;yourhandle&quot;</span><span class="p">)</span>
-<span class="n">click_element</span><span class="p">(</span><span class="s2">&quot;text=Next&quot;</span><span class="p">)</span>
-<span class="n">fill_element</span><span class="p">(</span><span class="s2">&quot;[name=&#39;password&#39;]&quot;</span><span class="p">,</span> <span class="s2">&quot;yourpassword&quot;</span><span class="p">)</span>
-<span class="n">click_element</span><span class="p">(</span><span class="s2">&quot;text=Log in&quot;</span><span class="p">)</span>
-<span class="n">save_browser_state</span><span class="p">(</span><span class="s2">&quot;~/.config/gptme/twitter-session.json&quot;</span><span class="p">)</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">open_page</span><span class="p">(</span><span class="s2">"https://x.com/login"</span><span class="p">)</span>
+<span class="n">fill_element</span><span class="p">(</span><span class="s2">"#username"</span><span class="p">,</span> <span class="s2">"yourhandle"</span><span class="p">)</span>
+<span class="n">click_element</span><span class="p">(</span><span class="s2">"text=Next"</span><span class="p">)</span>
+<span class="n">fill_element</span><span class="p">(</span><span class="s2">"[name='password']"</span><span class="p">,</span> <span class="s2">"yourpassword"</span><span class="p">)</span>
+<span class="n">click_element</span><span class="p">(</span><span class="s2">"text=Log in"</span><span class="p">)</span>
+<span class="n">save_browser_state</span><span class="p">(</span><span class="s2">"~/.config/gptme/twitter-session.json"</span><span class="p">)</span>
 </pre></div>
 </div>
 <p><strong>Step 2: Load the session in future runs</strong></p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">GPTME_BROWSER_STORAGE_STATE</span><span class="o">=</span>~/.config/gptme/twitter-session.json
-gptme<span class="w"> </span>--agent-profile<span class="w"> </span>computer-use<span class="w"> </span><span class="s1">&#39;go to https://x.com/compose/tweet, type &quot;Hello from gptme!&quot;, and click Post&#39;</span>
+gptme<span class="w"> </span>--agent-profile<span class="w"> </span>computer-use<span class="w"> </span><span class="s1">'go to https://x.com/compose/tweet, type "Hello from gptme!", and click Post'</span>
 </pre></div>
 </div>
 <p>Every <code class="docutils literal notranslate"><span class="pre">open_page()</span></code>, <code class="docutils literal notranslate"><span class="pre">snapshot_url()</span></code>, and <code class="docutils literal notranslate"><span class="pre">read_url()</span></code> call will now start with
@@ -749,7 +816,7 @@ version control.</p>
 <section id="desktop-native-app-control">
 <h2>Desktop / native app control<a class="headerlink" href="#desktop-native-app-control" title="Link to this heading">#</a></h2>
 <p>For native apps or anything not reachable via a URL, the <code class="docutils literal notranslate"><span class="pre">computer</span></code> tool takes over:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--tools<span class="w"> </span>+computer<span class="w"> </span><span class="s1">&#39;open the calculator app, compute 137 * 42, and tell me the result&#39;</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--tools<span class="w"> </span>+computer<span class="w"> </span><span class="s1">'open the calculator app, compute 137 * 42, and tell me the result'</span>
 </pre></div>
 </div>
 <section id="accessibility-first-linux-at-spi2-macos">
@@ -757,30 +824,30 @@ version control.</p>
 <p>On Linux (with <code class="docutils literal notranslate"><span class="pre">python3-pyatspi</span></code> installed) and macOS, prefer accessibility-first
 interaction over pixel coordinates — it’s robust against window position and size changes:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Inspect the native accessibility tree of all open apps (no screenshot needed)</span>
-gptme<span class="w"> </span>--tools<span class="w"> </span>+computer<span class="w"> </span><span class="s1">&#39;use computer(&quot;accessibility_tree&quot;) to list the interactive elements in the open dialog&#39;</span>
+gptme<span class="w"> </span>--tools<span class="w"> </span>+computer<span class="w"> </span><span class="s1">'use computer("accessibility_tree") to list the interactive elements in the open dialog'</span>
 
 <span class="c1"># Click an element by role and name — no coordinates needed</span>
-gptme<span class="w"> </span>--tools<span class="w"> </span>+computer<span class="w"> </span><span class="s1">&#39;click the Save button using click_accessible_element&#39;</span>
+gptme<span class="w"> </span>--tools<span class="w"> </span>+computer<span class="w"> </span><span class="s1">'click the Save button using click_accessible_element'</span>
 </pre></div>
 </div>
 <p>In IPython inside a gptme session:</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># Linux: role names like &quot;push button&quot;, &quot;entry&quot;, &quot;check box&quot;</span>
-<span class="n">computer</span><span class="p">(</span><span class="s1">&#39;accessibility_tree&#39;</span><span class="p">)</span>
-<span class="n">computer</span><span class="p">(</span><span class="s1">&#39;click_accessible_element&#39;</span><span class="p">,</span> <span class="n">text</span><span class="o">=</span><span class="s1">&#39;push button:Save&#39;</span><span class="p">)</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># Linux: role names like "push button", "entry", "check box"</span>
+<span class="n">computer</span><span class="p">(</span><span class="s1">'accessibility_tree'</span><span class="p">)</span>
+<span class="n">computer</span><span class="p">(</span><span class="s1">'click_accessible_element'</span><span class="p">,</span> <span class="n">text</span><span class="o">=</span><span class="s1">'push button:Save'</span><span class="p">)</span>
 
 <span class="c1"># macOS: role names use AX prefix</span>
-<span class="n">computer</span><span class="p">(</span><span class="s1">&#39;accessibility_tree&#39;</span><span class="p">)</span>
-<span class="n">computer</span><span class="p">(</span><span class="s1">&#39;click_accessible_element&#39;</span><span class="p">,</span> <span class="n">text</span><span class="o">=</span><span class="s1">&#39;AXButton:Save&#39;</span><span class="p">)</span>
+<span class="n">computer</span><span class="p">(</span><span class="s1">'accessibility_tree'</span><span class="p">)</span>
+<span class="n">computer</span><span class="p">(</span><span class="s1">'click_accessible_element'</span><span class="p">,</span> <span class="n">text</span><span class="o">=</span><span class="s1">'AXButton:Save'</span><span class="p">)</span>
 </pre></div>
 </div>
 <p>Fall back to coordinate-based <code class="docutils literal notranslate"><span class="pre">left_click</span></code> only for apps without accessibility support
 (games, canvas UIs, some Electron apps).</p>
 <p>The observe-act-verify loop:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--tools<span class="w"> </span>+computer<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span><span class="s1">&#39;take a screenshot to see the current state&#39;</span><span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>-<span class="w"> </span><span class="s1">&#39;click the &quot;New File&quot; button at the top-left&#39;</span><span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>-<span class="w"> </span><span class="s1">&#39;type &quot;hello world&quot; then press Control+S&#39;</span><span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>-<span class="w"> </span><span class="s1">&#39;take a screenshot and confirm the file was saved&#39;</span>
+<span class="w">  </span><span class="s1">'take a screenshot to see the current state'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-<span class="w"> </span><span class="s1">'click the "New File" button at the top-left'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-<span class="w"> </span><span class="s1">'type "hello world" then press Control+S'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-<span class="w"> </span><span class="s1">'take a screenshot and confirm the file was saved'</span>
 </pre></div>
 </div>
 </section>
@@ -795,12 +862,12 @@ explicit observation intent — equivalent to <code class="docutils literal notr
 </pre></div>
 </div>
 <p>Take a screenshot and analyse what’s on screen:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--tools<span class="w"> </span>+computer,+vision<span class="w"> </span><span class="s1">&#39;screenshot the screen and describe any UI errors you see&#39;</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--tools<span class="w"> </span>+computer,+vision<span class="w"> </span><span class="s1">'screenshot the screen and describe any UI errors you see'</span>
 </pre></div>
 </div>
 <p>Verify a web page renders correctly:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--agent-profile<span class="w"> </span>computer-use<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span><span class="s1">&#39;open http://localhost:5173, take a screenshot, and check that the login button is visible&#39;</span>
+<span class="w">  </span><span class="s1">'open http://localhost:5173, take a screenshot, and check that the login button is visible'</span>
 </pre></div>
 </div>
 </section>
@@ -809,20 +876,20 @@ explicit observation intent — equivalent to <code class="docutils literal notr
 <p>Use <code class="docutils literal notranslate"><span class="pre">act_and_observe(action,</span> <span class="pre">...)</span></code> to perform an action and automatically get a screenshot
 once the screen settles — one call instead of separate action + wait + screenshot:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># From IPython inside a gptme session</span>
-<span class="n">msgs</span> <span class="o">=</span> <span class="n">act_and_observe</span><span class="p">(</span><span class="s2">&quot;left_click&quot;</span><span class="p">,</span> <span class="n">coordinate</span><span class="o">=</span><span class="p">(</span><span class="mi">760</span><span class="p">,</span> <span class="mi">540</span><span class="p">))</span>   <span class="c1"># click then observe</span>
-<span class="n">msgs</span> <span class="o">=</span> <span class="n">act_and_observe</span><span class="p">(</span><span class="s2">&quot;window_focus&quot;</span><span class="p">,</span> <span class="n">text</span><span class="o">=</span><span class="s2">&quot;Terminal&quot;</span><span class="p">)</span>        <span class="c1"># focus then observe</span>
-<span class="n">msgs</span> <span class="o">=</span> <span class="n">act_and_observe</span><span class="p">(</span><span class="s2">&quot;type&quot;</span><span class="p">,</span> <span class="n">text</span><span class="o">=</span><span class="s2">&quot;ls -la</span><span class="se">\n</span><span class="s2">&quot;</span><span class="p">)</span>               <span class="c1"># type then observe</span>
+<span class="n">msgs</span> <span class="o">=</span> <span class="n">act_and_observe</span><span class="p">(</span><span class="s2">"left_click"</span><span class="p">,</span> <span class="n">coordinate</span><span class="o">=</span><span class="p">(</span><span class="mi">760</span><span class="p">,</span> <span class="mi">540</span><span class="p">))</span>   <span class="c1"># click then observe</span>
+<span class="n">msgs</span> <span class="o">=</span> <span class="n">act_and_observe</span><span class="p">(</span><span class="s2">"window_focus"</span><span class="p">,</span> <span class="n">text</span><span class="o">=</span><span class="s2">"Terminal"</span><span class="p">)</span>        <span class="c1"># focus then observe</span>
+<span class="n">msgs</span> <span class="o">=</span> <span class="n">act_and_observe</span><span class="p">(</span><span class="s2">"type"</span><span class="p">,</span> <span class="n">text</span><span class="o">=</span><span class="s2">"ls -la</span><span class="se">\n</span><span class="s2">"</span><span class="p">)</span>               <span class="c1"># type then observe</span>
 </pre></div>
 </div>
 <p>Use <code class="docutils literal notranslate"><span class="pre">wait_for_change</span></code> after triggering actions when you need a longer timeout or more
 control than <code class="docutils literal notranslate"><span class="pre">act_and_observe</span></code>’s 3-second default:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--tools<span class="w"> </span>+computer<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span><span class="s1">&#39;click the submit button, then wait for the screen to change and describe the result&#39;</span>
+<span class="w">  </span><span class="s1">'click the submit button, then wait for the screen to change and describe the result'</span>
 </pre></div>
 </div>
 <p>Use <code class="docutils literal notranslate"><span class="pre">window_focus</span></code> when opening new windows so input goes to the right app:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gptme<span class="w"> </span>--tools<span class="w"> </span>+computer<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span><span class="s1">&#39;open a new terminal window, wait for it to appear, then run &quot;ls -la&quot;&#39;</span>
+<span class="w">  </span><span class="s1">'open a new terminal window, wait for it to appear, then run "ls -la"'</span>
 </pre></div>
 </div>
 </section>
@@ -834,11 +901,11 @@ the whole task to a subagent. All intermediate screenshots stay inside the subag
 context; only a text summary comes back to the parent:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># From IPython inside a gptme session with the computer tool enabled</span>
 <span class="n">result</span> <span class="o">=</span> <span class="n">computer_task</span><span class="p">(</span>
-    <span class="s2">&quot;Open Firefox, go to https://x.com/compose/tweet, &quot;</span>
-    <span class="s2">&quot;type &#39;Hello from gptme!&#39;, and click Tweet.&quot;</span><span class="p">,</span>
+    <span class="s2">"Open Firefox, go to https://x.com/compose/tweet, "</span>
+    <span class="s2">"type 'Hello from gptme!', and click Tweet."</span><span class="p">,</span>
     <span class="n">timeout</span><span class="o">=</span><span class="mi">120</span><span class="p">,</span>
 <span class="p">)</span>
-<span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="p">[</span><span class="s2">&quot;status&quot;</span><span class="p">],</span> <span class="n">result</span><span class="p">[</span><span class="s2">&quot;result&quot;</span><span class="p">])</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="p">[</span><span class="s2">"status"</span><span class="p">],</span> <span class="n">result</span><span class="p">[</span><span class="s2">"result"</span><span class="p">])</span>
 </pre></div>
 </div>
 <p>This is the “context-efficient tool-use loop until goal is achieved” pattern: rather
@@ -846,7 +913,7 @@ than having the parent accumulate dozens of screenshots and intermediate steps, 
 subagent runs the full loop internally and reports back a brief summary.</p>
 <p>If the task fails or you need the full step-by-step transcript:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">gptme.tools.subagent</span><span class="w"> </span><span class="kn">import</span> <span class="n">subagent_read_log</span>
-<span class="nb">print</span><span class="p">(</span><span class="n">subagent_read_log</span><span class="p">(</span><span class="n">result</span><span class="p">[</span><span class="s2">&quot;agent_id&quot;</span><span class="p">]))</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">subagent_read_log</span><span class="p">(</span><span class="n">result</span><span class="p">[</span><span class="s2">"agent_id"</span><span class="p">]))</span>
 </pre></div>
 </div>
 </section>
@@ -866,19 +933,19 @@ gptme-util<span class="w"> </span>computer<span class="w"> </span>video-frames<s
 </div>
 <p>From IPython inside a gptme session, use <code class="docutils literal notranslate"><span class="pre">start_recording()</span></code> for async control:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># Start recording, interact, then stop</span>
-<span class="n">rec</span> <span class="o">=</span> <span class="n">start_recording</span><span class="p">(</span><span class="s2">&quot;demo.mp4&quot;</span><span class="p">)</span>
-<span class="n">computer_task</span><span class="p">(</span><span class="s2">&quot;open Firefox, go to https://example.com, and describe the page&quot;</span><span class="p">)</span>
+<span class="n">rec</span> <span class="o">=</span> <span class="n">start_recording</span><span class="p">(</span><span class="s2">"demo.mp4"</span><span class="p">)</span>
+<span class="n">computer_task</span><span class="p">(</span><span class="s2">"open Firefox, go to https://example.com, and describe the page"</span><span class="p">)</span>
 <span class="n">path</span> <span class="o">=</span> <span class="n">rec</span><span class="o">.</span><span class="n">stop</span><span class="p">()</span>     <span class="c1"># saves the MP4</span>
-<span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Saved to </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Saved to </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
 <span class="c1"># Or as a context manager:</span>
-<span class="k">with</span> <span class="n">start_recording</span><span class="p">(</span><span class="s2">&quot;demo.mp4&quot;</span><span class="p">)</span> <span class="k">as</span> <span class="n">rec</span><span class="p">:</span>
-    <span class="n">computer_task</span><span class="p">(</span><span class="s2">&quot;open Firefox, navigate to https://x.com/compose/tweet, &quot;</span>
-                  <span class="s2">&quot;type &#39;Hello from gptme!&#39;, and click Tweet.&quot;</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="mi">120</span><span class="p">)</span>
+<span class="k">with</span> <span class="n">start_recording</span><span class="p">(</span><span class="s2">"demo.mp4"</span><span class="p">)</span> <span class="k">as</span> <span class="n">rec</span><span class="p">:</span>
+    <span class="n">computer_task</span><span class="p">(</span><span class="s2">"open Firefox, navigate to https://x.com/compose/tweet, "</span>
+                  <span class="s2">"type 'Hello from gptme!', and click Tweet."</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="mi">120</span><span class="p">)</span>
 <span class="nb">print</span><span class="p">(</span><span class="n">rec</span><span class="o">.</span><span class="n">output_path</span><span class="p">)</span>
 
 <span class="c1"># Fixed-duration, synchronous:</span>
-<span class="n">path</span> <span class="o">=</span> <span class="n">record_screen</span><span class="p">(</span><span class="s2">&quot;demo.mp4&quot;</span><span class="p">,</span> <span class="n">duration</span><span class="o">=</span><span class="mi">30</span><span class="p">)</span>
+<span class="n">path</span> <span class="o">=</span> <span class="n">record_screen</span><span class="p">(</span><span class="s2">"demo.mp4"</span><span class="p">,</span> <span class="n">duration</span><span class="o">=</span><span class="mi">30</span><span class="p">)</span>
 </pre></div>
 </div>
 <p>Recordings use H.264 with fast-start so they play directly in any browser.
@@ -899,8 +966,9 @@ on the right, so you can watch the agent work and take over when needed:</p>
 <li><p><strong>Chat only:</strong> <a class="reference external" href="http://localhost:8080">http://localhost:8080</a></p></li>
 <li><p><strong>Desktop only:</strong> <a class="reference external" href="http://localhost:6080/vnc.html">http://localhost:6080/vnc.html</a></p></li>
 </ul>
+<p>The chat asks for a token: the container prints it when it starts.</p>
 <p>The desktop toggles between view-only and interactive, and the screen is scaled
-for vision models. It needs Docker with X11 support and ports 6080 and 8080 free.
+for vision models. Ports 6080 and 8080 must be free.
 Use <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">computer</span> <span class="pre">record</span></code> inside the container to capture what the agent does.</p>
 </section>
 <section id="backend-selection-cheat-sheet">
@@ -1064,21 +1132,27 @@ clearest self-contained demonstration of what the tool can do when pointed at a 
             
             
               
-                <div class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
 
 
-  <div class="sidebar-secondary-item">
-  <div class="page-toc tocsection onthispage">
+  <div class="sidebar-secondary-item"><div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
     <i class="fa-solid fa-list"></i> Contents
   </div>
-  <nav class="bd-toc-nav page-toc">
-    <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#prerequisites">Prerequisites</a></li>
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#prerequisites">Prerequisites</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#desktop-preview-on-macos">Desktop preview on macOS</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#optional-backends">Optional backends</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#validate-your-setup">Validate your setup</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#start-a-computer-use-session">Start a computer-use session</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#web-automation-structured-first">Web automation (structured-first)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#authenticated-sessions-save-and-reuse-login-state">Authenticated sessions (save and reuse login state)</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#desktop-native-app-control">Desktop / native app control</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#desktop-native-app-control">Desktop / native app control</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#accessibility-first-linux-at-spi2-macos">Accessibility-first (Linux AT-SPI2 / macOS)</a></li>
 </ul>
 </li>
@@ -1139,8 +1213,8 @@ By Erik Bjäreholt
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script src="../_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b"></script>
-<script src="../_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9"></script>
 
   <footer class="bd-footer">
   </footer>

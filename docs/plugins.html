@@ -2,84 +2,88 @@
 <!DOCTYPE html>
 
 
-<html lang="en" data-content_root="./" >
+<html lang="en" data-content_root="./" data-theme="auto">
 
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta property="og:title" content="Plugin System" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://gptme.org/docs/plugins.html" />
+<meta property="og:site_name" content="gptme" />
+<meta property="og:description" content="The plugin system allows extending gptme with custom tools, hooks, and commands without modifying the core codebase. When to use plugins: For runtime integration (hooks, custom tools, commands). Fo..." />
+<meta property="og:image" content="https://gptme.org/media/logo.png" />
+<meta property="og:image:alt" content="gptme logo" />
+<meta name="description" content="The plugin system allows extending gptme with custom tools, hooks, and commands without modifying the core codebase. When to use plugins: For runtime integration (hooks, custom tools, commands). Fo..." />
 
     <title>Plugin System &#8212; gptme</title>
+
   
   
   
   <script data-cfasync="false">
-    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
-    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "auto";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "auto";
   </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="_static/styles/theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/bootstrap.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-<link href="_static/styles/pydata-sphinx-theme.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-
-  
-  <link href="_static/vendor/fontawesome/6.5.2/css/all.min.css?digest=dfe6caa3a7d634c4db9b" rel="stylesheet" />
-  <link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-solid-900.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-brands-400.woff2" />
-<link rel="preload" as="font" type="font/woff2" crossorigin href="_static/vendor/fontawesome/6.5.2/webfonts/fa-regular-400.woff2" />
+  <link href="_static/styles/theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=90905a2f556bf617f1a9" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
-    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=eba8b062" />
+    <link rel="stylesheet" type="text/css" href="_static/styles/sphinx-book-theme.css?v=4418a689" />
     <link rel="stylesheet" type="text/css" href="_static/asciinema-player_3.12.1.css" />
-    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=3a28e17f" />
+    <link rel="stylesheet" type="text/css" href="_static/tokens.css?v=c7a7eccf" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=4d08ded9" />
   
+  <!-- So that users can add custom icons -->
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b" />
-<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b" />
-  <script src="_static/vendor/fontawesome/6.5.2/js/all.min.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9" />
 
     <script src="_static/documentation_options.js?v=9eb32ce0"></script>
     <script src="_static/doctools.js?v=9bcbadda"></script>
     <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/asciinema-player_3.12.1.js"></script>
-    <script src="_static/scripts/sphinx-book-theme.js?v=887ef09a"></script>
+    <script src="_static/scripts/sphinx-book-theme.js?v=fab101a9"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'plugins';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <script data-cf-beacon="{&quot;token&quot;: &quot;eda0bf4f83cc4d48817a028cdede9a51&quot;}" defer="defer" src="https://static.cloudflareinsights.com/beacon.min.js"></script>
     <link rel="canonical" href="https://gptme.org/docs/plugins.html" />
-    <link rel="icon" href="_static/logo.png"/>
+    <link rel="icon" href="_static/icon.svg"/>
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
     <link rel="next" title="Custom Tools" href="custom_tool.html" />
     <link rel="prev" title="Core Concepts" href="concepts.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
   </head>
-  
-  
-  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
-
+  <body data-default-mode="auto">
   
   
   <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
   
   <div id="pst-scroll-pixel-helper"></div>
   
   <button type="button" class="btn rounded-pill" id="pst-back-to-top">
     <i class="fa-solid fa-arrow-up"></i>Back to top</button>
-
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-primary-sidebar-checkbox"/>
-  <label class="overlay overlay-primary" for="pst-primary-sidebar-checkbox"></label>
   
-  <input type="checkbox"
-          class="sidebar-toggle"
-          id="pst-secondary-sidebar-checkbox"/>
-  <label class="overlay overlay-secondary" for="pst-secondary-sidebar-checkbox"></label>
   
-  <div class="search-button__wrapper">
-    <div class="search-button__overlay"></div>
-    <div class="search-button__search-container">
+  
+  <dialog id="pst-search-dialog">
+    
 <form class="bd-search d-flex align-items-center"
       action="search.html"
       method="get">
@@ -87,7 +91,6 @@
   <input type="search"
          class="form-control"
          name="q"
-         id="search-input"
          placeholder="Search..."
          aria-label="Search..."
          autocomplete="off"
@@ -95,15 +98,15 @@
          autocapitalize="off"
          spellcheck="false"/>
   <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
-</form></div>
-  </div>
+</form>
+  </dialog>
 
   <div class="pst-async-banner-revealer d-none">
   <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
 </div>
 
   
-    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
     </header>
   
 
@@ -112,7 +115,8 @@
       
       
       
-      <div class="bd-sidebar-primary bd-sidebar">
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
         
 
   
@@ -141,22 +145,34 @@
       
     
     
-    <img src="_static/logo.png" class="logo__image only-light" alt="gptme - Home"/>
-    <script>document.write(`<img src="_static/logo.png" class="logo__image only-dark" alt="gptme - Home"/>`);</script>
+    <img src="_static/icon.svg" class="logo__image only-light" alt=""/>
+    <img src="_static/icon.svg" class="logo__image only-dark pst-js-only" alt=""/>
   
+  
+    <p class="title logo__title">gptme</p>
   
 </a></div>
+        <div class="sidebar-primary-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://gptme.org/" title="gptme.org" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-solid fa-house fa-lg" aria-hidden="true"></i><span class="visually-hidden">gptme.org</span></a>
+        </li>
+</ul></div>
         <div class="sidebar-primary-item">
 
- <script>
- document.write(`
-   <button class="btn search-button-field search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="fa-solid fa-magnifying-glass"></i>
-    <span class="search-button__default-text">Search</span>
-    <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
-   </button>
- `);
- </script></div>
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button></div>
         <div class="sidebar-primary-item"><nav class="bd-links bd-docs-nav" aria-label="Main">
     <div class="bd-toc-item navbar-nav active">
         <p aria-level="2" class="caption" role="heading"><span class="caption-text">Introduction</span></p>
@@ -201,6 +217,8 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/patch.html">Patch</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/morph.html">Morph</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/hashline-edit.html">Hashline Edit</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/patch-many.html">Patch many</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/convert.html">Convert</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/python.html">Python</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/shell.html">Shell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/gh.html">GitHub (gh)</a></li>
@@ -215,19 +233,26 @@
 <li class="toctree-l2"><a class="reference internal" href="tools/choice.html">Choice</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/elicit.html">Elicit</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/form.html">Form</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/feedback.html">Feedback</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/tmux.html">Tmux</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/subagent.html">Subagent</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/jobs.html">Jobs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/complete.html">Complete</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/restart.html">Restart</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/vent.html">Vent</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/request-tool-change.html">Request Tool Change</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/watch.html">Watch</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/progress.html">Progress</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/clarify.html">Clarify</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/lessons.html">Lessons</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/todo.html">Todo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tools/memory.html">Memory</a></li>
 <li class="toctree-l2"><a class="reference internal" href="tools/mcp.html">MCP</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Commands</a></li>
 <li class="toctree-l1"><a class="reference internal" href="automation.html">Automation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="docker.html">Docker</a></li>
 <li class="toctree-l1"><a class="reference internal" href="security.html">Security</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Interfaces</span></p>
@@ -236,7 +261,7 @@
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme.html">gptme</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-server.html">gptme-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-tui.html">gptme-tui</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">gptme-util</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cli/gptme-util.html">Recovering chat message content</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/agents.html">Agent Commands</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/gptme-mcp-server.html">gptme-mcp-server</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli/setup.html">Setup and Diagnostics</a></li>
@@ -280,6 +305,7 @@
 <li class="toctree-l1 current active"><a class="current reference internal" href="#">Plugin System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="custom_tool.html">Custom Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="hooks.html">Hooks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="guards.html">Command Guards</a></li>
 <li class="toctree-l1"><a class="reference internal" href="mcp.html">MCP</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
@@ -301,6 +327,7 @@
 </ul>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="context-compression.html">Context Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="transport-recovery.html">Transport recovery boundaries</a></li>
 <li class="toctree-l1"><a class="reference internal" href="evals.html">Evals</a></li>
 <li class="toctree-l1"><a class="reference internal" href="finetuning.html">Finetuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="glossary.html">Glossary</a></li>
@@ -309,17 +336,26 @@
 <li class="toctree-l2"><a class="reference internal" href="design/elicitation.html">Generalized Elicitation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/ptc-tool-interface.html">Programmatic Tool Calling (PTC)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="design/transcript-persistence.html">Transcript Persistence</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/file-backed-output.html">File-Backed Tool Output (proposed)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="design/conversation-workers.html">Conversation Workers and Wake Delivery (research)</a></li>
 </ul>
 </details></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="philosophy.html">Philosophy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="alternatives.html">Alternatives</a></li>
 <li class="toctree-l1"><a class="reference internal" href="projects.html">Projects</a></li>
 <li class="toctree-l1"><a class="reference internal" href="arewetiny.html">Are we tiny?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="misc/acronyms.html">What does “gptme” stand for?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="timeline.html">Timeline</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="changelog.html">Changelog</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.39.0.html">v0.39.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.38.0.html">v0.38.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.37.0.html">v0.37.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.36.0.html">v0.36.0</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.1.html">v0.35.1</a></li>
+<li class="toctree-l2"><a class="reference internal" href="releases/v0.35.0.html">v0.35.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.34.0.html">v0.34.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.33.0.html">v0.33.0</a></li>
 <li class="toctree-l2"><a class="reference internal" href="releases/v0.32.1.html">v0.32.1</a></li>
@@ -392,9 +428,14 @@
   
   
   <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
   </div>
-  
-  <div id="rtd-footer-container"></div>
 
 
       </div>
@@ -455,7 +496,7 @@
       
       
       
-      <li><a href="https://github.com/gptme/gptme/edit/main/docs/plugins.rst" target="_blank"
+      <li><a href="https://github.com/gptme/gptme/edit/master/docs/plugins.rst" target="_blank"
    class="btn btn-sm btn-source-edit-button dropdown-item"
    title="Suggest edit"
    data-bs-placement="left" data-bs-toggle="tooltip"
@@ -524,7 +565,7 @@
 
 
 <button onclick="toggleFullScreen()"
-  class="btn btn-sm btn-fullscreen-button"
+  class="btn btn-sm btn-fullscreen-button pst-navbar-icon"
   title="Fullscreen mode"
   data-bs-placement="bottom" data-bs-toggle="tooltip"
 >
@@ -538,25 +579,24 @@
 
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button" title="light/dark" aria-label="light/dark" data-bs-placement="bottom" data-bs-toggle="tooltip">
-    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light"></i>
-    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark"></i>
-    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"></i>
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
   </button>
-`);
-</script>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div>
 
 
-<script>
-document.write(`
-  <button class="btn btn-sm pst-navbar-icon search-button search-button__button" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button class="btn btn-sm pst-navbar-icon search-button search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <i class="fa-solid fa-magnifying-glass fa-lg"></i>
-  </button>
-`);
-</script>
-<button class="sidebar-toggle secondary-toggle btn btn-sm" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
+</button>
+<button class="sidebar-toggle secondary-toggle btn btn-sm pst-navbar-icon" title="Toggle secondary sidebar" data-bs-placement="bottom" data-bs-toggle="tooltip">
     <span class="fa-solid fa-list"></span>
 </button>
 </div></div>
@@ -578,30 +618,30 @@ document.write(`
                 <h2> Contents </h2>
             </div>
             <nav aria-label="Page">
-                <ul class="visible nav section-nav flex-column">
+                <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-structure">Plugin Structure</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#skills-vs-plugins">Skills vs Plugins</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#creating-a-plugin">Creating a Plugin</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#creating-a-plugin">Creating a Plugin</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#create-plugin-directory-structure">1. Create Plugin Directory Structure</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#create-a-tool-module">2. Create a Tool Module</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#use-your-plugin">3. Use Your Plugin</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#how-it-works">How It Works</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-tool-modules">Plugin Tool Modules</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-tool-modules">Plugin Tool Modules</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-1-tools-as-a-package">Option 1: tools/ as a Package</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-2-individual-tool-files">Option 2: Individual Tool Files</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-hook-modules">Plugin Hook Modules</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-hook-modules">Plugin Hook Modules</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-1-hooks-as-a-package">Option 1: hooks/ as a Package</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-2-individual-hook-files">Option 2: Individual Hook Files</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#hook-types">Hook Types</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#hook-registration">Hook Registration</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-command-modules">Plugin Command Modules</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-command-modules">Plugin Command Modules</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-1-commands-as-a-package">Option 1: commands/ as a Package</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-2-individual-command-files">Option 2: Individual Command Files</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#using-plugin-commands">Using Plugin Commands</a></li>
@@ -610,8 +650,10 @@ document.write(`
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#example-logging-plugin">Example: Logging Plugin</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#example-guardrail-plugin">Example: Guardrail Plugin</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#example-opt-in-hol-guard-shell-classification">Example: Opt-in HOL Guard Shell Classification</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#example-weather-plugin">Example: Weather Plugin</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#distribution">Distribution</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-registry">Plugin Registry</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#unified-plugin-system-entry-points">Unified Plugin System (Entry Points)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#migration-from-tool-modules">Migration from TOOL_MODULES</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#troubleshooting">Troubleshooting</a></li>
@@ -655,19 +697,36 @@ document.write(`
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[plugins]</span>
 <span class="c1"># Paths to search for plugins (supports ~ expansion and relative paths)</span>
 <span class="n">paths</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span>
-<span class="w">    </span><span class="s2">&quot;~/.config/gptme/plugins&quot;</span><span class="p">,</span>
-<span class="w">    </span><span class="s2">&quot;~/.local/share/gptme/plugins&quot;</span><span class="p">,</span>
-<span class="w">    </span><span class="s2">&quot;./plugins&quot;</span><span class="p">,</span><span class="w">  </span><span class="c1"># Project-local plugins</span>
+<span class="w">    </span><span class="s2">"~/.config/gptme/plugins"</span><span class="p">,</span>
+<span class="w">    </span><span class="s2">"~/.local/share/gptme/plugins"</span><span class="p">,</span>
+<span class="w">    </span><span class="s2">"./plugins"</span><span class="p">,</span><span class="w">  </span><span class="c1"># Project-local plugins</span>
 <span class="p">]</span>
 
-<span class="c1"># Optional: only enable specific plugins (empty = all discovered)</span>
-<span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;my_plugin&quot;</span><span class="p">,</span><span class="w"> </span><span class="s2">&quot;another_plugin&quot;</span><span class="p">]</span>
+<span class="c1"># Optional: only enable specific plugins</span>
+<span class="c1"># (omit to load all discovered plugins, [] to load none)</span>
+<span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"my_plugin"</span><span class="p">,</span><span class="w"> </span><span class="s2">"another_plugin"</span><span class="p">]</span>
 </pre></div>
 </div>
-<p>Project-level plugin paths are relative to the workspace root.</p>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Leave <code class="docutils literal notranslate"><span class="pre">enabled</span></code> out to load <strong>all</strong> discovered plugins. <code class="docutils literal notranslate"><span class="pre">enabled</span> <span class="pre">=</span> <span class="pre">[]</span></code>
+loads <strong>none</strong>. <code class="docutils literal notranslate"><span class="pre">paths</span> <span class="pre">=</span> <span class="pre">[]</span></code> does not turn plugins off: plugins from
+installed packages are still loaded.</p>
+<p>The user and project lists are combined, so a trusted project that lists
+plugins can load them even if your user config has <code class="docutils literal notranslate"><span class="pre">enabled</span> <span class="pre">=</span> <span class="pre">[]</span></code>.</p>
+<p>Up to gptme 0.39, <code class="docutils literal notranslate"><span class="pre">enabled</span> <span class="pre">=</span> <span class="pre">[]</span></code> meant all plugins, and gptme wrote
+<code class="docutils literal notranslate"><span class="pre">paths</span> <span class="pre">=</span> <span class="pre">[]</span></code> and <code class="docutils literal notranslate"><span class="pre">enabled</span> <span class="pre">=</span> <span class="pre">[]</span></code> into new <code class="docutils literal notranslate"><span class="pre">config.toml</span></code> files
+(<code class="docutils literal notranslate"><span class="pre">gptme-agent</span> <span class="pre">create</span></code> did the same in <code class="docutils literal notranslate"><span class="pre">gptme.toml</span></code>). If a config has those
+lines, remove <code class="docutils literal notranslate"><span class="pre">enabled</span></code> to keep loading all plugins. While both lines are
+present, gptme names the plugins it doesn’t load at startup.</p>
+</div>
+<p>Project-level plugin paths are relative to the workspace root. gptme
+asks once, in an interactive session, before it loads plugins from a project’s
+<code class="docutils literal notranslate"><span class="pre">gptme.toml</span></code>. Until you approve the project, <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">tools</span> <span class="pre">list</span></code> does not
+show them.</p>
 <p>Plugin-owned config lives under <code class="docutils literal notranslate"><span class="pre">[plugin.&lt;name&gt;]</span></code>. For example:</p>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[plugin.my_plugin]</span>
-<span class="n">api_base</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;https://example.com&quot;</span>
+<span class="n">api_base</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"https://example.com"</span>
 <span class="n">timeout</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">30</span>
 </pre></div>
 </div>
@@ -742,15 +801,15 @@ touch<span class="w"> </span>~/.config/gptme/plugins/my_plugin/tools/__init__.py
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">gptme.tools.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolSpec</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">hello_world</span><span class="p">():</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Say hello to the world.&quot;&quot;&quot;</span>
-    <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;Hello from my plugin!&quot;</span><span class="p">)</span>
-    <span class="k">return</span> <span class="s2">&quot;Hello, World!&quot;</span>
+<span class="w">    </span><span class="sd">"""Say hello to the world."""</span>
+    <span class="nb">print</span><span class="p">(</span><span class="s2">"Hello from my plugin!"</span><span class="p">)</span>
+    <span class="k">return</span> <span class="s2">"Hello, World!"</span>
 
 <span class="c1"># Tool specification that gptme will discover</span>
 <span class="n">hello_tool</span> <span class="o">=</span> <span class="n">ToolSpec</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;hello&quot;</span><span class="p">,</span>
-    <span class="n">desc</span><span class="o">=</span><span class="s2">&quot;Say hello&quot;</span><span class="p">,</span>
-    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use this tool to greet the world.&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"hello"</span><span class="p">,</span>
+    <span class="n">desc</span><span class="o">=</span><span class="s2">"Say hello"</span><span class="p">,</span>
+    <span class="n">instructions</span><span class="o">=</span><span class="s2">"Use this tool to greet the world."</span><span class="p">,</span>
     <span class="n">functions</span><span class="o">=</span><span class="p">[</span><span class="n">hello_world</span><span class="p">],</span>
 <span class="p">)</span>
 </pre></div>
@@ -758,8 +817,14 @@ touch<span class="w"> </span>~/.config/gptme/plugins/my_plugin/tools/__init__.py
 </section>
 <section id="use-your-plugin">
 <h3>3. Use Your Plugin<a class="headerlink" href="#use-your-plugin" title="Link to this heading">#</a></h3>
-<p>Start gptme and your plugin tools will be automatically discovered and available:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>$<span class="w"> </span>gptme<span class="w"> </span><span class="s2">&quot;use the hello tool&quot;</span>
+<p>Add the plugin directory to <code class="docutils literal notranslate"><span class="pre">~/.config/gptme/config.toml</span></code>. gptme does not search it
+by default:</p>
+<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[plugins]</span>
+<span class="n">paths</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"~/.config/gptme/plugins"</span><span class="p">]</span>
+</pre></div>
+</div>
+<p>Check that gptme finds the tool with <code class="docutils literal notranslate"><span class="pre">gptme-util</span> <span class="pre">tools</span> <span class="pre">list</span></code>, then use it:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>$<span class="w"> </span>gptme<span class="w"> </span><span class="s2">"use the hello tool"</span>
 &gt;<span class="w"> </span>Using<span class="w"> </span>tool:<span class="w"> </span>hello
 Hello<span class="w"> </span>from<span class="w"> </span>my<span class="w"> </span>plugin!
 </pre></div>
@@ -829,13 +894,13 @@ Hello<span class="w"> </span>from<span class="w"> </span>my<span class="w"> </sp
 <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.message</span><span class="w"> </span><span class="kn">import</span> <span class="n">Message</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">my_session_hook</span><span class="p">(</span><span class="n">logdir</span><span class="p">,</span> <span class="n">workspace</span><span class="p">,</span> <span class="n">initial_msgs</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Hook called at session start.&quot;&quot;&quot;</span>
-    <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="sa">f</span><span class="s2">&quot;Plugin initialized in workspace: </span><span class="si">{</span><span class="n">workspace</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+<span class="w">    </span><span class="sd">"""Hook called at session start."""</span>
+    <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"Plugin initialized in workspace: </span><span class="si">{</span><span class="n">workspace</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">register</span><span class="p">():</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Register all hooks from this module.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""Register all hooks from this module."""</span>
     <span class="n">register_hook</span><span class="p">(</span>
-        <span class="s2">&quot;my_plugin.session_start&quot;</span><span class="p">,</span>
+        <span class="s2">"my_plugin.session_start"</span><span class="p">,</span>
         <span class="n">HookType</span><span class="o">.</span><span class="n">SESSION_START</span><span class="p">,</span>
         <span class="n">my_session_hook</span><span class="p">,</span>
         <span class="n">priority</span><span class="o">=</span><span class="mi">0</span>
@@ -848,17 +913,17 @@ Hello<span class="w"> </span>from<span class="w"> </span>my<span class="w"> </sp
 <p>Create individual hook modules without <code class="docutils literal notranslate"><span class="pre">hooks/__init__.py</span></code>:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># my_plugin/hooks/logging_hook.py</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks</span><span class="w"> </span><span class="kn">import</span> <span class="n">HookType</span><span class="p">,</span> <span class="n">register_hook</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">gptme.message</span><span class="w"> </span><span class="kn">import</span> <span class="n">Message</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks.types</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolExecutePreData</span>
 
-<span class="k">def</span><span class="w"> </span><span class="nf">log_tool_execution</span><span class="p">(</span><span class="n">log</span><span class="p">,</span> <span class="n">workspace</span><span class="p">,</span> <span class="n">tool_use</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Log tool executions.&quot;&quot;&quot;</span>
-    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Executing tool: </span><span class="si">{</span><span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
-    <span class="k">yield</span>  <span class="c1"># Hooks must be generators</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">log_tool_execution</span><span class="p">(</span><span class="n">data</span><span class="p">:</span> <span class="n">ToolExecutePreData</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Log tool executions."""</span>
+    <span class="k">if</span> <span class="n">data</span><span class="o">.</span><span class="n">tool_use</span><span class="p">:</span>
+        <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Executing tool: </span><span class="si">{</span><span class="n">data</span><span class="o">.</span><span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">register</span><span class="p">():</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Register hooks from this module.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""Register hooks from this module."""</span>
     <span class="n">register_hook</span><span class="p">(</span>
-        <span class="s2">&quot;my_plugin.log_tool&quot;</span><span class="p">,</span>
+        <span class="s2">"my_plugin.log_tool"</span><span class="p">,</span>
         <span class="n">HookType</span><span class="o">.</span><span class="n">TOOL_EXECUTE_PRE</span><span class="p">,</span>
         <span class="n">log_tool_execution</span><span class="p">,</span>
         <span class="n">priority</span><span class="o">=</span><span class="mi">0</span>
@@ -898,14 +963,14 @@ Hello<span class="w"> </span>from<span class="w"> </span>my<span class="w"> </sp
 <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.message</span><span class="w"> </span><span class="kn">import</span> <span class="n">Message</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">weather_handler</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">CommandContext</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Handle the /weather command.&quot;&quot;&quot;</span>
-    <span class="n">location</span> <span class="o">=</span> <span class="n">ctx</span><span class="o">.</span><span class="n">full_args</span> <span class="ow">or</span> <span class="s2">&quot;Stockholm&quot;</span>
+<span class="w">    </span><span class="sd">"""Handle the /weather command."""</span>
+    <span class="n">location</span> <span class="o">=</span> <span class="n">ctx</span><span class="o">.</span><span class="n">full_args</span> <span class="ow">or</span> <span class="s2">"Stockholm"</span>
     <span class="c1"># Your weather logic here</span>
-    <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="sa">f</span><span class="s2">&quot;Weather in </span><span class="si">{</span><span class="n">location</span><span class="si">}</span><span class="s2">: Sunny, 20°C&quot;</span><span class="p">)</span>
+    <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"Weather in </span><span class="si">{</span><span class="n">location</span><span class="si">}</span><span class="s2">: Sunny, 20°C"</span><span class="p">)</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">register</span><span class="p">():</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Register all commands from this module.&quot;&quot;&quot;</span>
-    <span class="n">register_command</span><span class="p">(</span><span class="s2">&quot;weather&quot;</span><span class="p">,</span> <span class="n">weather_handler</span><span class="p">,</span> <span class="n">aliases</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;w&quot;</span><span class="p">])</span>
+<span class="w">    </span><span class="sd">"""Register all commands from this module."""</span>
+    <span class="n">register_command</span><span class="p">(</span><span class="s2">"weather"</span><span class="p">,</span> <span class="n">weather_handler</span><span class="p">,</span> <span class="n">aliases</span><span class="o">=</span><span class="p">[</span><span class="s2">"w"</span><span class="p">])</span>
 </pre></div>
 </div>
 </section>
@@ -917,17 +982,17 @@ Hello<span class="w"> </span>from<span class="w"> </span>my<span class="w"> </sp
 <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.message</span><span class="w"> </span><span class="kn">import</span> <span class="n">Message</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">joke_handler</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">CommandContext</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Tell a random joke.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""Tell a random joke."""</span>
     <span class="n">jokes</span> <span class="o">=</span> <span class="p">[</span>
-        <span class="s2">&quot;Why did the AI cross the road? To optimize the other side!&quot;</span><span class="p">,</span>
-        <span class="s2">&quot;What&#39;s an AI&#39;s favorite snack? Microchips!&quot;</span><span class="p">,</span>
+        <span class="s2">"Why did the AI cross the road? To optimize the other side!"</span><span class="p">,</span>
+        <span class="s2">"What's an AI's favorite snack? Microchips!"</span><span class="p">,</span>
     <span class="p">]</span>
     <span class="kn">import</span><span class="w"> </span><span class="nn">random</span>
-    <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="n">random</span><span class="o">.</span><span class="n">choice</span><span class="p">(</span><span class="n">jokes</span><span class="p">))</span>
+    <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="n">random</span><span class="o">.</span><span class="n">choice</span><span class="p">(</span><span class="n">jokes</span><span class="p">))</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">register</span><span class="p">():</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Register command.&quot;&quot;&quot;</span>
-    <span class="n">register_command</span><span class="p">(</span><span class="s2">&quot;joke&quot;</span><span class="p">,</span> <span class="n">joke_handler</span><span class="p">,</span> <span class="n">aliases</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;j&quot;</span><span class="p">])</span>
+<span class="w">    </span><span class="sd">"""Register command."""</span>
+    <span class="n">register_command</span><span class="p">(</span><span class="s2">"joke"</span><span class="p">,</span> <span class="n">joke_handler</span><span class="p">,</span> <span class="n">aliases</span><span class="o">=</span><span class="p">[</span><span class="s2">"j"</span><span class="p">])</span>
 </pre></div>
 </div>
 </section>
@@ -965,32 +1030,39 @@ Why<span class="w"> </span>did<span class="w"> </span>the<span class="w"> </span
 <p>A complete example of a plugin that logs tool executions:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># my_logging_plugin/hooks/tool_logger.py</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks</span><span class="w"> </span><span class="kn">import</span> <span class="n">HookType</span><span class="p">,</span> <span class="n">register_hook</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks.types</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolExecutePostData</span><span class="p">,</span> <span class="n">ToolExecutePreData</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">logging</span>
 
 <span class="n">logger</span> <span class="o">=</span> <span class="n">logging</span><span class="o">.</span><span class="n">getLogger</span><span class="p">(</span><span class="vm">__name__</span><span class="p">)</span>
 
-<span class="k">def</span><span class="w"> </span><span class="nf">log_tool_pre</span><span class="p">(</span><span class="n">log</span><span class="p">,</span> <span class="n">workspace</span><span class="p">,</span> <span class="n">tool_use</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Log before tool execution.&quot;&quot;&quot;</span>
-    <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Executing tool: </span><span class="si">{</span><span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span><span class="si">}</span><span class="s2"> with args: </span><span class="si">{</span><span class="n">tool_use</span><span class="o">.</span><span class="n">args</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
-    <span class="k">yield</span>  <span class="c1"># Hooks must be generators</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">log_tool_pre</span><span class="p">(</span><span class="n">data</span><span class="p">:</span> <span class="n">ToolExecutePreData</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Log before tool execution."""</span>
+    <span class="k">if</span> <span class="n">data</span><span class="o">.</span><span class="n">tool_use</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Executing tool: </span><span class="si">{</span><span class="n">data</span><span class="o">.</span><span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span><span class="si">}</span><span class="s2"> with args: </span><span class="si">{</span><span class="n">data</span><span class="o">.</span><span class="n">tool_use</span><span class="o">.</span><span class="n">args</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
-<span class="k">def</span><span class="w"> </span><span class="nf">log_tool_post</span><span class="p">(</span><span class="n">log</span><span class="p">,</span> <span class="n">workspace</span><span class="p">,</span> <span class="n">tool_use</span><span class="p">,</span> <span class="n">result</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Log after tool execution.&quot;&quot;&quot;</span>
-    <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Tool </span><span class="si">{</span><span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span><span class="si">}</span><span class="s2"> completed&quot;</span><span class="p">)</span>
-    <span class="k">yield</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">log_tool_post</span><span class="p">(</span><span class="n">data</span><span class="p">:</span> <span class="n">ToolExecutePostData</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Log after tool execution."""</span>
+    <span class="k">if</span> <span class="n">data</span><span class="o">.</span><span class="n">tool_use</span><span class="p">:</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Tool </span><span class="si">{</span><span class="n">data</span><span class="o">.</span><span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span><span class="si">}</span><span class="s2"> completed"</span><span class="p">)</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">register</span><span class="p">():</span>
-    <span class="n">register_hook</span><span class="p">(</span><span class="s2">&quot;tool_logger.pre&quot;</span><span class="p">,</span> <span class="n">HookType</span><span class="o">.</span><span class="n">TOOL_EXECUTE_PRE</span><span class="p">,</span> <span class="n">log_tool_pre</span><span class="p">)</span>
-    <span class="n">register_hook</span><span class="p">(</span><span class="s2">&quot;tool_logger.post&quot;</span><span class="p">,</span> <span class="n">HookType</span><span class="o">.</span><span class="n">TOOL_EXECUTE_POST</span><span class="p">,</span> <span class="n">log_tool_post</span><span class="p">)</span>
+    <span class="n">register_hook</span><span class="p">(</span><span class="s2">"tool_logger.pre"</span><span class="p">,</span> <span class="n">HookType</span><span class="o">.</span><span class="n">TOOL_EXECUTE_PRE</span><span class="p">,</span> <span class="n">log_tool_pre</span><span class="p">)</span>
+    <span class="n">register_hook</span><span class="p">(</span><span class="s2">"tool_logger.post"</span><span class="p">,</span> <span class="n">HookType</span><span class="o">.</span><span class="n">TOOL_EXECUTE_POST</span><span class="p">,</span> <span class="n">log_tool_post</span><span class="p">)</span>
 </pre></div>
 </div>
 </section>
 <section id="example-guardrail-plugin">
 <h2>Example: Guardrail Plugin<a class="headerlink" href="#example-guardrail-plugin" title="Link to this heading">#</a></h2>
 <p>A complete example of a plugin that blocks dangerous shell commands using the
-<code class="docutils literal notranslate"><span class="pre">TOOL_CONFIRM</span></code> hook. <code class="docutils literal notranslate"><span class="pre">TOOL_CONFIRM</span></code> is the canonical hook for deny decisions
-— returning <code class="docutils literal notranslate"><span class="pre">ConfirmationResult.skip()</span></code> prevents the tool from executing at all.
-This is the right hook for deterministic, below-the-model guardrails.</p>
+<code class="docutils literal notranslate"><span class="pre">TOOL_CONFIRM</span></code> hook. Returning <code class="docutils literal notranslate"><span class="pre">ConfirmationResult.skip()</span></code> prevents the tool
+from executing at all. <code class="docutils literal notranslate"><span class="pre">TOOL_CONFIRM</span></code> owns <em>consent</em>, and it is the right hook
+for tools that route through the confirmation chain (<code class="docutils literal notranslate"><span class="pre">shell</span></code>, <code class="docutils literal notranslate"><span class="pre">save</span></code>,
+<code class="docutils literal notranslate"><span class="pre">patch</span></code>, …).</p>
+<p>If the policy must cover <strong>every</strong> tool — including <code class="docutils literal notranslate"><span class="pre">read</span></code>, <code class="docutils literal notranslate"><span class="pre">gh</span></code>, <code class="docutils literal notranslate"><span class="pre">browser</span></code>
+and <code class="docutils literal notranslate"><span class="pre">convert</span></code>, which never confirm — register at <code class="docutils literal notranslate"><span class="pre">TOOL_EXECUTE_PRE</span></code> instead
+and call <code class="docutils literal notranslate"><span class="pre">data.deny(reason)</span></code>. That seam runs before any confirmation, so the
+denial neither prompts nor consumes the user’s decision. See
+<code class="docutils literal notranslate"><span class="pre">docs/hooks.rst</span></code> → “The Pre-Execution Deny Seam”.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># my_guardrail/hooks/shell_guard.py</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks</span><span class="w"> </span><span class="kn">import</span> <span class="n">HookType</span><span class="p">,</span> <span class="n">register_hook</span>
@@ -1001,31 +1073,31 @@ This is the right hook for deterministic, below-the-model guardrails.</p>
 
 <span class="c1"># Patterns to block regardless of prompt justification</span>
 <span class="n">_DESTRUCTIVE</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span>
-    <span class="sa">r</span><span class="s2">&quot;rm\s+-[a-z]*(?:rf|fr)[a-z]*|&quot;</span>  <span class="c1"># rm -rf/-fr/-Rf/-RF variants</span>
-    <span class="sa">r</span><span class="s2">&quot;DROP\s+TABLE|&quot;</span>            <span class="c1"># SQL destructive</span>
-    <span class="sa">r</span><span class="s2">&quot;chmod\s+-R\s+0</span><span class="si">{3}</span><span class="s2">|&quot;</span>      <span class="c1"># remove all permissions</span>
-    <span class="sa">r</span><span class="s2">&quot;:\s*\(\s*\)\s*\{.*\}\s*;&quot;</span> <span class="c1"># fork bomb</span>
+    <span class="sa">r</span><span class="s2">"rm\s+-[a-z]*(?:rf|fr)[a-z]*|"</span>  <span class="c1"># rm -rf/-fr/-Rf/-RF variants</span>
+    <span class="sa">r</span><span class="s2">"DROP\s+TABLE|"</span>            <span class="c1"># SQL destructive</span>
+    <span class="sa">r</span><span class="s2">"chmod\s+-R\s+0</span><span class="si">{3}</span><span class="s2">|"</span>      <span class="c1"># remove all permissions</span>
+    <span class="sa">r</span><span class="s2">":\s*\(\s*\)\s*\{.*\}\s*;"</span> <span class="c1"># fork bomb</span>
     <span class="p">,</span> <span class="n">re</span><span class="o">.</span><span class="n">IGNORECASE</span>
 <span class="p">)</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">shell_guard</span><span class="p">(</span><span class="n">tool_use</span><span class="p">,</span> <span class="n">preview</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">workspace</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Block destructive shell commands before execution.&quot;&quot;&quot;</span>
-    <span class="k">if</span> <span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span> <span class="o">!=</span> <span class="s2">&quot;shell&quot;</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Block destructive shell commands before execution."""</span>
+    <span class="k">if</span> <span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span> <span class="o">!=</span> <span class="s2">"shell"</span><span class="p">:</span>
         <span class="k">return</span> <span class="kc">None</span>  <span class="c1"># Not a shell tool — pass to next hook</span>
 
     <span class="c1"># Shell commands are passed as content, not args</span>
-    <span class="n">command</span> <span class="o">=</span> <span class="n">tool_use</span><span class="o">.</span><span class="n">content</span> <span class="ow">or</span> <span class="s2">&quot;&quot;</span>
+    <span class="n">command</span> <span class="o">=</span> <span class="n">tool_use</span><span class="o">.</span><span class="n">content</span> <span class="ow">or</span> <span class="s2">""</span>
     <span class="k">if</span> <span class="n">_DESTRUCTIVE</span><span class="o">.</span><span class="n">search</span><span class="p">(</span><span class="n">command</span><span class="p">):</span>
-        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">&quot;Guardrail blocked: </span><span class="si">%s</span><span class="s2">&quot;</span><span class="p">,</span> <span class="n">command</span><span class="p">)</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"Guardrail blocked: </span><span class="si">%s</span><span class="s2">"</span><span class="p">,</span> <span class="n">command</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">ConfirmationResult</span><span class="o">.</span><span class="n">skip</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">&quot;Blocked by guardrail: destructive pattern detected in: </span><span class="si">{</span><span class="n">command</span><span class="si">!r}</span><span class="s2">&quot;</span>
+            <span class="sa">f</span><span class="s2">"Blocked by guardrail: destructive pattern detected in: </span><span class="si">{</span><span class="n">command</span><span class="si">!r}</span><span class="s2">"</span>
         <span class="p">)</span>
 
     <span class="k">return</span> <span class="kc">None</span>  <span class="c1"># Not blocked — pass to next hook (e.g. user confirmation)</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">register</span><span class="p">():</span>
     <span class="n">register_hook</span><span class="p">(</span>
-        <span class="s2">&quot;my_guardrail.shell_guard&quot;</span><span class="p">,</span>
+        <span class="s2">"my_guardrail.shell_guard"</span><span class="p">,</span>
         <span class="n">HookType</span><span class="o">.</span><span class="n">TOOL_CONFIRM</span><span class="p">,</span>
         <span class="n">shell_guard</span><span class="p">,</span>
         <span class="n">priority</span><span class="o">=</span><span class="mi">200</span><span class="p">,</span>  <span class="c1"># Must be &gt; 100 to run before server_confirm</span>
@@ -1044,33 +1116,198 @@ that lower-priority hooks — including the normal user confirmation prompt — 
 run. Returning <code class="docutils literal notranslate"><span class="pre">confirm()</span></code> from a high-priority hook bypasses those prompts
 entirely. The hook is <strong>blocking</strong> — gptme waits for the result before proceeding.</p>
 </section>
+<section id="example-opt-in-hol-guard-shell-classification">
+<h2>Example: Opt-in HOL Guard Shell Classification<a class="headerlink" href="#example-opt-in-hol-guard-shell-classification" title="Link to this heading">#</a></h2>
+<p>Users who already run <a class="reference external" href="https://github.com/hashgraph-online/hol-guard">HOL Guard</a>
+can classify shell command text before gptme continues through its configured
+confirmation hooks. This is an <strong>opt-in documentation example</strong>, not a gptme
+built-in: copy it into a plugin only if you already use Guard. It does not
+auto-approve commands, change gptme’s core, or protect non-shell tools.</p>
+<p>The example invokes the official CLI as an argv list (no shell):</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">hol</span><span class="o">-</span><span class="n">guard</span> <span class="n">command</span> <span class="n">test</span> <span class="o">&lt;</span><span class="n">command</span><span class="o">&gt;</span> <span class="o">--</span><span class="n">json</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">command</span> <span class="pre">test</span></code> reports <code class="docutils literal notranslate"><span class="pre">policy_evaluation:</span> <span class="pre">&quot;not_run&quot;</span></code>. That is command
+classification, not final policy enforcement, approval creation, receipts, or
+protection of other tools. The CLI can attempt daemon startup as a side effect
+of inspection.</p>
+<p>Behavior:</p>
+<ul class="simple">
+<li><p>Non-shell tools are left unchanged (the hook returns <code class="docutils literal notranslate"><span class="pre">None</span></code> immediately).</p></li>
+<li><p>For the <code class="docutils literal notranslate"><span class="pre">shell</span></code> tool, the hook returns <code class="docutils literal notranslate"><span class="pre">None</span></code> only for an explicitly
+benign classification whose <code class="docutils literal notranslate"><span class="pre">minimum_action</span></code> is <code class="docutils literal notranslate"><span class="pre">&quot;allow&quot;</span></code>, so remaining
+confirmation hooks still run.</p></li>
+<li><p>Any other classification, timeout, missing executable, or invalid output
+returns <code class="docutils literal notranslate"><span class="pre">ConfirmationResult.skip()</span></code> and the shell action does not run.</p></li>
+</ul>
+<p>Register above every built-in <code class="docutils literal notranslate"><span class="pre">TOOL_CONFIRM</span></code> hook that can return a non-None
+result (see <a class="reference internal" href="hooks.html#confirmation-hooks-and-deny-decisions"><span class="std std-ref">Confirmation Hooks and Deny Decisions</span></a>). The example uses
+priority <code class="docutils literal notranslate"><span class="pre">250</span></code>, which out-ranks <code class="docutils literal notranslate"><span class="pre">guardrails</span></code> (200),
+<code class="docutils literal notranslate"><span class="pre">watch.sleep_poll_guard</span></code> (150),
+<code class="docutils literal notranslate"><span class="pre">server_confirm</span></code> / <code class="docutils literal notranslate"><span class="pre">tui_confirm</span></code> (100), <code class="docutils literal notranslate"><span class="pre">shell.allowlist</span></code> /
+<code class="docutils literal notranslate"><span class="pre">watch.allowlist</span></code> (10), and <code class="docutils literal notranslate"><span class="pre">cli_confirm</span></code> / <code class="docutils literal notranslate"><span class="pre">auto_confirm</span></code> (0). Verify
+those priorities against the built-ins in your gptme version rather than
+assuming the hook runs first.</p>
+<p>The tested copy of this example is <code class="docutils literal notranslate"><span class="pre">tests/fixtures/hol_guard_shell_hook.py</span></code>.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="sd">"""Opt-in HOL Guard shell-classification hook for gptme ``TOOL_CONFIRM``.</span>
+
+<span class="sd">Copy this module into a plugin (for example ``hol_guard/hooks/shell_classify.py``)</span>
+<span class="sd">and call ``register()``. gptme does not bundle or enable HOL Guard.</span>
+
+<span class="sd">This hook classifies shell command text with the official CLI::</span>
+
+<span class="sd">    hol-guard command test &lt;command&gt; --json</span>
+
+<span class="sd">It does not auto-approve commands. An explicitly benign classification with</span>
+<span class="sd">``minimum_action == "allow"`` returns ``None`` so remaining confirmation hooks</span>
+<span class="sd">still run. Every other classification, timeout, missing executable, or invalid</span>
+<span class="sd">output skips the shell action.</span>
+
+<span class="sd">This CLI reports ``policy_evaluation: "not_run"``: it is command classification,</span>
+<span class="sd">not final policy enforcement, approval creation, receipts, or protection of</span>
+<span class="sd">other tools. The CLI can attempt daemon startup as a side effect of inspection.</span>
+<span class="sd">"""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">logging</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">shutil</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">subprocess</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">TYPE_CHECKING</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks</span><span class="w"> </span><span class="kn">import</span> <span class="n">HookType</span><span class="p">,</span> <span class="n">register_hook</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">gptme.hooks.confirm</span><span class="w"> </span><span class="kn">import</span> <span class="n">ConfirmationResult</span>
+
+<span class="k">if</span> <span class="n">TYPE_CHECKING</span><span class="p">:</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
+
+    <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.tools.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolUse</span>
+
+<span class="n">logger</span> <span class="o">=</span> <span class="n">logging</span><span class="o">.</span><span class="n">getLogger</span><span class="p">(</span><span class="vm">__name__</span><span class="p">)</span>
+
+<span class="n">HOOK_NAME</span> <span class="o">=</span> <span class="s2">"hol_guard.shell_classify"</span>
+<span class="c1"># Out-rank every built-in TOOL_CONFIRM hook. Current built-ins:</span>
+<span class="c1">#   guardrails                 200</span>
+<span class="c1">#   anomaly_watchdog.confirm   150</span>
+<span class="c1">#   watch.sleep_poll_guard     150</span>
+<span class="c1">#   server_confirm / tui_confirm 100</span>
+<span class="c1">#   shell.allowlist / watch.allowlist 10  (these auto-confirm)</span>
+<span class="c1">#   cli_confirm / auto_confirm 0</span>
+<span class="c1"># Returning None for a benign classification still lets those hooks run.</span>
+<span class="n">HOOK_PRIORITY</span> <span class="o">=</span> <span class="mi">250</span>
+<span class="n">HOL_GUARD_EXECUTABLE</span> <span class="o">=</span> <span class="s2">"hol-guard"</span>
+<span class="n">TIMEOUT_SECONDS</span> <span class="o">=</span> <span class="mf">10.0</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_shell_command</span><span class="p">(</span><span class="n">tool_use</span><span class="p">:</span> <span class="n">ToolUse</span><span class="p">,</span> <span class="n">preview</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return the command text gptme would confirm for this shell call."""</span>
+    <span class="k">if</span> <span class="n">preview</span> <span class="ow">and</span> <span class="n">preview</span><span class="o">.</span><span class="n">strip</span><span class="p">():</span>
+        <span class="k">return</span> <span class="n">preview</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+    <span class="n">content</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">tool_use</span><span class="p">,</span> <span class="s2">"preview_content"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">content</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="ow">and</span> <span class="n">content</span><span class="o">.</span><span class="n">strip</span><span class="p">():</span>
+        <span class="k">return</span> <span class="n">content</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+    <span class="k">return</span> <span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">tool_use</span><span class="p">,</span> <span class="s2">"content"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">or</span> <span class="s2">""</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_skip</span><span class="p">(</span><span class="n">reason</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">ConfirmationResult</span><span class="p">:</span>
+    <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"HOL Guard skipped shell command: </span><span class="si">%s</span><span class="s2">"</span><span class="p">,</span> <span class="n">reason</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">ConfirmationResult</span><span class="o">.</span><span class="n">skip</span><span class="p">(</span><span class="n">reason</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">hol_guard_shell_hook</span><span class="p">(</span>
+    <span class="n">tool_use</span><span class="p">:</span> <span class="n">ToolUse</span><span class="p">,</span>
+    <span class="n">preview</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">workspace</span><span class="p">:</span> <span class="n">Path</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">ConfirmationResult</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Classify shell commands; leave every other tool unchanged."""</span>
+    <span class="k">if</span> <span class="n">tool_use</span><span class="o">.</span><span class="n">tool</span> <span class="o">!=</span> <span class="s2">"shell"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+
+    <span class="n">command</span> <span class="o">=</span> <span class="n">_shell_command</span><span class="p">(</span><span class="n">tool_use</span><span class="p">,</span> <span class="n">preview</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">command</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_skip</span><span class="p">(</span><span class="s2">"HOL Guard: shell command text is missing or invalid."</span><span class="p">)</span>
+
+    <span class="n">executable</span> <span class="o">=</span> <span class="n">shutil</span><span class="o">.</span><span class="n">which</span><span class="p">(</span><span class="n">HOL_GUARD_EXECUTABLE</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">executable</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_skip</span><span class="p">(</span><span class="s2">"HOL Guard: hol-guard executable was not found."</span><span class="p">)</span>
+
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">completed</span> <span class="o">=</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
+            <span class="p">[</span><span class="n">executable</span><span class="p">,</span> <span class="s2">"command"</span><span class="p">,</span> <span class="s2">"test"</span><span class="p">,</span> <span class="n">command</span><span class="p">,</span> <span class="s2">"--json"</span><span class="p">],</span>
+            <span class="n">capture_output</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+            <span class="n">text</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+            <span class="n">timeout</span><span class="o">=</span><span class="n">TIMEOUT_SECONDS</span><span class="p">,</span>
+            <span class="n">check</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+            <span class="n">shell</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="p">)</span>
+    <span class="k">except</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">TimeoutExpired</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_skip</span><span class="p">(</span><span class="s2">"HOL Guard: command inspection timed out."</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">OSError</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_skip</span><span class="p">(</span><span class="s2">"HOL Guard: command inspection was unavailable."</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">UnicodeDecodeError</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_skip</span><span class="p">(</span><span class="s2">"HOL Guard: command inspection returned invalid output."</span><span class="p">)</span>
+
+    <span class="k">if</span> <span class="n">completed</span><span class="o">.</span><span class="n">returncode</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_skip</span><span class="p">(</span><span class="s2">"HOL Guard: command inspection failed."</span><span class="p">)</span>
+
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">result</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">completed</span><span class="o">.</span><span class="n">stdout</span><span class="p">)</span>
+    <span class="k">except</span> <span class="n">json</span><span class="o">.</span><span class="n">JSONDecodeError</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_skip</span><span class="p">(</span><span class="s2">"HOL Guard: command inspection returned invalid JSON."</span><span class="p">)</span>
+
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">result</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">_skip</span><span class="p">(</span><span class="s2">"HOL Guard: command inspection returned invalid output."</span><span class="p">)</span>
+
+    <span class="n">classification</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"classification"</span><span class="p">)</span>
+    <span class="n">explicitly_benign</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="nb">isinstance</span><span class="p">(</span><span class="n">classification</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span>
+        <span class="ow">and</span> <span class="n">classification</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"explicitly_benign"</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">True</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">explicitly_benign</span> <span class="ow">and</span> <span class="n">result</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"minimum_action"</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"allow"</span><span class="p">:</span>
+        <span class="c1"># Fall through so cli/server/allowlist confirmation hooks still run.</span>
+        <span class="k">return</span> <span class="kc">None</span>
+
+    <span class="k">return</span> <span class="n">_skip</span><span class="p">(</span><span class="s2">"HOL Guard: command requires review before execution."</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">register</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Register the opt-in HOL Guard shell-classification hook."""</span>
+    <span class="n">register_hook</span><span class="p">(</span>
+        <span class="n">HOOK_NAME</span><span class="p">,</span>
+        <span class="n">HookType</span><span class="o">.</span><span class="n">TOOL_CONFIRM</span><span class="p">,</span>
+        <span class="n">hol_guard_shell_hook</span><span class="p">,</span>
+        <span class="n">priority</span><span class="o">=</span><span class="n">HOOK_PRIORITY</span><span class="p">,</span>
+    <span class="p">)</span>
+</pre></div>
+</div>
+</section>
 <section id="example-weather-plugin">
 <h2>Example: Weather Plugin<a class="headerlink" href="#example-weather-plugin" title="Link to this heading">#</a></h2>
 <p>A complete example of a weather information plugin:</p>
 <p><strong>my_weather/tools/weather.py:</strong></p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">gptme.tools.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolSpec</span><span class="p">,</span> <span class="n">ToolUse</span>
-<span class="kn">import</span><span class="w"> </span><span class="nn">requests</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">gptme.tools.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolSpec</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">get_weather</span><span class="p">(</span><span class="n">location</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Get weather for a location.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""Get weather for a location."""</span>
     <span class="c1"># Implementation</span>
-    <span class="k">return</span> <span class="sa">f</span><span class="s2">&quot;Weather in </span><span class="si">{</span><span class="n">location</span><span class="si">}</span><span class="s2">: Sunny, 72°F&quot;</span>
+    <span class="k">return</span> <span class="sa">f</span><span class="s2">"Weather in </span><span class="si">{</span><span class="n">location</span><span class="si">}</span><span class="s2">: Sunny, 72°F"</span>
 
 <span class="n">weather_tool</span> <span class="o">=</span> <span class="n">ToolSpec</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;weather&quot;</span><span class="p">,</span>
-    <span class="n">desc</span><span class="o">=</span><span class="s2">&quot;Get current weather information&quot;</span><span class="p">,</span>
-    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use this tool to get weather for a location.&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"weather"</span><span class="p">,</span>
+    <span class="n">desc</span><span class="o">=</span><span class="s2">"Get current weather information"</span><span class="p">,</span>
+    <span class="n">instructions</span><span class="o">=</span><span class="s2">"Use this tool to get weather for a location."</span><span class="p">,</span>
     <span class="n">functions</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
 <span class="p">)</span>
 </pre></div>
 </div>
 <p><strong>Configuration (~/.config/gptme/config.toml):</strong></p>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[plugins]</span>
-<span class="n">paths</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;~/.config/gptme/plugins&quot;</span><span class="p">]</span>
+<span class="n">paths</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"~/.config/gptme/plugins"</span><span class="p">]</span>
 </pre></div>
 </div>
 <p><strong>Usage:</strong></p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>$<span class="w"> </span>gptme<span class="w"> </span><span class="s2">&quot;what&#39;s the weather in San Francisco?&quot;</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>$<span class="w"> </span>gptme<span class="w"> </span><span class="s2">"what's the weather in San Francisco?"</span>
 &gt;<span class="w"> </span>Using<span class="w"> </span>tool:<span class="w"> </span>weather
 Weather<span class="w"> </span><span class="k">in</span><span class="w"> </span>San<span class="w"> </span>Francisco:<span class="w"> </span>Sunny,<span class="w"> </span><span class="m">72</span>°F
 </pre></div>
@@ -1098,6 +1335,28 @@ Weather<span class="w"> </span><span class="k">in</span><span class="w"> </span>
 </li>
 </ol>
 </section>
+<section id="plugin-registry">
+<span id="id3"></span><h2>Plugin Registry<a class="headerlink" href="#plugin-registry" title="Link to this heading">#</a></h2>
+<p>Community plugins, skills, and MCP servers are discovered through GitHub
+topics. The live catalog is <a class="reference external" href="https://github.com/gptme/gptme-contrib">gptme-contrib</a> — see its <a class="reference external" href="https://gptme.github.io/gptme-contrib/#community-plugins">Community Extensions</a> dashboard.</p>
+<p>To get listed:</p>
+<ol class="arabic">
+<li><p><strong>Add the appropriate GitHub topic</strong> to your repository:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">gptme-plugin</span></code> — Python plugin packages (tools, hooks, commands)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">gptme-skill</span></code> — SKILL.md skill bundles</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">gptme-mcp-server</span></code> — MCP servers designed for or compatible with gptme</p></li>
+</ul>
+<p>On GitHub: open your repository → click the ⚙ gear icon next to “About” →
+add topics. From the CLI:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gh<span class="w"> </span>repo<span class="w"> </span>edit<span class="w"> </span>owner/your-repo<span class="w"> </span>--add-topic<span class="w"> </span>gptme-plugin
+</pre></div>
+</div>
+</li>
+<li><p><strong>Browse</strong> existing work on the topic pages (<a class="reference external" href="https://github.com/topics/gptme-plugin">gptme-plugin</a>, <a class="reference external" href="https://github.com/topics/gptme-skill">gptme-skill</a>, <a class="reference external" href="https://github.com/topics/gptme-mcp-server">gptme-mcp-server</a>). A curated skill starting
+set is in the <a class="reference internal" href="skills-gallery.html"><span class="doc">Skills Gallery</span></a>.</p></li>
+</ol>
+</section>
 <section id="unified-plugin-system-entry-points">
 <span id="unified-plugins"></span><h2>Unified Plugin System (Entry Points)<a class="headerlink" href="#unified-plugin-system-entry-points" title="Link to this heading">#</a></h2>
 <p>For <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span></code>-able packages, gptme supports a unified plugin interface via Python entry points. A single <code class="docutils literal notranslate"><span class="pre">GptmePlugin</span></code> dataclass lets a package expose <strong>any combination</strong> of tools, hooks, commands, and LLM providers — no folder structure required.</p>
@@ -1106,9 +1365,9 @@ Weather<span class="w"> </span><span class="k">in</span><span class="w"> </span>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">gptme.plugins.plugin</span><span class="w"> </span><span class="kn">import</span> <span class="n">GptmePlugin</span>
 
 <span class="n">GptmePlugin</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;my_plugin&quot;</span><span class="p">,</span>           <span class="c1"># Unique plugin name</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"my_plugin"</span><span class="p">,</span>           <span class="c1"># Unique plugin name</span>
     <span class="n">provider</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>              <span class="c1"># ProviderPlugin for LLM providers (optional)</span>
-    <span class="n">tool_modules</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;...&quot;</span><span class="p">],</span>       <span class="c1"># Module names containing ToolSpec instances (optional)</span>
+    <span class="n">tool_modules</span><span class="o">=</span><span class="p">[</span><span class="s2">"..."</span><span class="p">],</span>       <span class="c1"># Module names containing ToolSpec instances (optional)</span>
     <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="o">...</span><span class="p">],</span>                <span class="c1"># Direct ToolSpec instances (optional)</span>
     <span class="n">register_hooks</span><span class="o">=</span><span class="n">fn</span><span class="p">,</span>          <span class="c1"># Callable that registers hooks (optional)</span>
     <span class="n">register_commands</span><span class="o">=</span><span class="n">fn</span><span class="p">,</span>       <span class="c1"># Callable that registers commands (optional)</span>
@@ -1125,19 +1384,19 @@ Weather<span class="w"> </span><span class="k">in</span><span class="w"> </span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.plugins.plugin</span><span class="w"> </span><span class="kn">import</span> <span class="n">GptmePlugin</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.tools.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolSpec</span>
 
-<span class="k">def</span><span class="w"> </span><span class="nf">greet</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">&quot;World&quot;</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Greet someone.&quot;&quot;&quot;</span>
-    <span class="k">return</span> <span class="sa">f</span><span class="s2">&quot;Hello, </span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">!&quot;</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">greet</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"World"</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Greet someone."""</span>
+    <span class="k">return</span> <span class="sa">f</span><span class="s2">"Hello, </span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">!"</span>
 
 <span class="n">greet_tool</span> <span class="o">=</span> <span class="n">ToolSpec</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;greet&quot;</span><span class="p">,</span>
-    <span class="n">desc</span><span class="o">=</span><span class="s2">&quot;Greet someone by name&quot;</span><span class="p">,</span>
-    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use this tool to greet people.&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"greet"</span><span class="p">,</span>
+    <span class="n">desc</span><span class="o">=</span><span class="s2">"Greet someone by name"</span><span class="p">,</span>
+    <span class="n">instructions</span><span class="o">=</span><span class="s2">"Use this tool to greet people."</span><span class="p">,</span>
     <span class="n">functions</span><span class="o">=</span><span class="p">[</span><span class="n">greet</span><span class="p">],</span>
 <span class="p">)</span>
 
 <span class="n">plugin</span> <span class="o">=</span> <span class="n">GptmePlugin</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;my_gptme_plugin&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"my_gptme_plugin"</span><span class="p">,</span>
     <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">greet_tool</span><span class="p">],</span>
 <span class="p">)</span>
 </pre></div>
@@ -1146,19 +1405,19 @@ Weather<span class="w"> </span><span class="k">in</span><span class="w"> </span>
 <li><p>Register the entry point in <code class="docutils literal notranslate"><span class="pre">pyproject.toml</span></code>:</p></li>
 </ol>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[project]</span>
-<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;my-gptme-plugin&quot;</span>
-<span class="n">version</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;0.1.0&quot;</span>
-<span class="n">dependencies</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;gptme&quot;</span><span class="p">]</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"my-gptme-plugin"</span>
+<span class="n">version</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"0.1.0"</span>
+<span class="n">dependencies</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"gptme"</span><span class="p">]</span>
 
-<span class="k">[project.entry-points.</span><span class="s2">&quot;gptme.plugins&quot;</span><span class="k">]</span>
-<span class="n">my_gptme_plugin</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;my_gptme_plugin:plugin&quot;</span>
+<span class="k">[project.entry-points.</span><span class="s2">"gptme.plugins"</span><span class="k">]</span>
+<span class="n">my_gptme_plugin</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"my_gptme_plugin:plugin"</span>
 </pre></div>
 </div>
 <ol class="arabic simple" start="3">
 <li><p>Install and use:</p></li>
 </ol>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>my-gptme-plugin
-gptme<span class="w"> </span><span class="s2">&quot;use the greet tool to say hello to Alice&quot;</span>
+gptme<span class="w"> </span><span class="s2">"use the greet tool to say hello to Alice"</span>
 </pre></div>
 </div>
 <p class="rubric">Full-Featured Plugin Example</p>
@@ -1170,13 +1429,13 @@ gptme<span class="w"> </span><span class="s2">&quot;use the greet tool to say he
 
 <span class="c1"># Tool</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">lookup</span><span class="p">(</span><span class="n">query</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Look up information.&quot;&quot;&quot;</span>
-    <span class="k">return</span> <span class="sa">f</span><span class="s2">&quot;Result for: </span><span class="si">{</span><span class="n">query</span><span class="si">}</span><span class="s2">&quot;</span>
+<span class="w">    </span><span class="sd">"""Look up information."""</span>
+    <span class="k">return</span> <span class="sa">f</span><span class="s2">"Result for: </span><span class="si">{</span><span class="n">query</span><span class="si">}</span><span class="s2">"</span>
 
 <span class="n">lookup_tool</span> <span class="o">=</span> <span class="n">ToolSpec</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;lookup&quot;</span><span class="p">,</span>
-    <span class="n">desc</span><span class="o">=</span><span class="s2">&quot;Look up information&quot;</span><span class="p">,</span>
-    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use this tool to search for information.&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"lookup"</span><span class="p">,</span>
+    <span class="n">desc</span><span class="o">=</span><span class="s2">"Look up information"</span><span class="p">,</span>
+    <span class="n">instructions</span><span class="o">=</span><span class="s2">"Use this tool to search for information."</span><span class="p">,</span>
     <span class="n">functions</span><span class="o">=</span><span class="p">[</span><span class="n">lookup</span><span class="p">],</span>
 <span class="p">)</span>
 
@@ -1186,9 +1445,9 @@ gptme<span class="w"> </span><span class="s2">&quot;use the greet tool to say he
     <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.message</span><span class="w"> </span><span class="kn">import</span> <span class="n">Message</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">on_session_start</span><span class="p">(</span><span class="n">logdir</span><span class="p">,</span> <span class="n">workspace</span><span class="p">,</span> <span class="n">initial_msgs</span><span class="p">):</span>
-        <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="s2">&quot;My plugin initialized!&quot;</span><span class="p">)</span>
+        <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="s2">"My plugin initialized!"</span><span class="p">)</span>
 
-    <span class="n">register_hook</span><span class="p">(</span><span class="s2">&quot;my_plugin.start&quot;</span><span class="p">,</span> <span class="n">HookType</span><span class="o">.</span><span class="n">SESSION_START</span><span class="p">,</span> <span class="n">on_session_start</span><span class="p">)</span>
+    <span class="n">register_hook</span><span class="p">(</span><span class="s2">"my_plugin.start"</span><span class="p">,</span> <span class="n">HookType</span><span class="o">.</span><span class="n">SESSION_START</span><span class="p">,</span> <span class="n">on_session_start</span><span class="p">)</span>
 
 <span class="c1"># Command registration</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">_register_commands</span><span class="p">():</span>
@@ -1196,27 +1455,35 @@ gptme<span class="w"> </span><span class="s2">&quot;use the greet tool to say he
     <span class="kn">from</span><span class="w"> </span><span class="nn">gptme.message</span><span class="w"> </span><span class="kn">import</span> <span class="n">Message</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">status_handler</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">CommandContext</span><span class="p">):</span>
-        <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">&quot;system&quot;</span><span class="p">,</span> <span class="s2">&quot;My plugin is running!&quot;</span><span class="p">)</span>
+        <span class="k">yield</span> <span class="n">Message</span><span class="p">(</span><span class="s2">"system"</span><span class="p">,</span> <span class="s2">"My plugin is running!"</span><span class="p">)</span>
 
-    <span class="n">register_command</span><span class="p">(</span><span class="s2">&quot;my-status&quot;</span><span class="p">,</span> <span class="n">status_handler</span><span class="p">)</span>
+    <span class="n">register_command</span><span class="p">(</span><span class="s2">"my-status"</span><span class="p">,</span> <span class="n">status_handler</span><span class="p">)</span>
 
 <span class="c1"># LLM provider (optional)</span>
 <span class="n">my_provider</span> <span class="o">=</span> <span class="n">ProviderPlugin</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;my_llm&quot;</span><span class="p">,</span>
-    <span class="n">api_key_env</span><span class="o">=</span><span class="s2">&quot;MY_LLM_API_KEY&quot;</span><span class="p">,</span>
-    <span class="n">base_url</span><span class="o">=</span><span class="s2">&quot;https://api.example.com/v1&quot;</span><span class="p">,</span>
-    <span class="n">models</span><span class="o">=</span><span class="p">[</span><span class="n">ModelMeta</span><span class="p">(</span><span class="n">provider</span><span class="o">=</span><span class="s2">&quot;unknown&quot;</span><span class="p">,</span> <span class="n">model</span><span class="o">=</span><span class="s2">&quot;my_llm/fast&quot;</span><span class="p">,</span> <span class="n">context</span><span class="o">=</span><span class="mi">128_000</span><span class="p">)],</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"my_llm"</span><span class="p">,</span>
+    <span class="n">base_url</span><span class="o">=</span><span class="s2">"https://api.example.com/v1"</span><span class="p">,</span>
+    <span class="n">api_key_env</span><span class="o">=</span><span class="s2">"MY_LLM_API_KEY"</span><span class="p">,</span>
+    <span class="n">models</span><span class="o">=</span><span class="p">[</span><span class="n">ModelMeta</span><span class="p">(</span><span class="n">provider</span><span class="o">=</span><span class="s2">"unknown"</span><span class="p">,</span> <span class="n">model</span><span class="o">=</span><span class="s2">"my_llm/fast"</span><span class="p">,</span> <span class="n">context</span><span class="o">=</span><span class="mi">128_000</span><span class="p">)],</span>
 <span class="p">)</span>
+
+<span class="c1"># Keyless provider — omit api_key_env for payment-based or custom-auth endpoints</span>
+<span class="c1"># my_provider = ProviderPlugin(</span>
+<span class="c1">#     name="my_llm",</span>
+<span class="c1">#     base_url="https://api.example.com/v1",</span>
+<span class="c1">#     # api_key_env omitted — this provider authenticates per-request</span>
+<span class="c1">#     models=[...],</span>
+<span class="c1"># )</span>
 
 <span class="c1"># Plugin initialization (optional)</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">_init</span><span class="p">(</span><span class="n">config</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Called once at startup with the full gptme Config.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""Called once at startup with the full gptme Config."""</span>
     <span class="c1"># Access plugin-specific config via:</span>
-    <span class="c1">#   config.user.plugin.get(&quot;my_full_plugin&quot;, {})</span>
+    <span class="c1">#   config.user.plugin.get("my_full_plugin", {})</span>
     <span class="k">pass</span>
 
 <span class="n">plugin</span> <span class="o">=</span> <span class="n">GptmePlugin</span><span class="p">(</span>
-    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;my_full_plugin&quot;</span><span class="p">,</span>
+    <span class="n">name</span><span class="o">=</span><span class="s2">"my_full_plugin"</span><span class="p">,</span>
     <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">lookup_tool</span><span class="p">],</span>
     <span class="n">register_hooks</span><span class="o">=</span><span class="n">_register_hooks</span><span class="p">,</span>
     <span class="n">register_commands</span><span class="o">=</span><span class="n">_register_commands</span><span class="p">,</span>
@@ -1233,13 +1500,17 @@ gptme<span class="w"> </span><span class="s2">&quot;use the greet tool to say he
 <li><p><strong>Legacy provider plugins</strong> — from the <code class="docutils literal notranslate"><span class="pre">gptme.providers</span></code> group (backward compat)</p></li>
 </ol>
 <p>If the same plugin name appears in multiple sources, folder plugins take precedence over entry-point plugins (to support editable installs where both are present). The <code class="docutils literal notranslate"><span class="pre">plugins.enabled</span></code> allowlist in <code class="docutils literal notranslate"><span class="pre">gptme.toml</span></code> can filter which plugins are loaded.</p>
+<p class="rubric">Pre-import Security Scan</p>
+<p>Before importing an entry-point or legacy provider plugin, gptme scans the installed package’s source for high-confidence malicious patterns, such as reading SSH keys or writing to shell startup files. A package with a finding is skipped with a warning. <code class="docutils literal notranslate"><span class="pre">gptme-doctor</span></code> reports blocked plugins registered under <code class="docutils literal notranslate"><span class="pre">gptme.plugins</span></code>, but does not check legacy-only providers registered under <code class="docutils literal notranslate"><span class="pre">gptme.providers</span></code>.</p>
+<p>The scan has a fixed work budget per package. A package whose source is too large or too repetitive to inspect within it is skipped too. There is no setting to raise the budget or to trust a blocked package.</p>
+<p>Folder plugins are not scanned. A path in <code class="docutils literal notranslate"><span class="pre">[plugins]</span> <span class="pre">paths</span></code> is code you chose to load, so it gets the same trust as the rest of your configuration.</p>
 <p class="rubric">Factory Functions</p>
 <p>Entry points can reference either a <code class="docutils literal notranslate"><span class="pre">GptmePlugin</span></code> instance directly, or a callable (factory) that returns one:</p>
-<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[project.entry-points.</span><span class="s2">&quot;gptme.plugins&quot;</span><span class="k">]</span>
+<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[project.entry-points.</span><span class="s2">"gptme.plugins"</span><span class="k">]</span>
 <span class="c1"># Direct instance</span>
-<span class="n">my_plugin</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;my_package:plugin&quot;</span>
+<span class="n">my_plugin</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"my_package:plugin"</span>
 <span class="c1"># Factory function</span>
-<span class="n">my_plugin</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;my_package:create_plugin&quot;</span>
+<span class="n">my_plugin</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"my_package:create_plugin"</span>
 </pre></div>
 </div>
 <p class="rubric">Legacy Provider Entry Points</p>
@@ -1249,14 +1520,14 @@ gptme<span class="w"> </span><span class="s2">&quot;use the greet tool to say he
 <h2>Migration from TOOL_MODULES<a class="headerlink" href="#migration-from-tool-modules" title="Link to this heading">#</a></h2>
 <p>The plugin system is compatible with the existing <code class="docutils literal notranslate"><span class="pre">TOOL_MODULES</span></code> environment variable.</p>
 <p><strong>Old approach:</strong></p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">TOOL_MODULES</span><span class="o">=</span><span class="s2">&quot;gptme.tools,my_custom_tools&quot;</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">TOOL_MODULES</span><span class="o">=</span><span class="s2">"gptme.tools,my_custom_tools"</span>
 gptme
 </pre></div>
 </div>
 <p><strong>New approach (gptme.toml):</strong></p>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[plugins]</span>
-<span class="n">paths</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;~/.config/gptme/plugins&quot;</span><span class="p">]</span>
-<span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;my_plugin&quot;</span><span class="p">]</span>
+<span class="n">paths</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"~/.config/gptme/plugins"</span><span class="p">]</span>
+<span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"my_plugin"</span><span class="p">]</span>
 </pre></div>
 </div>
 <p>Both approaches work and can coexist. The plugin system provides better organization and discoverability for complex tool collections.</p>
@@ -1274,11 +1545,12 @@ gptme
 <ul class="simple">
 <li><p>Check <code class="docutils literal notranslate"><span class="pre">tools/</span></code> directory exists and has proper structure (for folder plugins)</p></li>
 <li><p>Verify tool modules define <code class="docutils literal notranslate"><span class="pre">ToolSpec</span></code> instances</p></li>
-<li><p>Look for import errors in gptme logs (<code class="docutils literal notranslate"><span class="pre">GPTME_LOG_LEVEL=debug</span> <span class="pre">gptme</span></code>)</p></li>
+<li><p>Look for import errors in gptme logs (<code class="docutils literal notranslate"><span class="pre">gptme</span> <span class="pre">-v</span></code>)</p></li>
 </ul>
 <p><strong>Plugin not enabled:</strong></p>
 <ul class="simple">
-<li><p>If using <code class="docutils literal notranslate"><span class="pre">plugins.enabled</span></code> allowlist, ensure plugin name is included</p></li>
+<li><p>If using <code class="docutils literal notranslate"><span class="pre">plugins.enabled</span></code> allowlist, ensure plugin name is included (case and hyphen/underscore differences are ignored, so <code class="docutils literal notranslate"><span class="pre">gptme_tts</span></code> also enables the folder <code class="docutils literal notranslate"><span class="pre">gptme-tts</span></code>)</p></li>
+<li><p>If <code class="docutils literal notranslate"><span class="pre">plugins.paths</span></code> points directly at a <code class="docutils literal notranslate"><span class="pre">src/</span></code>-layout project, list the package name (<code class="docutils literal notranslate"><span class="pre">gptme_warp_grep</span></code>), not the directory name (<code class="docutils literal notranslate"><span class="pre">gptme-warpgrep</span></code>)</p></li>
 <li><p>Remove <code class="docutils literal notranslate"><span class="pre">enabled</span></code> list to load all discovered plugins</p></li>
 </ul>
 <p><strong>Entry-point plugin not found:</strong></p>
@@ -1326,38 +1598,40 @@ gptme
             
             
               
-                <div class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
 
 
-  <div class="sidebar-secondary-item">
-  <div class="page-toc tocsection onthispage">
+  <div class="sidebar-secondary-item"><div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
     <i class="fa-solid fa-list"></i> Contents
   </div>
-  <nav class="bd-toc-nav page-toc">
-    <ul class="visible nav section-nav flex-column">
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-structure">Plugin Structure</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#skills-vs-plugins">Skills vs Plugins</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#creating-a-plugin">Creating a Plugin</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#creating-a-plugin">Creating a Plugin</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#create-plugin-directory-structure">1. Create Plugin Directory Structure</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#create-a-tool-module">2. Create a Tool Module</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#use-your-plugin">3. Use Your Plugin</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#how-it-works">How It Works</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-tool-modules">Plugin Tool Modules</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-tool-modules">Plugin Tool Modules</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-1-tools-as-a-package">Option 1: tools/ as a Package</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-2-individual-tool-files">Option 2: Individual Tool Files</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-hook-modules">Plugin Hook Modules</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-hook-modules">Plugin Hook Modules</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-1-hooks-as-a-package">Option 1: hooks/ as a Package</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-2-individual-hook-files">Option 2: Individual Hook Files</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#hook-types">Hook Types</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#hook-registration">Hook Registration</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-command-modules">Plugin Command Modules</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-command-modules">Plugin Command Modules</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-1-commands-as-a-package">Option 1: commands/ as a Package</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#option-2-individual-command-files">Option 2: Individual Command Files</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#using-plugin-commands">Using Plugin Commands</a></li>
@@ -1366,8 +1640,10 @@ gptme
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#example-logging-plugin">Example: Logging Plugin</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#example-guardrail-plugin">Example: Guardrail Plugin</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#example-opt-in-hol-guard-shell-classification">Example: Opt-in HOL Guard Shell Classification</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#example-weather-plugin">Example: Weather Plugin</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#distribution">Distribution</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#plugin-registry">Plugin Registry</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#unified-plugin-system-entry-points">Unified Plugin System (Entry Points)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#migration-from-tool-modules">Migration from TOOL_MODULES</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#troubleshooting">Troubleshooting</a></li>
@@ -1419,8 +1695,8 @@ By Erik Bjäreholt
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script src="_static/scripts/bootstrap.js?digest=dfe6caa3a7d634c4db9b"></script>
-<script src="_static/scripts/pydata-sphinx-theme.js?digest=dfe6caa3a7d634c4db9b"></script>
+  <script defer src="_static/scripts/bootstrap.js?digest=90905a2f556bf617f1a9"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=90905a2f556bf617f1a9"></script>
 
   <footer class="bd-footer">
   </footer>

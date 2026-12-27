@@ -14,7 +14,7 @@ To build a standalone executable for gptme-server:
 
    .. code-block:: bash
 
-      poetry install --extras server --with dev
+      uv sync --extra server --extra pyinstaller
 
 2. **Build the executable**:
 
@@ -59,6 +59,14 @@ Distribution
 The executable is self-contained and can be distributed to systems without Python or gptme installed.
 
 **Note**: The executable is platform-specific (Linux/macOS/Windows).
+
+**TLS certificates**: On Linux the executable trusts the system CA store. On a
+machine with none (no ``ca-certificates`` package, as in slim containers) it
+falls back to the certifi bundle it ships. To trust a private CA, point
+``SSL_CERT_FILE`` (or ``SSL_CERT_DIR``) at it, in the environment or in
+``~/.env``; that also turns the fallback off, so the file must hold the
+private CA together with the public roots (for example appended to certifi's
+bundle), and ``SSL_CERT_DIR`` needs a ``c_rehash``-style directory.
 
 Cleaning Build Artifacts
 ------------------------

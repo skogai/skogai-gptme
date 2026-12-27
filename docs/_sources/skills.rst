@@ -222,7 +222,7 @@ Use the utility CLI to see what the current workspace already knows about:
 
     gptme-util skills list
     gptme-util skills list --all
-    gptme-util skills show python-repl
+    gptme-util skills show <name>
     gptme-util skills dirs
 
 ``skills list`` shows skill names and descriptions. ``--all`` includes regular
@@ -239,6 +239,19 @@ Install a skill from the default ``gptme-contrib`` registry with
 
 See the :doc:`skills-gallery` for a curated list of community skills and the
 same install command.
+
+You can also install from a local skill directory or its ``SKILL.md`` file.
+Use ``--name`` to override the installation name, and ``--force`` to replace an
+existing installation from a separate source. Replacements from local, Git and
+registry sources are staged and validated before publication (Git and registry
+skills are cloned to a temporary directory first); ordinary clone, copy,
+validation or publication failures preserve the previous skill and manifest.
+Sources overlapping the installation are refused, including reinstalling
+directly from the installed directory.
+
+Recovery is best-effort, not a guarantee against process crashes, power loss or
+concurrent installers. If rollback itself fails, the error identifies the
+retained recovery directory; preserve it until you have recovered the old skill.
 
 Invoking Skills as Commands
 ---------------------------

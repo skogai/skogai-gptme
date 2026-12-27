@@ -47,6 +47,11 @@ Edit the conversation in your default editor.
 Opens the conversation as TOML in ``$EDITOR``, allowing you to modify, delete, or reorder messages.
 After saving and closing, the edited conversation is loaded.
 
+The pre-edit conversation is preserved in the conversation's ``branches/`` directory
+as ``<branch>-edit-<n>.jsonl`` (for example, ``branches/main-edit-0.jsonl`` for the
+first edit on ``main``). Removing a message from the edited conversation does not
+remove it from that backup.
+
 .. code-block:: text
 
    /edit
@@ -54,12 +59,31 @@ After saving and closing, the edited conversation is loaded.
 /undo
 ^^^^^
 
-Undo the last action(s).
+Remove the last message(s) from the conversation, then wait for your next message.
+Your messages, the assistant's and tool results each count as one. Files changed by
+tools stay changed unless you take them back when asked.
 
 .. code-block:: text
 
    /undo      # Undo last message
    /undo 3    # Undo last 3 messages
+
+If the undone turns changed files with gptme's own file tools (save, append,
+patch, patch_many, morph, hashline edit), ``/undo`` names them and offers to take
+them back too; without a terminal it only names them. Files go back only with a
+whole turn: a plain ``/undo`` that removes only its last message says which
+``/undo N`` takes all of it back. A file you changed since is not overwritten
+unless you say so, and a file gptme created is removed. Commands and MCP tools
+that may have changed files are named, because they can't be taken back. So are
+edits from before a ``/fork``, whose earlier versions stay with the original
+conversation.
+
+In the web UI and the desktop app, the line under an answer says how many files
+it changed, shows the differences, and has "Take back" and "Put back".
+
+Which one to use: ``/undo`` takes back one turn's file edits in any folder;
+``/checkpoint`` returns a clean git repository to a commit; ``/snapshot`` (a
+plugin) records the whole folder, including what commands changed.
 
 /rename
 ^^^^^^^
@@ -69,6 +93,7 @@ Rename the conversation.
 .. code-block:: text
 
    /rename new-name    # Rename to specific name
+   /rename My budget   # The name may contain spaces
    /rename             # Interactive mode, enter empty for auto-generate
    /rename auto        # Auto-generate name using LLM
 
@@ -92,7 +117,13 @@ Delete a conversation by ID.
 
    /delete              # List recent conversations with IDs
    /delete abc123       # Delete conversation with ID abc123
-   /delete --force xyz  # Delete without confirmation
+   /delete --force xyz  # Delete without confirmation (-f also works)
+   /delete -- --force notes  # Confirm deletion of the literal ID "--force notes"
+
+Only a leading ``--force`` or ``-f`` skips confirmation. After the command
+and optional flag or ``--`` terminator, surrounding whitespace is trimmed
+while spaces inside the ID are preserved. For example,
+``/delete draft --force`` asks to delete the ID ``draft --force``.
 
 .. note::
    Cannot delete the currently active conversation. Start a new conversation first.
@@ -105,6 +136,20 @@ Generate an LLM-powered summary of the conversation.
 .. code-block:: text
 
    /summarize
+
+/btw
+^^^^
+
+Ask a quick side question without derailing the conversation.
+
+.. code-block:: text
+
+   /btw what was the name of that config file again?
+
+The model answers using the current conversation as context, but neither the
+question nor the answer is added to the conversation log, and no tools are
+offered or executed (a tool block in the answer is shown but not run). Useful
+for clarifying something mid-task without polluting the context.
 
 /replay
 ^^^^^^^
@@ -122,17 +167,22 @@ Useful for:
    /replay              # Interactive: choose last, all, or tool name
    /replay last         # Replay only the last assistant message with tool uses
    /replay all          # Replay all assistant messages
-   /replay todo    # Replay all operations for a specific tool
+   /replay todo         # Replay all operations for a specific tool
+
+Only the assistant's own tool calls are replayed; the tool examples in the
+system prompt are not.
 
 /export
 ^^^^^^^
 
-Export the conversation as an HTML file.
+Export the conversation as an HTML file from the terminal client. This command
+is not available in server mode; use the Web UI's conversation export instead.
 
 .. code-block:: text
 
    /export                   # Export to <conversation-name>.html
    /export my-chat.html      # Export to specific filename
+   /export ~/my chat.html    # ~ and spaces work, without quotes
 
 
 Model & Token Management
@@ -173,6 +223,10 @@ Displays:
 - Conversation costs (all messages)
 - Breakdown by input/output tokens
 
+These figures come from the usage the provider reports for each request. If
+none has been recorded yet (for example with a local model that reports no
+usage), use ``/context`` for an estimated token breakdown instead.
+
 .. code-block:: text
 
    /tokens
@@ -180,12 +234,10 @@ Displays:
 /context
 ^^^^^^^^
 
-Show detailed context token usage breakdown.
+Show a retained-log token breakdown, plus last provider-reported input when available.
 
-Displays token counts by:
-
-- Role (system, user, assistant)
-- Content type (messages, tool uses, thinking blocks)
+The role/type counts are the on-disk log, not the next provider request.
+Request preparation may prune that log. Last provider input is historical.
 
 .. code-block:: text
 
@@ -223,7 +275,7 @@ Tab completion is available for tool names.
 
 Search your RAG index and add the top results to the conversation as context.
 
-Requires `gptme-rag <https://github.com/gptme/gptme-rag>`__ to be installed and an
+Requires `gptme-rag <https://github.com/gptme/gptme-contrib/tree/master/packages/gptme-rag>`__ to be installed and an
 indexed workspace. See :ref:`rag`.
 
 .. code-block:: text
@@ -289,6 +341,10 @@ Browse and read the skills and lessons available in the current workspace.
    /skills all                 # List skills and lessons together
    /skills read <name>         # Read a skill or lesson without invoking it
 
+The output of ``/skills``, ``/lesson``, ``/mcp`` and ``/compact`` stays in the
+conversation, but the model does not reply to it. Your next
+message can refer to it.
+
 /skill:<name>
 ^^^^^^^^^^^^^
 
@@ -323,9 +379,9 @@ Exit gptme, saving the conversation.
 /restart
 ^^^^^^^^
 
-Restart the gptme process.
+Restart the gptme process, or reopen the conversation in another interface.
 
-Useful for:
+Without an argument, restarts the current interface. Useful for:
 
 - Applying configuration changes
 - Reloading tools after code modifications
@@ -334,6 +390,22 @@ Useful for:
 .. code-block:: text
 
    /restart
+   /restart tui    # continue this conversation in the TUI (gptme-tui)
+   /restart cli    # continue this conversation in the plain CLI
+   /restart web    # continue this conversation in the web UI
+
+The conversation keeps its model, tools and workspace when switching. For
+``/restart tui``, the :doc:`TUI <tui>` needs to be installed (``gptme[tui]``).
+
+``/restart web`` needs a running :doc:`gptme-server <server>` that serves
+the :doc:`web UI <webui>`. gptme looks for it at ``http://127.0.0.1:5700``,
+or at the address in ``GPTME_SERVER_URL`` (or ``GPTME_SERVER_HOST`` and
+``GPTME_SERVER_PORT``). Since the server requires a token by default, set
+``GPTME_SERVER_TOKEN`` to the server's token (``gptme-server token`` shows
+it), or start the server with that variable set. gptme first checks that the
+server can open the conversation. If it can, gptme exits and opens the
+conversation in your browser, signed in with the token. If it can't, gptme
+tells you why and stays open.
 
 /clear
 ^^^^^^
@@ -380,11 +452,13 @@ Configures:
 /plugin
 ^^^^^^^
 
-Manage gptme plugins.
+Manage gptme plugins. Shows both folder plugins and installed packages that
+register a ``gptme.plugins`` entry point, and whether ``[plugins] enabled``
+allows each one.
 
 .. code-block:: text
 
-   /plugin list           # List discovered plugins
+   /plugin list           # List discovered plugins and their status
    /plugin info <name>    # Show details about a plugin
 
 /checkpoint
@@ -401,7 +475,7 @@ Requires a git workspace to be configured for the session (``--workspace``).
 .. code-block:: text
 
    /checkpoint create                  # Record a checkpoint at current HEAD
-   /checkpoint create --include-dirty  # Also snapshot uncommitted changes
+   /checkpoint create --include-dirty  # Allow a dirty workspace; records HEAD only
    /checkpoint list                    # List all recorded checkpoints
    /checkpoint diff <id>               # Diff current state vs a checkpoint
    /checkpoint restore <id>                    # Restore workspace to a checkpoint
@@ -470,6 +544,17 @@ files.
    /backtrack <label|N>                # Rewind to checkpoint label or message index N
    /backtrack <label|N> --reason TEXT  # Rewind and inject a corrective context message
 
+Named markers verify the saved conversation prefix before rewinding. A marker
+from a divergent branch, edited history or different compacted view is refused;
+an inherited branch with identical prefix content can use it. Markers retain this
+identity after reload. Duplicate labels resolve to the most recent marker, even
+when an older one would match.
+
+Older markers without content identity cannot be verified. Re-mark the intended
+position, or deliberately use a numeric index to rewind the active log without a
+named-content check. A refused named rewind leaves messages unchanged and does
+not emit a successful backtrack summary.
+
 **Example**:
 
 .. code-block:: text
@@ -513,21 +598,25 @@ Manually trigger conversation compaction to reduce context size.
 
 .. code-block:: text
 
-   /compact             # Rule-based trim (strips reasoning, truncates large tool outputs)
-   /compact trim        # Same as above
-   /compact summarize   # LLM-powered summarization (creates a RESUME.md and restarts context)
+   /compact             # LLM-powered summarization (default)
+   /compact summarize   # Same as above (creates a RESUME.md and restarts context)
+   /compact trim        # Rule-based trim (strips reasoning, truncates large tool outputs)
 
 Two strategies are available:
 
-- **trim** (default) — rule-based: strips old reasoning blocks, truncates massive tool
-  results, and compresses long assistant messages. Fast and deterministic; no LLM call.
-  Trim only runs when the rule-based heuristic determines it is worthwhile; if the
-  conversation is over the context limit but savings would be low, it will suggest
-  ``/compact summarize`` instead.
+- **summarize** (default) — LLM-powered: asks the model to produce a ``RESUME.md``
+  capturing key decisions, open tasks, and relevant file paths, then starts a fresh
+  context from that summary. More thorough but requires a model call.
+  Generic summarization sends attachment paths and recorded text observations,
+  not binary attachment contents, so accumulated screenshots do not inflate the
+  request with base64 data. Originals remain on disk, and attachments in the
+  retained recent history are unchanged. The summary cannot recover visual details
+  that were never described in the transcript; reopen the referenced files when needed.
 
-- **summarize** — LLM-powered: asks the model to produce a ``RESUME.md`` capturing
-  key decisions, open tasks, and relevant file paths, then starts a fresh context
-  from that summary. More thorough but requires a model call.
+- **trim** — rule-based: strips old reasoning blocks, truncates massive tool
+  results, and compresses long assistant messages. Fast and deterministic; no LLM call.
+  Trim only runs when the rule-based heuristic determines it is worthwhile, and
+  leaves the conversation unchanged if it would free nothing.
 
 .. deprecated::
    ``/compact auto`` and ``/compact resume`` are deprecated aliases for ``trim``
@@ -555,7 +644,8 @@ For more on lessons, see :doc:`lessons`.
 /pre-commit (precommit)
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-Manually run pre-commit checks on the repository.
+Manually run pre-commit checks on the repository. Needs ``pre-commit`` or
+``prek`` on your ``PATH``; without either, the command does not exist.
 
 .. code-block:: text
 
@@ -601,10 +691,9 @@ You can execute tool code directly using slash commands with the tool's language
 
 .. code-block:: text
 
-   /sh echo hello             # Execute shell command
-   /shell ls -la              # Same as above
-   /python print("hello")     # Execute Python code
-   /ipython 2 + 2             # Same as above
+   /shell ls -la              # Execute a shell command
+   /ipython 2 + 2             # Execute Python code
+   /py print("hello")         # Same as above
 
 This is equivalent to writing a code block:
 
@@ -632,6 +721,7 @@ These shortcuts work in the interactive prompt:
      - Insert a newline without executing (for multi-line input)
    * - ``Ctrl+C``
      - Cancel current input or interrupt running operation
+       (the text of a stopped reply stays in the conversation)
    * - ``Ctrl+D``
      - Exit gptme (same as ``/exit``)
    * - ``Tab``
