@@ -665,20 +665,20 @@ This is a major goal of the project, and it is important to keep in mind that th
 make[2]: Entering directory '/home/runner/work/skogai-gptme/skogai-gptme'
 Benchmarking import time for gptme
 time uv run python -X importtime -m gptme --model openai --non-interactive 2&gt;&amp;1 | grep "import time" | cut -d'|' -f 2- | sort -n | tail -n 10
-      29632 | gptme.tools.mcp_adapter
-      39144 |       gptme.llm
-      41104 |       httpx._client
-      42077 |     httpx._api
-      52816 |     gptme.cli.setup
-      53102 |   gptme.commands
-      59340 | gptme.cli.main
-      61122 |   httpx
-      65758 |   gptme.init
-     274549 | gptme.chat
+      39193 |         gptme.tools
+      50870 |       httpx._client
+      52151 |     httpx._api
+      52239 |       gptme.llm
+      70569 |     gptme.cli.setup
+      74893 | gptme.cli.main
+      75219 |   gptme.commands
+      76452 |   httpx
+      87033 |   gptme.init
+     359406 | gptme.chat
 
-real	0m0.611s
-user	0m0.524s
-sys	0m0.085s
+real	0m0.787s
+user	0m0.698s
+sys	0m0.097s
 make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 </pre></div>
 </div>
@@ -686,28 +686,28 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 make[2]: Entering directory '/home/runner/work/skogai-gptme/skogai-gptme'
 Benchmarking startup time for gptme
 Benchmark 1: import gptme.cli.main
-  Time (mean ± σ):      71.2 ms ±   3.3 ms    [User: 57.5 ms, System: 13.6 ms]
-  Range (min … max):    67.0 ms …  76.2 ms    10 runs
+  Time (mean ± σ):      93.4 ms ±   5.0 ms    [User: 77.2 ms, System: 16.1 ms]
+  Range (min … max):    88.3 ms … 102.3 ms    10 runs
  
 Benchmark 2: gptme --help
-  Time (mean ± σ):     359.3 ms ±   5.3 ms    [User: 314.6 ms, System: 44.6 ms]
-  Range (min … max):   351.8 ms … 368.5 ms    10 runs
+  Time (mean ± σ):     508.8 ms ±  28.5 ms    [User: 459.0 ms, System: 49.6 ms]
+  Range (min … max):   465.8 ms … 550.0 ms    10 runs
  
 Benchmark 3: full start/exit cycle
-  Time (mean ± σ):     536.4 ms ±  46.3 ms    [User: 410.9 ms, System: 104.3 ms]
-  Range (min … max):   503.2 ms … 656.3 ms    10 runs
+  Time (mean ± σ):     693.4 ms ±  13.8 ms    [User: 578.3 ms, System: 124.7 ms]
+  Range (min … max):   668.0 ms … 721.5 ms    10 runs
  
 Summary
   import gptme.cli.main ran
-    5.05 ± 0.24 times faster than gptme --help
-    7.54 ± 0.74 times faster than full start/exit cycle
+    5.44 ± 0.42 times faster than gptme --help
+    7.42 ± 0.43 times faster than full start/exit cycle
 make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 </pre></div>
 </div>
 </section>
 <section id="code-size">
 <h2>Code size<a class="headerlink" href="#code-size" title="Link to this heading">#</a></h2>
-<p>Profile: <strong>monorepo</strong> · 399,266 source lines · 616,780 test lines · generated 2026-12-28T14:07:57+00:00</p>
+<p>Profile: <strong>monorepo</strong> · 399,266 source lines · 616,780 test lines · generated 2026-12-29T13:29:51+00:00</p>
 <p>Counts exclude prose and configuration files.</p>
 <section id="largest-source-files">
 <h3>Largest source files<a class="headerlink" href="#largest-source-files" title="Link to this heading">#</a></h3>
@@ -723,7 +723,7 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 <tr class="row-even"><td class="text-right"><p>6,983</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/server/api_v2.py</span></code></p></td>
 <td><p>Server</p></td>
-<td class="text-right"><p>92</p></td>
+<td class="text-right"><p>90</p></td>
 </tr>
 <tr class="row-odd"><td class="text-right"><p>6,439</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/tui/app.py</span></code></p></td>
@@ -743,7 +743,7 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 <tr class="row-even"><td class="text-right"><p>4,037</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/llm/llm_openai.py</span></code></p></td>
 <td><p>LLM</p></td>
-<td class="text-right"><p>66</p></td>
+<td class="text-right"><p>64</p></td>
 </tr>
 <tr class="row-odd"><td class="text-right"><p>3,929</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">webui/src/utils/api.ts</span></code></p></td>
@@ -753,7 +753,7 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 <tr class="row-even"><td class="text-right"><p>3,850</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/logmanager/manager.py</span></code></p></td>
 <td><p>Core</p></td>
-<td class="text-right"><p>70</p></td>
+<td class="text-right"><p>69</p></td>
 </tr>
 <tr class="row-odd"><td class="text-right"><p>3,281</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/tools/subagent/api.py</span></code></p></td>
@@ -768,7 +768,7 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 <tr class="row-odd"><td class="text-right"><p>2,861</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/cli/doctor.py</span></code></p></td>
 <td><p>Core</p></td>
-<td class="text-right"><p>26</p></td>
+<td class="text-right"><p>23</p></td>
 </tr>
 <tr class="row-even"><td class="text-right"><p>2,735</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/acp/agent.py</span></code></p></td>
@@ -793,7 +793,7 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 <tr class="row-even"><td class="text-right"><p>2,342</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/llm/llm_anthropic.py</span></code></p></td>
 <td><p>LLM</p></td>
-<td class="text-right"><p>43</p></td>
+<td class="text-right"><p>42</p></td>
 </tr>
 </tbody>
 </table>
@@ -817,9 +817,9 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td class="text-right"><p>67342</p></td>
+<tr class="row-even"><td class="text-right"><p>66614</p></td>
 <td class="text-right"><p>6,983</p></td>
-<td class="text-right"><p>92</p></td>
+<td class="text-right"><p>90</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/server/api_v2.py</span></code></p></td>
 </tr>
 <tr class="row-odd"><td class="text-right"><p>54637</p></td>
@@ -837,14 +837,14 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 <td class="text-right"><p>47</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/tools/shell.py</span></code></p></td>
 </tr>
-<tr class="row-even"><td class="text-right"><p>33044</p></td>
+<tr class="row-even"><td class="text-right"><p>32547</p></td>
 <td class="text-right"><p>4,037</p></td>
-<td class="text-right"><p>66</p></td>
+<td class="text-right"><p>64</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/llm/llm_openai.py</span></code></p></td>
 </tr>
-<tr class="row-odd"><td class="text-right"><p>32441</p></td>
+<tr class="row-odd"><td class="text-right"><p>32211</p></td>
 <td class="text-right"><p>3,850</p></td>
-<td class="text-right"><p>70</p></td>
+<td class="text-right"><p>69</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/logmanager/manager.py</span></code></p></td>
 </tr>
 <tr class="row-even"><td class="text-right"><p>25158</p></td>
@@ -862,19 +862,19 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 <td class="text-right"><p>41</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/tools/subagent/execution.py</span></code></p></td>
 </tr>
-<tr class="row-odd"><td class="text-right"><p>15535</p></td>
-<td class="text-right"><p>2,342</p></td>
-<td class="text-right"><p>43</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">gptme/llm/llm_anthropic.py</span></code></p></td>
-</tr>
-<tr class="row-even"><td class="text-right"><p>15480</p></td>
+<tr class="row-odd"><td class="text-right"><p>15480</p></td>
 <td class="text-right"><p>1,935</p></td>
 <td class="text-right"><p>63</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/server/api_v2_sessions.py</span></code></p></td>
 </tr>
-<tr class="row-odd"><td class="text-right"><p>14866</p></td>
+<tr class="row-even"><td class="text-right"><p>15358</p></td>
+<td class="text-right"><p>2,342</p></td>
+<td class="text-right"><p>42</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">gptme/llm/llm_anthropic.py</span></code></p></td>
+</tr>
+<tr class="row-odd"><td class="text-right"><p>14016</p></td>
 <td class="text-right"><p>2,861</p></td>
-<td class="text-right"><p>26</p></td>
+<td class="text-right"><p>23</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/cli/doctor.py</span></code></p></td>
 </tr>
 <tr class="row-even"><td class="text-right"><p>13475</p></td>
@@ -3026,7 +3026,7 @@ Clone found (python)
 │ Total:     │ 754            │ 353148      │ 1888927      │ 239          │ 3026 (0.86%)     │ 16609 (0.88%)     │
 └────────────┴────────────────┴─────────────┴──────────────┴──────────────┴──────────────────┴───────────────────┘
 Found 239 clones.
-time: 384.062ms
+time: 601.473ms
 make[3]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 </pre></div>
