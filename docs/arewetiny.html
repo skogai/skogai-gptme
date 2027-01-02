@@ -665,20 +665,20 @@ This is a major goal of the project, and it is important to keep in mind that th
 make[2]: Entering directory '/home/runner/work/skogai-gptme/skogai-gptme'
 Benchmarking import time for gptme
 time uv run python -X importtime -m gptme --model openai --non-interactive 2&gt;&amp;1 | grep "import time" | cut -d'|' -f 2- | sort -n | tail -n 10
-      35530 |         gptme.tools
-      46812 |       httpx._client
-      47541 |       gptme.llm
-      48030 |     httpx._api
-      63939 |     gptme.cli.setup
-      66756 |   gptme.commands
-      70512 |   httpx
-      71907 | gptme.cli.main
-      79091 |   gptme.init
-     329018 | gptme.chat
+      32912 |         gptme.tools
+      44258 |       gptme.llm
+      46169 |       httpx._client
+      47310 |     httpx._api
+      60447 |     gptme.cli.setup
+      62789 |   gptme.commands
+      69269 |   httpx
+      70774 | gptme.cli.main
+      75097 |   gptme.init
+     315117 | gptme.chat
 
-real	0m0.683s
-user	0m0.593s
-sys	0m0.098s
+real	0m0.669s
+user	0m0.606s
+sys	0m0.069s
 make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 </pre></div>
 </div>
@@ -686,28 +686,32 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 make[2]: Entering directory '/home/runner/work/skogai-gptme/skogai-gptme'
 Benchmarking startup time for gptme
 Benchmark 1: import gptme.cli.main
-  Time (mean ± σ):      80.2 ms ±   0.6 ms    [User: 67.0 ms, System: 13.2 ms]
-  Range (min … max):    79.7 ms …  81.8 ms    10 runs
+  Time (mean ± σ):      82.6 ms ±   0.8 ms    [User: 70.1 ms, System: 12.4 ms]
+  Range (min … max):    81.4 ms …  84.1 ms    10 runs
  
 Benchmark 2: gptme --help
-  Time (mean ± σ):     430.3 ms ±   9.5 ms    [User: 382.8 ms, System: 47.5 ms]
-  Range (min … max):   419.8 ms … 447.6 ms    10 runs
+  Time (mean ± σ):     521.9 ms ± 120.8 ms    [User: 477.7 ms, System: 44.0 ms]
+  Range (min … max):   434.5 ms … 726.4 ms    10 runs
+ 
+  Warning: Statistical outliers were detected. Consider re-running this benchmark on a quiet system without any interferences from other programs. It might help to use the '--warmup' or '--prepare' options.
  
 Benchmark 3: full start/exit cycle
-  Time (mean ± σ):     628.8 ms ±   4.9 ms    [User: 522.8 ms, System: 114.1 ms]
-  Range (min … max):   621.3 ms … 636.5 ms    10 runs
+  Time (mean ± σ):     721.0 ms ± 371.5 ms    [User: 531.0 ms, System: 75.5 ms]
+  Range (min … max):   587.7 ms … 1778.2 ms    10 runs
+ 
+  Warning: Statistical outliers were detected. Consider re-running this benchmark on a quiet system without any interferences from other programs. It might help to use the '--warmup' or '--prepare' options.
  
 Summary
   import gptme.cli.main ran
-    5.36 ± 0.13 times faster than gptme --help
-    7.84 ± 0.09 times faster than full start/exit cycle
+    6.32 ± 1.46 times faster than gptme --help
+    8.73 ± 4.50 times faster than full start/exit cycle
 make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 </pre></div>
 </div>
 </section>
 <section id="code-size">
 <h2>Code size<a class="headerlink" href="#code-size" title="Link to this heading">#</a></h2>
-<p>Profile: <strong>monorepo</strong> · 399,266 source lines · 616,780 test lines · generated 2027-01-01T13:35:45+00:00</p>
+<p>Profile: <strong>monorepo</strong> · 399,266 source lines · 616,780 test lines · generated 2027-01-02T12:07:41+00:00</p>
 <p>Counts exclude prose and configuration files.</p>
 <section id="largest-source-files">
 <h3>Largest source files<a class="headerlink" href="#largest-source-files" title="Link to this heading">#</a></h3>
@@ -783,7 +787,7 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 <tr class="row-even"><td class="text-right"><p>2,614</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/tools/subagent/execution.py</span></code></p></td>
 <td><p>Tools</p></td>
-<td class="text-right"><p>40</p></td>
+<td class="text-right"><p>39</p></td>
 </tr>
 <tr class="row-odd"><td class="text-right"><p>2,374</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/cli/util.py</span></code></p></td>
@@ -857,9 +861,9 @@ make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 <td class="text-right"><p>44</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/tools/subagent/api.py</span></code></p></td>
 </tr>
-<tr class="row-even"><td class="text-right"><p>16738</p></td>
+<tr class="row-even"><td class="text-right"><p>16532</p></td>
 <td class="text-right"><p>2,614</p></td>
-<td class="text-right"><p>40</p></td>
+<td class="text-right"><p>39</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gptme/tools/subagent/execution.py</span></code></p></td>
 </tr>
 <tr class="row-odd"><td class="text-right"><p>15178</p></td>
@@ -3026,7 +3030,7 @@ Clone found (python)
 │ Total:     │ 754            │ 353148      │ 1888927      │ 239          │ 3026 (0.86%)     │ 16609 (0.88%)     │
 └────────────┴────────────────┴─────────────┴──────────────┴──────────────┴──────────────────┴───────────────────┘
 Found 239 clones.
-time: 505.985ms
+time: 529.151ms
 make[3]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 make[2]: Leaving directory '/home/runner/work/skogai-gptme/skogai-gptme'
 </pre></div>

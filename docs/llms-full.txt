@@ -23515,7 +23515,7 @@ Code size
 ---------
 
 
-Profile: **monorepo** · 399,266 source lines · 616,780 test lines · generated 2027-01-01T13:35:45+00:00
+Profile: **monorepo** · 399,266 source lines · 616,780 test lines · generated 2027-01-02T12:07:41+00:00
 
 Counts exclude prose and configuration files.
 
@@ -23535,7 +23535,7 @@ Counts exclude prose and configuration files.
 | 2,861 | `gptme/cli/doctor.py` | Core | 23 |
 | 2,735 | `gptme/acp/agent.py` | Core | 22 |
 | 2,695 | `gptme/tools/shell_background.py` | Tools | 24 |
-| 2,614 | `gptme/tools/subagent/execution.py` | Tools | 40 |
+| 2,614 | `gptme/tools/subagent/execution.py` | Tools | 39 |
 | 2,374 | `gptme/cli/util.py` | Core | 28 |
 | 2,342 | `gptme/llm/llm_anthropic.py` | LLM | 41 |
 
@@ -23556,7 +23556,7 @@ Counts exclude prose and configuration files.
 | 31270 | 4,037 | 59 | `gptme/llm/llm_openai.py` |
 | 23899 | 3,929 | 36 | `webui/src/utils/api.ts` |
 | 22010 | 3,281 | 44 | `gptme/tools/subagent/api.py` |
-| 16738 | 2,614 | 40 | `gptme/tools/subagent/execution.py` |
+| 16532 | 2,614 | 39 | `gptme/tools/subagent/execution.py` |
 | 15178 | 2,342 | 41 | `gptme/llm/llm_anthropic.py` |
 | 15113 | 1,935 | 60 | `gptme/server/api_v2_sessions.py` |
 | 14016 | 2,861 | 23 | `gptme/cli/doctor.py` |
